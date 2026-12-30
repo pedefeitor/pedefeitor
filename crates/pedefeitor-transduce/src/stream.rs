@@ -221,6 +221,12 @@ pub trait TransduceResources: Sync {
         }
     }
 
+    /// Resolve ISO 32000-1 §8.6.5.6 `/DefaultGray` (0), `/DefaultRGB` (1), or `/DefaultCMYK` (2)
+    /// from the current `/Resources /ColorSpace` dictionary, if defined.
+    fn resolve_default_device_cs(&self, _slot: u8) -> Option<ColorSpace> {
+        None
+    }
+
     fn is_oc_visible(&self, _prop_name: &[u8]) -> bool {
         true
     }
@@ -567,6 +573,20 @@ fn flush_opt_ribbon(layer_opt: &mut Option<DisjointRibbonLayer>, page: &mut Tran
     }
 }
 
+/// Active implicit non-isolated knockout group opened lazily for a `BT..ET` text object
+/// when `/TK true` (ISO 32000-1 §9.3.8 & §11.7.4.3) and text uses transparency or non-Normal blend.
+struct TextKnockoutGroup {
+    gbbox: [u16; 4],
+    gm_idx: u32,
+    next_slot: u8,
+    parent_slot: u8,
+    saved_in_knockout: bool,
+    saved_smask_idx: Option<u16>,
+    saved_soft_mask: Option<(u32, bool)>,
+    saved_page_smask: Option<u16>,
+    stack_depth: usize,
+}
+
 /// Execution state carried across chained `/Contents` streams on a single PDF page.
 pub struct StreamTransduceState {
     pub gs: GraphicsState,
@@ -582,6 +602,7 @@ pub struct StreamTransduceState {
     pub ops_executed: usize,
     pub text_clip: TextClipAccum,
     active_ribbon_layer: Option<DisjointRibbonLayer>,
+    text_ko_group: Option<TextKnockoutGroup>,
 }
 
 impl StreamTransduceState {
@@ -599,6 +620,88 @@ impl StreamTransduceState {
             ops_executed: 0,
             text_clip: TextClipAccum::default(),
             active_ribbon_layer: None,
+            text_ko_group: None,
+        }
+    }
+
+    #[inline]
+    fn ensure_text_knockout_group(&mut self, hidden: bool, page: &mut TransducedPage) {
+        if self.text_ko_group.is_some()
+            || hidden
+            || !self.gs.text_knockout
+            || self.gs.text.render_mode == 3
+        {
+            return;
+        }
+        let needs_ko = self.gs.fill_alpha < 0.9999
+            || self.gs.stroke_alpha < 0.9999
+            || self.gs.blend_mode != PdfBlendMode::Normal
+            || self.gs.smask_idx.is_some();
+        if !needs_ko {
+            return;
+        }
+        self.flush_ribbon_layer(page);
+        let parent_slot = self.gs.group_slot;
+        let next_slot = parent_slot.saturating_add(1);
+        let sc_rect = RectF32::new(
+            self.gs.scissor.x0 as f32,
+            self.gs.scissor.y0 as f32,
+            self.gs.scissor.x1 as f32,
+            self.gs.scissor.y1 as f32,
+        );
+        if let Some((gbbox, gm_idx)) = page.emit_group_push_with_meta(
+            sc_rect,
+            self.gs.scissor,
+            next_slot,
+            parent_slot,
+            false,
+            true,
+            self.gs.alpha_is_shape,
+            self.gs.smask_idx,
+            self.gs.soft_mask.is_some_and(|(_, l)| l),
+        ) {
+            let saved_in_knockout = self.gs.in_knockout_group;
+            let saved_smask_idx = self.gs.smask_idx;
+            let saved_soft_mask = self.gs.soft_mask;
+            let saved_page_smask = page.active_smask_idx;
+            self.gs.group_slot = next_slot;
+            self.gs.in_knockout_group = true;
+            self.gs.smask_idx = None;
+            self.gs.soft_mask = None;
+            page.active_smask_idx = None;
+            self.text_ko_group = Some(TextKnockoutGroup {
+                gbbox,
+                gm_idx,
+                next_slot,
+                parent_slot,
+                saved_in_knockout,
+                saved_smask_idx,
+                saved_soft_mask,
+                saved_page_smask,
+                stack_depth: self.stack.len(),
+            });
+        }
+    }
+
+    #[inline]
+    fn close_text_knockout_group(&mut self, page: &mut TransducedPage) {
+        if let Some(ko) = self.text_ko_group.take() {
+            self.flush_ribbon_layer(page);
+            self.gs.group_slot = ko.parent_slot;
+            self.gs.in_knockout_group = ko.saved_in_knockout;
+            self.gs.smask_idx = ko.saved_smask_idx;
+            self.gs.soft_mask = ko.saved_soft_mask;
+            page.active_smask_idx = ko.saved_page_smask;
+            page.emit_group_pop_with_meta(
+                ko.gbbox,
+                ko.next_slot,
+                ko.parent_slot,
+                PdfBlendMode::Normal,
+                1.0,
+                ko.gm_idx,
+                ko.saved_smask_idx.is_some(),
+                ko.saved_soft_mask.is_some_and(|(_, l)| l),
+            );
         }
     }
 
@@ -753,10 +856,12 @@ impl StreamTransduceState {
         self.ops_executed = 0;
         self.text_clip.clear();
         self.active_ribbon_layer = None;
+        self.text_ko_group = None;
     }
 
     /// Pop any unclosed `q` frames and non-rectilinear clips cleanly at end of stream.
     pub fn finish(&mut self, page: &mut TransducedPage) {
+        self.close_text_knockout_group(page);
         self.flush_ribbon_layer(page);
         while self.gs.clip_pushes_in_frame > 0 {
             self.gs.clip_pushes_in_frame -= 1;
@@ -850,10 +955,66 @@ fn pull_next_token(
                     continue;
                 }
                 if produced == 0 && !stream.is_eof() {
-                    // Single token exceeded the entire 64 KiB ring (e.g. giant malformed string):
-                    // drop 1 byte to guarantee strict forward progress on hostile input!
-                    if !stream.available().is_empty() {
+                    // Single token exceeded the entire 64 KiB ring (e.g. a 100 MB hostile string):
+                    // drain it in full-window chunks (bounded to 4 MiB) instead of dropping 1 byte
+                    // per 64 KiB rescan (`O(N * 64 KiB)`).
+                    let first = stream.available().first().copied();
+                    let mut skipped = 0usize;
+                    const MAX_OVERSIZED_TOKEN: usize = 4 * 1024 * 1024;
+                    if first == Some(b'(') {
                         stream.consume(1);
+                        let mut depth = 1u32;
+                        let mut esc = false;
+                        while depth > 0 {
+                            let _ = stream.ensure_filled()?;
+                            let win = stream.available();
+                            if win.is_empty() {
+                                break;
+                            }
+                            let mut idx = 0usize;
+                            while idx < win.len() && depth > 0 {
+                                let b = win[idx];
+                                idx += 1;
+                                if esc {
+                                    esc = false;
+                                } else if b == b'\\' {
+                                    esc = true;
+                                } else if b == b'(' {
+                                    depth = depth.saturating_add(1);
+                                } else if b == b')' {
+                                    depth -= 1;
+                                }
+                            }
+                            stream.consume(idx);
+                            skipped = skipped.saturating_add(idx);
+                            if skipped > MAX_OVERSIZED_TOKEN {
+                                return Err(PdfError::LimitExceeded("oversized_content_token"));
+                            }
+                        }
+                        return Ok(PulledToken::Str(SmallVec::new()));
+                    } else if first == Some(b'<') {
+                        stream.consume(1);
+                        loop {
+                            let _ = stream.ensure_filled()?;
+                            let win = stream.available();
+                            if win.is_empty() {
+                                break;
+                            }
+                            if let Some(pos) = win.iter().position(|&b| b == b'>') {
+                                stream.consume(pos + 1);
+                                break;
+                            }
+                            let n = win.len();
+                            stream.consume(n);
+                            skipped = skipped.saturating_add(n);
+                            if skipped > MAX_OVERSIZED_TOKEN {
+                                return Err(PdfError::LimitExceeded("oversized_content_token"));
+                            }
+                        }
+                        return Ok(PulledToken::HexStr(SmallVec::new()));
+                    } else if !stream.available().is_empty() {
+                        let n = stream.available().len();
+                        stream.consume(n);
                     } else {
                         return Ok(PulledToken::Eof);
                     }
@@ -1038,6 +1199,14 @@ fn pull_inline_image(
             .map(|(_, v)| v)
     };
     let has_filter = get_d(b"F", b"Filter").is_some();
+    let is_flate = match get_d(b"F", b"Filter") {
+        Some(TransduceOperand::Name(n)) => matches!(n.as_slice(), b"Fl" | b"FlateDecode"),
+        Some(TransduceOperand::Array(arr)) => arr
+            .first()
+            .and_then(TransduceOperand::as_name)
+            .is_some_and(|n| matches!(n, b"Fl" | b"FlateDecode")),
+        _ => false,
+    };
     let expected_raw_min: usize = if !has_filter {
         let w = get_d(b"W", b"Width")
             .and_then(TransduceOperand::as_f64)
@@ -1084,9 +1253,105 @@ fn pull_inline_image(
         0
     };
 
-    // Read raw inline image payload up to `<ws>EI<ws|eof>` bounded to 4 MiB.
+    // Incremental O(N) DEFLATE StreamEnd tracker for Flate-compressed inline images so literal
+    // ` EI ` sequences inside uncompressed stored blocks never prematurely terminate the image
+    // AND millions of false `EI` sequences never cause O(N^2) re-decompression.
+    struct IncrementalFlateProbe {
+        dec: flate2::Decompress,
+        zlib_mode: bool,
+        fed_total: usize,
+        out_total: usize,
+        done: bool,
+    }
+    impl IncrementalFlateProbe {
+        fn new() -> Self {
+            Self {
+                dec: flate2::Decompress::new(true),
+                zlib_mode: true,
+                fed_total: 0,
+                out_total: 0,
+                done: false,
+            }
+        }
+        fn feed_slice(&mut self, mut slice: &[u8]) -> core::result::Result<(), ()> {
+            let mut scratch = [0u8; 4096];
+            while !slice.is_empty() && !self.done {
+                let prev_in = self.dec.total_in();
+                let prev_out = self.dec.total_out();
+                match self
+                    .dec
+                    .decompress(slice, &mut scratch, flate2::FlushDecompress::None)
+                {
+                    Ok(flate2::Status::StreamEnd) => {
+                        let consumed = (self.dec.total_in() - prev_in) as usize;
+                        self.fed_total += consumed;
+                        self.done = true;
+                        return Ok(());
+                    }
+                    Ok(flate2::Status::Ok) | Ok(flate2::Status::BufError) => {
+                        let consumed = (self.dec.total_in() - prev_in) as usize;
+                        let produced = (self.dec.total_out() - prev_out) as usize;
+                        slice = &slice[consumed..];
+                        self.fed_total += consumed;
+                        self.out_total += produced;
+                        if self.out_total > 64 * 1024 * 1024 {
+                            self.done = true;
+                            return Ok(());
+                        }
+                        if consumed == 0 && produced == 0 {
+                            break;
+                        }
+                    }
+                    Err(_) => return Err(()),
+                }
+            }
+            Ok(())
+        }
+        fn is_complete(&mut self, prefix: &[u8], suffix: &[u8]) -> bool {
+            if self.done {
+                return true;
+            }
+            for _attempt in 0..2 {
+                let mut err = false;
+                if self.fed_total < prefix.len()
+                    && self.feed_slice(&prefix[self.fed_total..]).is_err()
+                {
+                    err = true;
+                }
+                if !err && !self.done {
+                    let suf_off = self.fed_total.saturating_sub(prefix.len());
+                    if suf_off < suffix.len() && self.feed_slice(&suffix[suf_off..]).is_err() {
+                        err = true;
+                    }
+                }
+                if !err {
+                    return self.done;
+                }
+                if self.zlib_mode {
+                    // Retry once as raw DEFLATE (no 2-byte zlib header).
+                    self.dec = flate2::Decompress::new(false);
+                    self.zlib_mode = false;
+                    self.fed_total = 0;
+                    self.out_total = 0;
+                } else {
+                    self.done = true;
+                    return true;
+                }
+            }
+            self.done = true;
+            true
+        }
+    }
+    let mut flate_probe = if is_flate {
+        Some(IncrementalFlateProbe::new())
+    } else {
+        None
+    };
+
+    // Read raw inline image payload up to `<ws>EI<ws|eof>` bounded to 16 MiB.
     let mut img_bytes = Vec::new();
-    const MAX_INLINE_IMG: usize = 4 * 1024 * 1024;
+    let mut discarded = false;
+    const MAX_INLINE_IMG: usize = 16 * 1024 * 1024;
     loop {
         let _ = stream.ensure_filled()?;
         let eof = stream.is_eof();
@@ -1094,14 +1359,14 @@ fn pull_inline_image(
         if win.is_empty() {
             break;
         }
-        // Scan for `EI` bounded by whitespace (and past `expected_raw_min` for uncompressed data)
+        // Scan for `EI` bounded by whitespace (and past `expected_raw_min` / Flate StreamEnd)
         let mut found: Option<(usize, usize)> = None;
         for i in 0..win.len().saturating_sub(1) {
             if win[i] == b'E' && win[i + 1] == b'I' {
                 let prev_ws = if i > 0 {
                     is_pdf_ws(win[i - 1])
                 } else {
-                    img_bytes.last().is_none_or(|&b| is_pdf_ws(b))
+                    discarded || img_bytes.last().is_none_or(|&b| is_pdf_ws(b))
                 };
                 let next_ws = if i + 2 < win.len() {
                     is_pdf_ws(win[i + 2])
@@ -1114,7 +1379,12 @@ fn pull_inline_image(
                     } else {
                         i
                     };
-                    if img_bytes.len() + trim_end >= expected_raw_min {
+                    if discarded
+                        || (img_bytes.len() + trim_end >= expected_raw_min
+                            && flate_probe
+                                .as_mut()
+                                .is_none_or(|p| p.is_complete(&img_bytes, &win[..trim_end])))
+                    {
                         found = Some((trim_end, i + 2));
                         break;
                     }
@@ -1122,21 +1392,25 @@ fn pull_inline_image(
             }
         }
         if let Some((payload_end, consume_end)) = found {
-            img_bytes.extend_from_slice(&win[..payload_end]);
+            if !discarded {
+                img_bytes.extend_from_slice(&win[..payload_end]);
+            }
             stream.consume(consume_end);
             break;
         }
         // Keep 3-byte overlap in case `EI` straddles a refill boundary
         if eof {
-            // Lenient fallback for non-conforming PDFs omitting whitespace before `EI` at stream tail.
-            let mut tail_end = win.len();
-            while tail_end > 0 && is_pdf_ws(win[tail_end - 1]) {
-                tail_end -= 1;
-            }
-            if tail_end >= 2 && win[tail_end - 2] == b'E' && win[tail_end - 1] == b'I' {
-                img_bytes.extend_from_slice(&win[..tail_end - 2]);
-            } else {
-                img_bytes.extend_from_slice(win);
+            if !discarded {
+                // Lenient fallback for non-conforming PDFs omitting whitespace before `EI` at stream tail.
+                let mut tail_end = win.len();
+                while tail_end > 0 && is_pdf_ws(win[tail_end - 1]) {
+                    tail_end -= 1;
+                }
+                if tail_end >= 2 && win[tail_end - 2] == b'E' && win[tail_end - 1] == b'I' {
+                    img_bytes.extend_from_slice(&win[..tail_end - 2]);
+                } else {
+                    img_bytes.extend_from_slice(win);
+                }
             }
             let n = win.len();
             stream.consume(n);
@@ -1144,15 +1418,20 @@ fn pull_inline_image(
         }
         let take = win.len().saturating_sub(3);
         if take > 0 {
-            if img_bytes.len() + take > MAX_INLINE_IMG {
-                stream.consume(take);
-                return Ok((dict, Vec::new()));
+            if !discarded {
+                if img_bytes.len() + take > MAX_INLINE_IMG {
+                    img_bytes.clear();
+                    discarded = true;
+                } else {
+                    img_bytes.extend_from_slice(&win[..take]);
+                }
             }
-            img_bytes.extend_from_slice(&win[..take]);
             stream.consume(take);
         } else if stream.force_refill()? == 0 {
             let n = stream.available().len();
-            img_bytes.extend_from_slice(stream.available());
+            if !discarded {
+                img_bytes.extend_from_slice(stream.available());
+            }
             stream.consume(n);
             break;
         }
@@ -1240,13 +1519,16 @@ fn apply_pending_clip(
     state: &mut StreamTransduceState,
     atlas: &BandCurveAtlas,
     page: &mut TransducedPage,
-) {
+) -> Result<()> {
     let Some(even_odd) = state.pending_clip.take() else {
-        return;
+        return Ok(());
     };
     state.flush_ribbon_layer(page);
     if state.path.is_empty() {
-        return;
+        return Ok(());
+    }
+    if state.path.els.len() > 4_000_000 {
+        return Err(PdfError::LimitExceeded("max_clip_segments"));
     }
 
     // Rectilinear Scissor Fast Path (`x y w h re W n` under axis-aligned CTM -> 0 GPU instances!)
@@ -1268,7 +1550,7 @@ fn apply_pending_clip(
             x1: b[2],
             y1: b[3],
         });
-        return;
+        return Ok(());
     }
 
     // Arbitrary / rotated clip -> compile into `BandCurveAtlas` and emit `PrimKind::ClipPush`,
@@ -1310,7 +1592,7 @@ fn apply_pending_clip(
                     x1: b[2],
                     y1: b[3],
                 });
-                return;
+                return Ok(());
             } else {
                 state.gs.scissor = ScissorRect {
                     x0: 0,
@@ -1318,7 +1600,7 @@ fn apply_pending_clip(
                     x1: 0,
                     y1: 0,
                 };
-                return;
+                return Ok(());
             }
         }
     }
@@ -1371,7 +1653,7 @@ fn apply_pending_clip(
                     x1: b[2],
                     y1: b[3],
                 });
-                return;
+                return Ok(());
             } else {
                 state.gs.scissor = ScissorRect {
                     x0: 0,
@@ -1379,7 +1661,7 @@ fn apply_pending_clip(
                     x1: 0,
                     y1: 0,
                 };
-                return;
+                return Ok(());
             }
         }
     }
@@ -1435,6 +1717,7 @@ fn apply_pending_clip(
             y1: 0,
         };
     }
+    Ok(())
 }
 
 /// Paint combined fill + stroke (`B`, `B*`, `b`, `b*`). Per ISO 32000-1 §11.7.4.4, when the stroke
@@ -1529,6 +1812,13 @@ fn execute_operator(
             }
         }
         b"Q" => {
+            if state
+                .text_ko_group
+                .as_ref()
+                .is_some_and(|ko| ko.stack_depth >= state.stack.len())
+            {
+                state.close_text_knockout_group(page);
+            }
             let need_flush = state.gs.clip_pushes_in_frame > 0
                 || state.stack.last().is_some_and(|p| {
                     p.scissor != state.gs.scissor || p.group_slot != state.gs.group_slot
@@ -1647,18 +1937,27 @@ fn execute_operator(
 
         // ---- Path Construction ----
         b"m" if ops.len() >= 2 => {
+            if state.path.els.len() >= 10_000_000 {
+                return Err(PdfError::LimitExceeded("max_path_segments"));
+            }
             let n = ops.len();
             if let (Some(x), Some(y)) = (ops[n - 2].as_f64(), ops[n - 1].as_f64()) {
                 state.path.move_to(x, y);
             }
         }
         b"l" if ops.len() >= 2 => {
+            if state.path.els.len() >= 10_000_000 {
+                return Err(PdfError::LimitExceeded("max_path_segments"));
+            }
             let n = ops.len();
             if let (Some(x), Some(y)) = (ops[n - 2].as_f64(), ops[n - 1].as_f64()) {
                 state.path.line_to(x, y);
             }
         }
         b"c" if ops.len() >= 6 => {
+            if state.path.els.len() >= 10_000_000 {
+                return Err(PdfError::LimitExceeded("max_path_segments"));
+            }
             let n = ops.len();
             if let (Some(x1), Some(y1), Some(x2), Some(y2), Some(x3), Some(y3)) = (
                 ops[n - 6].as_f64(),
@@ -1672,6 +1971,9 @@ fn execute_operator(
             }
         }
         b"v" if ops.len() >= 4 => {
+            if state.path.els.len() >= 10_000_000 {
+                return Err(PdfError::LimitExceeded("max_path_segments"));
+            }
             let n = ops.len();
             if let (Some(x2), Some(y2), Some(x3), Some(y3)) = (
                 ops[n - 4].as_f64(),
@@ -1684,6 +1986,9 @@ fn execute_operator(
             }
         }
         b"y" if ops.len() >= 4 => {
+            if state.path.els.len() >= 10_000_000 {
+                return Err(PdfError::LimitExceeded("max_path_segments"));
+            }
             let n = ops.len();
             if let (Some(x1), Some(y1), Some(x3), Some(y3)) = (
                 ops[n - 4].as_f64(),
@@ -1696,6 +2001,9 @@ fn execute_operator(
         }
         b"h" => state.path.close(),
         b"re" if ops.len() >= 4 => {
+            if state.path.els.len() >= 10_000_000 {
+                return Err(PdfError::LimitExceeded("max_path_segments"));
+            }
             let n = ops.len();
             if let (Some(x), Some(y), Some(w), Some(h)) = (
                 ops[n - 4].as_f64(),
@@ -1715,7 +2023,7 @@ fn execute_operator(
 
         // ---- Path Painting Operators ----
         b"n" => {
-            apply_pending_clip(state, atlas, page);
+            apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
         b"S" => {
@@ -1723,7 +2031,7 @@ fn execute_operator(
                 state.flush_ribbon_layer(page);
                 transduce_stroke_path(&state.path, &state.gs, atlas, page);
             }
-            apply_pending_clip(state, atlas, page);
+            apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
         b"s" => {
@@ -1732,7 +2040,7 @@ fn execute_operator(
                 state.flush_ribbon_layer(page);
                 transduce_stroke_path(&state.path, &state.gs, atlas, page);
             }
-            apply_pending_clip(state, atlas, page);
+            apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
         b"f" | b"F" => {
@@ -1744,7 +2052,7 @@ fn execute_operator(
                     transduce_fill_path(&state.path, false, &state.gs, atlas, page);
                 }
             }
-            apply_pending_clip(state, atlas, page);
+            apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
         b"f*" => {
@@ -1756,7 +2064,7 @@ fn execute_operator(
                     transduce_fill_path(&state.path, true, &state.gs, atlas, page);
                 }
             }
-            apply_pending_clip(state, atlas, page);
+            apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
         b"B" => {
@@ -1764,7 +2072,7 @@ fn execute_operator(
             if !hidden {
                 paint_fill_and_stroke(state, res, false, atlas, page)?;
             }
-            apply_pending_clip(state, atlas, page);
+            apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
         b"B*" => {
@@ -1772,7 +2080,7 @@ fn execute_operator(
             if !hidden {
                 paint_fill_and_stroke(state, res, true, atlas, page)?;
             }
-            apply_pending_clip(state, atlas, page);
+            apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
         b"b" => {
@@ -1781,7 +2089,7 @@ fn execute_operator(
             if !hidden {
                 paint_fill_and_stroke(state, res, false, atlas, page)?;
             }
-            apply_pending_clip(state, atlas, page);
+            apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
         b"b*" => {
@@ -1790,24 +2098,34 @@ fn execute_operator(
             if !hidden {
                 paint_fill_and_stroke(state, res, true, atlas, page)?;
             }
-            apply_pending_clip(state, atlas, page);
+            apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
 
-        // ---- Color Spaces & Colors ----
+        // ---- Color Spaces & Colors (ISO 32000-1 §8.6.5.6 DefaultGray / DefaultRGB / DefaultCMYK) ----
         b"g" if !state.gs.ignore_color_ops => {
             if let Some(v) = ops.last().and_then(TransduceOperand::as_f32) {
                 let g = v.clamp(0.0, 1.0);
-                state.gs.fill_cs = ColorSpace::DeviceGray;
-                state.gs.fill_rgb = [g, g, g];
+                if let Some(def_cs) = res.resolve_default_device_cs(0) {
+                    state.gs.fill_rgb = def_cs.to_srgb(&[g], 4096);
+                    state.gs.fill_cs = def_cs;
+                } else {
+                    state.gs.fill_cs = ColorSpace::DeviceGray;
+                    state.gs.fill_rgb = [g, g, g];
+                }
                 state.gs.fill_pattern = None;
             }
         }
         b"G" if !state.gs.ignore_color_ops => {
             if let Some(v) = ops.last().and_then(TransduceOperand::as_f32) {
                 let g = v.clamp(0.0, 1.0);
-                state.gs.stroke_cs = ColorSpace::DeviceGray;
-                state.gs.stroke_rgb = [g, g, g];
+                if let Some(def_cs) = res.resolve_default_device_cs(0) {
+                    state.gs.stroke_rgb = def_cs.to_srgb(&[g], 4096);
+                    state.gs.stroke_cs = def_cs;
+                } else {
+                    state.gs.stroke_cs = ColorSpace::DeviceGray;
+                    state.gs.stroke_rgb = [g, g, g];
+                }
                 state.gs.stroke_pattern = None;
             }
         }
@@ -1818,8 +2136,14 @@ fn execute_operator(
                 ops[n - 2].as_f32(),
                 ops[n - 1].as_f32(),
             ) {
-                state.gs.fill_cs = ColorSpace::DeviceRGB;
-                state.gs.fill_rgb = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+                let rgb = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+                if let Some(def_cs) = res.resolve_default_device_cs(1) {
+                    state.gs.fill_rgb = def_cs.to_srgb(&rgb, 4096);
+                    state.gs.fill_cs = def_cs;
+                } else {
+                    state.gs.fill_cs = ColorSpace::DeviceRGB;
+                    state.gs.fill_rgb = rgb;
+                }
                 state.gs.fill_pattern = None;
             }
         }
@@ -1830,8 +2154,14 @@ fn execute_operator(
                 ops[n - 2].as_f32(),
                 ops[n - 1].as_f32(),
             ) {
-                state.gs.stroke_cs = ColorSpace::DeviceRGB;
-                state.gs.stroke_rgb = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+                let rgb = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+                if let Some(def_cs) = res.resolve_default_device_cs(1) {
+                    state.gs.stroke_rgb = def_cs.to_srgb(&rgb, 4096);
+                    state.gs.stroke_cs = def_cs;
+                } else {
+                    state.gs.stroke_cs = ColorSpace::DeviceRGB;
+                    state.gs.stroke_rgb = rgb;
+                }
                 state.gs.stroke_pattern = None;
             }
         }
@@ -1843,8 +2173,13 @@ fn execute_operator(
                 ops[n - 2].as_f32(),
                 ops[n - 1].as_f32(),
             ) {
-                state.gs.fill_cs = ColorSpace::DeviceCMYK;
-                state.gs.fill_rgb = crate::color::cmyk_to_srgb(c, m, y, k);
+                if let Some(def_cs) = res.resolve_default_device_cs(2) {
+                    state.gs.fill_rgb = def_cs.to_srgb(&[c, m, y, k], 4096);
+                    state.gs.fill_cs = def_cs;
+                } else {
+                    state.gs.fill_cs = ColorSpace::DeviceCMYK;
+                    state.gs.fill_rgb = crate::color::cmyk_to_srgb(c, m, y, k);
+                }
                 state.gs.fill_pattern = None;
             }
         }
@@ -1856,8 +2191,13 @@ fn execute_operator(
                 ops[n - 2].as_f32(),
                 ops[n - 1].as_f32(),
             ) {
-                state.gs.stroke_cs = ColorSpace::DeviceCMYK;
-                state.gs.stroke_rgb = crate::color::cmyk_to_srgb(c, m, y, k);
+                if let Some(def_cs) = res.resolve_default_device_cs(2) {
+                    state.gs.stroke_rgb = def_cs.to_srgb(&[c, m, y, k], 4096);
+                    state.gs.stroke_cs = def_cs;
+                } else {
+                    state.gs.stroke_cs = ColorSpace::DeviceCMYK;
+                    state.gs.stroke_rgb = crate::color::cmyk_to_srgb(c, m, y, k);
+                }
                 state.gs.stroke_pattern = None;
             }
         }
@@ -1914,11 +2254,13 @@ fn execute_operator(
 
         // ---- Text Objects & Text State ----
         b"BT" => {
+            state.close_text_knockout_group(page);
             state.gs.text.tm = Affine2DF64::IDENTITY;
             state.gs.text.tlm = Affine2DF64::IDENTITY;
             state.text_clip.clear();
         }
         b"ET" => {
+            state.close_text_knockout_group(page);
             if state.text_clip.active {
                 state.flush_ribbon_layer(page);
                 if !state.text_clip.verbs.is_empty() && !state.text_clip.bbox.is_empty() {
@@ -2041,6 +2383,7 @@ fn execute_operator(
                     .last()
                     .is_some_and(|op| op.decode_pdf_bytes_into(&mut dec_buf))
                 {
+                    state.ensure_text_knockout_group(hidden, page);
                     res.emit_text_bytes(
                         font_id,
                         &dec_buf,
@@ -2068,6 +2411,7 @@ fn execute_operator(
                     .last()
                     .is_some_and(|op| op.decode_pdf_bytes_into(&mut dec_buf))
                 {
+                    state.ensure_text_knockout_group(hidden, page);
                     res.emit_text_bytes(
                         font_id,
                         &dec_buf,
@@ -2099,6 +2443,7 @@ fn execute_operator(
             if let Some(font_id) = state.gs.text.font_id {
                 let mut dec_buf = SmallVec::<[u8; 64]>::new();
                 if ops[n - 1].decode_pdf_bytes_into(&mut dec_buf) {
+                    state.ensure_text_knockout_group(hidden, page);
                     res.emit_text_bytes(
                         font_id,
                         &dec_buf,
@@ -2114,11 +2459,12 @@ fn execute_operator(
         b"TJ" => {
             flush_opt_ribbon(&mut state.active_ribbon_layer, page);
             if let Some(font_id) = state.gs.text.font_id {
+                state.ensure_text_knockout_group(hidden, page);
                 let hscale = state.gs.text.horiz_scale as f64;
                 let fsize = state.gs.text.font_size as f64;
                 let is_vert = res.is_font_vertical(font_id);
                 let mut dec_buf = SmallVec::<[u8; 64]>::new();
-                let items: &[TransduceOperand] = match ops.last() {
+                let items: &[TransduceOperand] = match state.operands.last() {
                     Some(TransduceOperand::Array(v)) => v.as_slice(),
                     Some(&TransduceOperand::ArraySpan(start, len)) => {
                         let s = start as usize;

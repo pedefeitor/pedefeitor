@@ -477,6 +477,13 @@ impl TransducePathBuilder {
             self.move_to(x, y);
             return;
         }
+        if matches!(self.els.last(), Some(PathEl::ClosePath)) {
+            // ISO 32000-1 Table 59: `h` terminates the subpath leaving current point at `subpath_start`;
+            // a subsequent segment begins a new subpath from that current point.
+            self.els
+                .push(PathEl::MoveTo(Point::new(self.cur.0, self.cur.1)));
+            self.subpath_start = self.cur;
+        }
         self.single_rect = None;
         self.els.push(PathEl::LineTo(Point::new(x, y)));
         self.cur = (x, y);
@@ -486,6 +493,10 @@ impl TransducePathBuilder {
     pub fn quad_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
         if !self.has_cur {
             self.move_to(x1, y1);
+        } else if matches!(self.els.last(), Some(PathEl::ClosePath)) {
+            self.els
+                .push(PathEl::MoveTo(Point::new(self.cur.0, self.cur.1)));
+            self.subpath_start = self.cur;
         }
         self.single_rect = None;
         self.has_curves = true;
@@ -498,6 +509,10 @@ impl TransducePathBuilder {
     pub fn curve_to(&mut self, x1: f64, y1: f64, x2: f64, y2: f64, x3: f64, y3: f64) {
         if !self.has_cur {
             self.move_to(x1, y1);
+        } else if matches!(self.els.last(), Some(PathEl::ClosePath)) {
+            self.els
+                .push(PathEl::MoveTo(Point::new(self.cur.0, self.cur.1)));
+            self.subpath_start = self.cur;
         }
         self.single_rect = None;
         self.has_curves = true;
@@ -993,7 +1008,7 @@ pub fn compute_subpixel_dash_duty(
         return None;
     }
     let est_cycles = total_len / period;
-    if period < 0.05 || est_cycles > 4096.0 || !est_cycles.is_finite() {
+    if period < 0.05 || est_cycles > 65_536.0 || !est_cycles.is_finite() {
         let mut covered = 0.0f64;
         let cap_ext = if line_cap == LineCap::Butt {
             0.0
@@ -1054,7 +1069,7 @@ fn sanitize_dashes(
     }
 
     let est_cycles = total_len / period;
-    if period < 0.05 || est_cycles > 4096.0 || !est_cycles.is_finite() {
+    if period < 0.05 || est_cycles > 65_536.0 || !est_cycles.is_finite() {
         let mut covered = 0.0f64;
         let cap_ext = if line_cap == LineCap::Butt {
             0.0
@@ -1180,8 +1195,10 @@ fn prepare_stroke_path(
             }
             *total_len += sub_len;
         } else {
+            let had_seg = sub_elems.len() > 1;
             sub_elems.clear();
             if round_cap
+                && had_seg
                 && let Some(p) = sub_start
                 && p.x.is_finite()
                 && p.y.is_finite()
@@ -1352,6 +1369,648 @@ fn is_axis_aligned_stroke(els: &[PathEl], ctm: Affine2DF64) -> bool {
     has_seg
 }
 
+/// Liang-Barsky exact line-segment vs AABB clipping returning `(t0, t1) ⊆ [0, 1]` where
+/// `p0 + t * (p1 - p0)` lies inside `[rx0, ry0, rx1, ry1]`.
+#[inline]
+fn clip_seg_to_rect(p0: (f64, f64), p1: (f64, f64), rect: [f64; 4]) -> Option<(f64, f64)> {
+    let dx = p1.0 - p0.0;
+    let dy = p1.1 - p0.1;
+    let mut t0 = 0.0f64;
+    let mut t1 = 1.0f64;
+    let checks = [
+        (-dx, p0.0 - rect[0]),
+        (dx, rect[2] - p0.0),
+        (-dy, p0.1 - rect[1]),
+        (dy, rect[3] - p0.1),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    (t0 <= t1).then_some((t0, t1))
+}
+
+#[inline]
+fn push_ccw_poly(out: &mut BezPath, pts: &[(f64, f64)]) {
+    if pts.len() < 3 {
+        return;
+    }
+    let mut area2 = 0.0f64;
+    for i in 0..pts.len() {
+        let a = pts[i];
+        let b = pts[(i + 1) % pts.len()];
+        area2 += a.0 * b.1 - b.0 * a.1;
+    }
+    if !area2.is_finite() || area2.abs() < 1e-12 {
+        return;
+    }
+    if area2 > 0.0 {
+        out.push(PathEl::MoveTo(Point::new(pts[0].0, pts[0].1)));
+        for &p in &pts[1..] {
+            out.push(PathEl::LineTo(Point::new(p.0, p.1)));
+        }
+    } else {
+        out.push(PathEl::MoveTo(Point::new(
+            pts[pts.len() - 1].0,
+            pts[pts.len() - 1].1,
+        )));
+        for &p in pts[..pts.len() - 1].iter().rev() {
+            out.push(PathEl::LineTo(Point::new(p.0, p.1)));
+        }
+    }
+    out.push(PathEl::ClosePath);
+}
+
+#[inline]
+fn push_ccw_circle(out: &mut BezPath, cx: f64, cy: f64, r: f64) {
+    if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || r <= 1e-6 {
+        return;
+    }
+    const KAPPA: f64 = 0.552_284_749_830_793_6;
+    let k = r * KAPPA;
+    out.push(PathEl::MoveTo(Point::new(cx + r, cy)));
+    out.push(PathEl::CurveTo(
+        Point::new(cx + r, cy + k),
+        Point::new(cx + k, cy + r),
+        Point::new(cx, cy + r),
+    ));
+    out.push(PathEl::CurveTo(
+        Point::new(cx - k, cy + r),
+        Point::new(cx - r, cy + k),
+        Point::new(cx - r, cy),
+    ));
+    out.push(PathEl::CurveTo(
+        Point::new(cx - r, cy - k),
+        Point::new(cx - k, cy - r),
+        Point::new(cx, cy - r),
+    ));
+    out.push(PathEl::CurveTo(
+        Point::new(cx + k, cy - r),
+        Point::new(cx + r, cy - k),
+        Point::new(cx + r, cy),
+    ));
+    out.push(PathEl::ClosePath);
+}
+
+/// Strictly positive-winding (`NonZero` union) polygonal stroker for straight-segment subpaths.
+/// Eliminates inner-contour self-intersection holes produced by offset-curve strokers when
+/// `half_width` exceeds the inscribed radius of a small closed polygon (e.g. thick bevel/round
+/// joins on tiny rectangles or polygons).
+fn stroke_straight_polygon_positive_winding(
+    path: &[PathEl],
+    half_w: f64,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f64,
+    cull_rect: [f64; 4],
+) -> BezPath {
+    let mut out = BezPath::new();
+    let ml2 = (miter_limit.clamp(1.0, 1000.0)) * (miter_limit.clamp(1.0, 1000.0));
+    let mut sub_pts: Vec<(f64, f64)> = Vec::new();
+    let mut had_seg = false;
+
+    let flush_sub =
+        |out: &mut BezPath, sub_pts: &mut Vec<(f64, f64)>, closed: bool, had_seg: bool| {
+            if sub_pts.is_empty() {
+                return;
+            }
+            let mut bb = [
+                f64::INFINITY,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NEG_INFINITY,
+            ];
+            for &(x, y) in sub_pts.iter() {
+                bb[0] = bb[0].min(x);
+                bb[1] = bb[1].min(y);
+                bb[2] = bb[2].max(x);
+                bb[3] = bb[3].max(y);
+            }
+            if bb[2] < cull_rect[0]
+                || bb[0] > cull_rect[2]
+                || bb[3] < cull_rect[1]
+                || bb[1] > cull_rect[3]
+            {
+                sub_pts.clear();
+                return;
+            }
+
+            type DirSeg = ((f64, f64), (f64, f64), (f64, f64));
+            let mut segs: smallvec::SmallVec<[DirSeg; 8]> = smallvec::SmallVec::new();
+            for w in sub_pts.windows(2) {
+                let a = w[0];
+                let b = w[1];
+                let len = (b.0 - a.0).hypot(b.1 - a.1);
+                if len > 1e-7 && len.is_finite() {
+                    segs.push((a, b, ((b.0 - a.0) / len, (b.1 - a.1) / len)));
+                }
+            }
+            if closed && sub_pts.len() >= 2 {
+                let a = *sub_pts.last().unwrap();
+                let b = sub_pts[0];
+                let len = (b.0 - a.0).hypot(b.1 - a.1);
+                if len > 1e-7 && len.is_finite() {
+                    segs.push((a, b, ((b.0 - a.0) / len, (b.1 - a.1) / len)));
+                }
+            }
+
+            if segs.is_empty() {
+                if had_seg && cap == LineCap::Round {
+                    push_ccw_circle(out, sub_pts[0].0, sub_pts[0].1, half_w);
+                }
+                sub_pts.clear();
+                return;
+            }
+
+            for &(a, b, u) in &segs {
+                let nx = -u.1 * half_w;
+                let ny = u.0 * half_w;
+                push_ccw_poly(
+                    out,
+                    &[
+                        (a.0 - nx, a.1 - ny),
+                        (b.0 - nx, b.1 - ny),
+                        (b.0 + nx, b.1 + ny),
+                        (a.0 + nx, a.1 + ny),
+                    ],
+                );
+            }
+
+            let join_count = if closed {
+                segs.len()
+            } else {
+                segs.len().saturating_sub(1)
+            };
+            for i in 0..join_count {
+                let (_, v, u0) = segs[i];
+                let (_, _, u1) = segs[(i + 1) % segs.len()];
+                let cross = u0.0 * u1.1 - u0.1 * u1.0;
+                let dot = u0.0 * u1.0 + u0.1 * u1.1;
+                if cross.abs() < 1e-9 && dot > 0.0 {
+                    continue;
+                }
+                match join {
+                    LineJoin::Round => {
+                        push_ccw_circle(out, v.0, v.1, half_w);
+                    }
+                    LineJoin::Bevel | LineJoin::Miter => {
+                        let s = if cross >= 0.0 { -1.0 } else { 1.0 };
+                        let o0 = (v.0 + s * (-u0.1) * half_w, v.1 + s * u0.0 * half_w);
+                        let o1 = (v.0 + s * (-u1.1) * half_w, v.1 + s * u1.0 * half_w);
+                        let use_miter = join == LineJoin::Miter
+                            && cross.abs() > 1e-7
+                            && (2.0 / (1.0 + dot).max(1e-12)) <= ml2;
+                        if use_miter {
+                            let t = ((o1.0 - o0.0) * u1.1 - (o1.1 - o0.1) * u1.0) / cross;
+                            let m_pt = (o0.0 + t * u0.0, o0.1 + t * u0.1);
+                            push_ccw_poly(out, &[v, o0, m_pt, o1]);
+                        } else {
+                            push_ccw_poly(out, &[v, o0, o1]);
+                        }
+                    }
+                }
+            }
+
+            if !closed {
+                let (start_p, _, start_u) = segs[0];
+                let (_, end_p, end_u) = *segs.last().unwrap();
+                match cap {
+                    LineCap::Butt => {}
+                    LineCap::Round => {
+                        push_ccw_circle(out, start_p.0, start_p.1, half_w);
+                        push_ccw_circle(out, end_p.0, end_p.1, half_w);
+                    }
+                    LineCap::Square => {
+                        let sn = (-start_u.1 * half_w, start_u.0 * half_w);
+                        let sd = (-start_u.0 * half_w, -start_u.1 * half_w);
+                        push_ccw_poly(
+                            out,
+                            &[
+                                (start_p.0 - sn.0, start_p.1 - sn.1),
+                                (start_p.0 + sd.0 - sn.0, start_p.1 + sd.1 - sn.1),
+                                (start_p.0 + sd.0 + sn.0, start_p.1 + sd.1 + sn.1),
+                                (start_p.0 + sn.0, start_p.1 + sn.1),
+                            ],
+                        );
+                        let en = (-end_u.1 * half_w, end_u.0 * half_w);
+                        let ed = (end_u.0 * half_w, end_u.1 * half_w);
+                        push_ccw_poly(
+                            out,
+                            &[
+                                (end_p.0 - en.0, end_p.1 - en.1),
+                                (end_p.0 + ed.0 - en.0, end_p.1 + ed.1 - en.1),
+                                (end_p.0 + ed.0 + en.0, end_p.1 + ed.1 + en.1),
+                                (end_p.0 + en.0, end_p.1 + en.1),
+                            ],
+                        );
+                    }
+                }
+            }
+            sub_pts.clear();
+        };
+
+    for &el in path {
+        match el {
+            PathEl::MoveTo(p) => {
+                flush_sub(&mut out, &mut sub_pts, false, had_seg);
+                sub_pts.push((p.x, p.y));
+                had_seg = false;
+            }
+            PathEl::LineTo(p) => {
+                sub_pts.push((p.x, p.y));
+                had_seg = true;
+            }
+            PathEl::ClosePath => {
+                had_seg = true;
+                flush_sub(&mut out, &mut sub_pts, true, had_seg);
+                had_seg = false;
+            }
+            _ => {}
+        }
+    }
+    flush_sub(&mut out, &mut sub_pts, false, had_seg);
+    out
+}
+
+/// Fast exact phase-preserving analytical dasher for paths composed strictly of straight
+/// single-segment subpaths (`m l`): clips each segment to `cull_rect` via Liang-Barsky while
+/// advancing dash phase by `t_enter * seg_len`, deduplicates identical segments inside a single
+/// `S` operator, and emits positive-winding dash contours directly.
+#[allow(clippy::too_many_arguments)]
+fn try_stroke_dashed_straight_segments(
+    els: &[PathEl],
+    ctm: Affine2DF64,
+    dev_lw: f64,
+    cap: LineCap,
+    raw_dashes: &[f32],
+    raw_phase: f32,
+    scale: f64,
+    cull_rect: [f64; 4],
+) -> Option<(BezPath, f32)> {
+    // Verify the path consists solely of single-segment straight subpaths (`m l`).
+    type StraightSeg = ((f64, f64), (f64, f64), f64);
+    let mut segs: Vec<StraightSeg> = Vec::new();
+    let mut seen: std::collections::HashSet<(u64, u64, u64, u64)> =
+        std::collections::HashSet::new();
+    let mut cur_start: Option<(f64, f64)> = None;
+    let mut seg_in_sub = 0u8;
+    let mut total_visible_len = 0.0f64;
+    for &el in els {
+        match el {
+            PathEl::MoveTo(p) => {
+                cur_start = Some(ctm.transform_point(p.x, p.y));
+                seg_in_sub = 0;
+            }
+            PathEl::LineTo(p) => {
+                if seg_in_sub > 0 {
+                    return None;
+                }
+                let a = cur_start?;
+                let b = ctm.transform_point(p.x, p.y);
+                seg_in_sub = 1;
+                let seg_len = (b.0 - a.0).hypot(b.1 - a.1);
+                if !seg_len.is_finite() || seg_len <= 1e-7 {
+                    continue;
+                }
+                let Some((t0, t1)) = clip_seg_to_rect(a, b, cull_rect) else {
+                    continue;
+                };
+                let q0 = (a.0 + t0 * (b.0 - a.0), a.1 + t0 * (b.1 - a.1));
+                let q1 = (a.0 + t1 * (b.0 - a.0), a.1 + t1 * (b.1 - a.1));
+                let vis_len = (q1.0 - q0.0).hypot(q1.1 - q0.1);
+                if vis_len <= 1e-7 {
+                    continue;
+                }
+                // Deduplicate identical segments within the same `S` operator (ISO 32000-1 §8.5.3.2).
+                let key = (
+                    (q0.0 * 1024.0).round().to_bits(),
+                    (q0.1 * 1024.0).round().to_bits(),
+                    (q1.0 * 1024.0).round().to_bits(),
+                    (q1.1 * 1024.0).round().to_bits(),
+                );
+                if seen.insert(key) {
+                    total_visible_len += vis_len;
+                    segs.push((q0, q1, t0 * seg_len));
+                }
+            }
+            _ => return None,
+        }
+    }
+    let mut out = BezPath::new();
+    if segs.is_empty() {
+        return Some((out, 1.0));
+    }
+    let half_w = dev_lw * 0.5;
+    let emit_dash_seg = |out: &mut BezPath, a: (f64, f64), b: (f64, f64), u: (f64, f64)| {
+        let nx = -u.1 * half_w;
+        let ny = u.0 * half_w;
+        let (a_eff, b_eff) = if cap == LineCap::Square {
+            (
+                (a.0 - u.0 * half_w, a.1 - u.1 * half_w),
+                (b.0 + u.0 * half_w, b.1 + u.1 * half_w),
+            )
+        } else {
+            (a, b)
+        };
+        if (b_eff.0 - a_eff.0).hypot(b_eff.1 - a_eff.1) > 1e-7 {
+            push_ccw_poly(
+                out,
+                &[
+                    (a_eff.0 - nx, a_eff.1 - ny),
+                    (b_eff.0 - nx, b_eff.1 - ny),
+                    (b_eff.0 + nx, b_eff.1 + ny),
+                    (a_eff.0 + nx, a_eff.1 + ny),
+                ],
+            );
+        }
+        if cap == LineCap::Round {
+            push_ccw_circle(out, a.0, a.1, half_w);
+            if (b.0 - a.0).hypot(b.1 - a.1) > 1e-7 {
+                push_ccw_circle(out, b.0, b.1, half_w);
+            }
+        }
+    };
+
+    match sanitize_dashes(
+        raw_dashes,
+        raw_phase,
+        scale as f32,
+        total_visible_len,
+        cap,
+        dev_lw,
+    ) {
+        Ok(Some((base_phase, dashes))) => {
+            let paired: Vec<f64> = if dashes.len() % 2 == 1 {
+                let mut v = Vec::with_capacity(dashes.len() * 2);
+                v.extend_from_slice(&dashes);
+                v.extend_from_slice(&dashes);
+                v
+            } else {
+                dashes
+            };
+            let period: f64 = paired.iter().sum();
+            if period <= 1e-9 {
+                return None;
+            }
+            for (q0, q1, phase_shift) in segs {
+                let vis_len = (q1.0 - q0.0).hypot(q1.1 - q0.1);
+                let u = ((q1.0 - q0.0) / vis_len, (q1.1 - q0.1) / vis_len);
+                let mut p = (base_phase + phase_shift).rem_euclid(period);
+                let mut idx = 0usize;
+                while idx < paired.len() && p >= paired[idx] {
+                    p -= paired[idx];
+                    idx += 1;
+                }
+                if idx >= paired.len() {
+                    idx = 0;
+                    p = 0.0;
+                }
+                let mut s = 0.0f64;
+                let mut rem_in_seg = paired[idx] - p;
+                let mut on = (idx & 1) == 0;
+                while s < vis_len - 1e-9 {
+                    let step = rem_in_seg.min(vis_len - s);
+                    if on && (step > 1e-7 || cap == LineCap::Round) {
+                        let a = (q0.0 + u.0 * s, q0.1 + u.1 * s);
+                        let b = (q0.0 + u.0 * (s + step), q0.1 + u.1 * (s + step));
+                        emit_dash_seg(&mut out, a, b, u);
+                    }
+                    s += step;
+                    idx = (idx + 1) % paired.len();
+                    rem_in_seg = paired[idx];
+                    on = (idx & 1) == 0;
+                }
+            }
+            Some((out, 1.0))
+        }
+        Ok(None) => {
+            for (q0, q1, _) in segs {
+                let vis_len = (q1.0 - q0.0).hypot(q1.1 - q0.1);
+                let u = ((q1.0 - q0.0) / vis_len, (q1.1 - q0.1) / vis_len);
+                emit_dash_seg(&mut out, q0, q1, u);
+            }
+            Some((out, 1.0))
+        }
+        Err(duty) => {
+            if duty <= 1e-4 {
+                return Some((out, 0.0));
+            }
+            for (q0, q1, _) in segs {
+                let vis_len = (q1.0 - q0.0).hypot(q1.1 - q0.1);
+                let u = ((q1.0 - q0.0) / vis_len, (q1.1 - q0.1) / vis_len);
+                emit_dash_seg(&mut out, q0, q1, u);
+            }
+            Some((out, duty))
+        }
+    }
+}
+
+/// Reverse every subpath of `src` in-place order, flipping its winding number at every point
+/// (`w(p) -> -w(p)`) and negating `kurbo::Shape::area()`.
+fn reverse_bezpath_subpaths(src: &BezPath) -> BezPath {
+    enum Seg {
+        Line(Point, Point),
+        Quad(Point, Point, Point),
+        Cubic(Point, Point, Point, Point),
+    }
+    let mut out = BezPath::new();
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut start = Point::ZERO;
+    let mut cur = Point::ZERO;
+    let mut has_cur = false;
+    let flush = |out: &mut BezPath, segs: &mut Vec<Seg>, closed: bool, start: Point, cur: Point| {
+        if closed && (cur.x - start.x).hypot(cur.y - start.y) > 1e-9 {
+            segs.push(Seg::Line(cur, start));
+        }
+        if segs.is_empty() {
+            return;
+        }
+        let end_pt = match segs.last().unwrap() {
+            Seg::Line(_, b) | Seg::Quad(_, _, b) | Seg::Cubic(_, _, _, b) => *b,
+        };
+        out.push(PathEl::MoveTo(end_pt));
+        for s in segs.drain(..).rev() {
+            match s {
+                Seg::Line(a, _) => out.push(PathEl::LineTo(a)),
+                Seg::Quad(a, c1, _) => out.push(PathEl::QuadTo(c1, a)),
+                Seg::Cubic(a, c1, c2, _) => out.push(PathEl::CurveTo(c2, c1, a)),
+            }
+        }
+        if closed {
+            out.push(PathEl::ClosePath);
+        }
+    };
+    for &el in src.elements() {
+        match el {
+            PathEl::MoveTo(p) => {
+                if has_cur {
+                    flush(&mut out, &mut segs, false, start, cur);
+                }
+                start = p;
+                cur = p;
+                has_cur = true;
+            }
+            PathEl::LineTo(p) => {
+                segs.push(Seg::Line(cur, p));
+                cur = p;
+            }
+            PathEl::QuadTo(p1, p2) => {
+                segs.push(Seg::Quad(cur, p1, p2));
+                cur = p2;
+            }
+            PathEl::CurveTo(p1, p2, p3) => {
+                segs.push(Seg::Cubic(cur, p1, p2, p3));
+                cur = p3;
+            }
+            PathEl::ClosePath => {
+                if has_cur {
+                    flush(&mut out, &mut segs, true, start, cur);
+                    cur = start;
+                }
+            }
+        }
+    }
+    if has_cur {
+        flush(&mut out, &mut segs, false, start, cur);
+    }
+    out
+}
+
+/// Emit an exact single-pass boolean union (`Fill ∪ Stroke`) as one analytical `DirectPath`
+/// for same-color opaque `2 Tr` (Fill + Stroke) text glyphs, eliminating both `SrcOver`
+/// alpha-conflation along edges and subpixel phase/RGSS quantization mismatches.
+pub fn transduce_glyph_fill_stroke_union(
+    path: &TransducePathBuilder,
+    stroke_gs: &GraphicsState,
+    fill_color: u32,
+    page: &mut TransducedPage,
+) -> bool {
+    if path.is_empty() || stroke_gs.scissor.is_empty() {
+        return true;
+    }
+    let is_iso = stroke_gs.ctm.is_isotropic();
+    let has_dash =
+        !stroke_gs.dash_array.is_empty() && stroke_gs.dash_array.iter().any(|&v| v > 0.0);
+    if !is_iso || has_dash {
+        return false;
+    }
+    let scale = stroke_gs.ctm.isotropic_scale();
+    if !scale.is_finite() || scale < 1e-7 {
+        return true;
+    }
+    let dev_lw = if stroke_gs.line_width <= 0.0 {
+        1.0
+    } else {
+        (stroke_gs.line_width as f64 * scale).clamp(1e-3, 65_536.0)
+    };
+    let dev_pad = (dev_lw * (stroke_gs.miter_limit.clamp(1.0, 20.0) as f64) + 16.0).min(65_536.0);
+    let cull_rect = [
+        stroke_gs.scissor.x0 as f64 - dev_pad,
+        stroke_gs.scissor.y0 as f64 - dev_pad,
+        stroke_gs.scissor.x1 as f64 + dev_pad,
+        stroke_gs.scissor.y1 as f64 + dev_pad,
+    ];
+
+    let mut dev_fill = BezPath::new();
+    let tx = |p: Point| -> Point {
+        let (x, y) = stroke_gs.ctm.transform_point(p.x, p.y);
+        Point::new(x, y)
+    };
+    for &el in &path.els {
+        match el {
+            PathEl::MoveTo(p) => dev_fill.push(PathEl::MoveTo(tx(p))),
+            PathEl::LineTo(p) => dev_fill.push(PathEl::LineTo(tx(p))),
+            PathEl::QuadTo(p1, p2) => dev_fill.push(PathEl::QuadTo(tx(p1), tx(p2))),
+            PathEl::CurveTo(p1, p2, p3) => {
+                dev_fill.push(PathEl::CurveTo(tx(p1), tx(p2), tx(p3)));
+            }
+            PathEl::ClosePath => dev_fill.push(PathEl::ClosePath),
+        }
+    }
+    if kurbo::Shape::area(&dev_fill) < 0.0 {
+        dev_fill = reverse_bezpath_subpaths(&dev_fill);
+    }
+
+    let stroke_bez = if !path.has_curves {
+        stroke_straight_polygon_positive_winding(
+            dev_fill.elements(),
+            dev_lw * 0.5,
+            stroke_gs.line_cap,
+            stroke_gs.line_join,
+            stroke_gs.miter_limit as f64,
+            cull_rect,
+        )
+    } else {
+        let cap = match stroke_gs.line_cap {
+            LineCap::Butt => Cap::Butt,
+            LineCap::Round => Cap::Round,
+            LineCap::Square => Cap::Square,
+        };
+        let join = match stroke_gs.line_join {
+            LineJoin::Miter => Join::Miter,
+            LineJoin::Round => Join::Round,
+            LineJoin::Bevel => Join::Bevel,
+        };
+        let style = Stroke::new(dev_lw)
+            .with_caps(cap)
+            .with_join(join)
+            .with_miter_limit(stroke_gs.miter_limit.clamp(1.0, 1000.0) as f64);
+        let tol = 0.05_f64.max(dev_lw * 1e-4);
+        let sb = kurbo::stroke(
+            dev_fill.elements().iter().copied(),
+            &style,
+            &kurbo::StrokeOpts::default(),
+            tol,
+        );
+        if kurbo::Shape::area(&sb) < 0.0 {
+            reverse_bezpath_subpaths(&sb)
+        } else {
+            sb
+        }
+    };
+
+    for &el in stroke_bez.elements() {
+        dev_fill.push(el);
+    }
+
+    if let Some((d_verbs, d_coords, dev_box)) =
+        elements_to_device_path(dev_fill.elements(), Affine2DF64::IDENTITY)
+    {
+        page.emit_direct_path(
+            d_verbs,
+            d_coords,
+            dev_box,
+            stroke_gs.scissor,
+            stroke_gs.blend_mode,
+            stroke_gs.group_slot,
+            fill_color,
+            false,
+            stroke_gs.fill_alpha,
+        );
+    }
+    true
+}
+
 /// Emit a stroked PDF path into `page`:
 /// - Isotropic single `re S` (no dash) -> `PrimKind::SdfRect` stroked (0 curve bands!).
 /// - Isotropic straight `m l S` polyline (no dash) -> `PrimKind::SdfLineCapsule` per segment!
@@ -1362,6 +2021,18 @@ pub fn transduce_stroke_path(
     gs: &GraphicsState,
     atlas: &BandCurveAtlas,
     page: &mut TransducedPage,
+) {
+    transduce_stroke_path_opts(path, gs, atlas, page, true);
+}
+
+/// Same as `transduce_stroke_path`, with explicit control over axis-aligned hairline snapping
+/// (disabled for `Tr = 1/2/5/6` stroked text outlines so subpixel fake-bold strokes keep their exact width).
+pub fn transduce_stroke_path_opts(
+    path: &TransducePathBuilder,
+    gs: &GraphicsState,
+    atlas: &BandCurveAtlas,
+    page: &mut TransducedPage,
+    allow_hairline_snap: bool,
 ) {
     if path.is_empty() || gs.scissor.is_empty() {
         return;
@@ -1413,7 +2084,8 @@ pub fn transduce_stroke_path(
             1.0
         } else {
             let raw_w = (gs.line_width * scale).clamp(1e-3, 65_536.0);
-            if (0.10..1.0).contains(&raw_w)
+            if allow_hairline_snap
+                && (0.10..1.0).contains(&raw_w)
                 && gs.ctm.is_axis_aligned()
                 && dev_w >= 2.0
                 && dev_h >= 2.0
@@ -1461,16 +2133,19 @@ pub fn transduce_stroke_path(
         let mut segs_in_subpath = 0u32;
         let mut max_segs_in_subpath = 0u32;
         let mut sub_has_len = false;
+        let mut sub_had_seg = false;
 
         let flush_zero = |segs: &mut smallvec::SmallVec<[([f32; 2], [f32; 2]); 16]>,
                           has_cur: bool,
                           sub_has_len: bool,
+                          sub_had_seg: bool,
                           start: [f32; 2],
                           round_cap: bool,
                           segs_in_subpath: &mut u32,
                           max_segs: &mut u32| {
             if has_cur
                 && !sub_has_len
+                && sub_had_seg
                 && round_cap
                 && start[0].is_finite()
                 && start[1].is_finite()
@@ -1492,6 +2167,7 @@ pub fn transduce_stroke_path(
                         &mut segs,
                         has_cur,
                         sub_has_len,
+                        sub_had_seg,
                         start,
                         round_cap,
                         &mut segs_in_subpath,
@@ -1503,9 +2179,11 @@ pub fn transduce_stroke_path(
                     has_cur = true;
                     segs_in_subpath = 0;
                     sub_has_len = false;
+                    sub_had_seg = false;
                 }
                 PathEl::LineTo(p) => {
                     if has_cur {
+                        sub_had_seg = true;
                         let (dx, dy) = gs.ctm.transform_point(p.x, p.y);
                         let next = [dx as f32, dy as f32];
                         if (next[0] - cur[0]).hypot(next[1] - cur[1]) > 1e-5 {
@@ -1524,22 +2202,26 @@ pub fn transduce_stroke_path(
                     }
                 }
                 PathEl::ClosePath => {
-                    if has_cur && (cur[0] - start[0]).hypot(cur[1] - start[1]) > 1e-5 {
-                        if cur[0].max(start[0]) >= cull_x0
-                            && cur[0].min(start[0]) <= cull_x1
-                            && cur[1].max(start[1]) >= cull_y0
-                            && cur[1].min(start[1]) <= cull_y1
-                        {
-                            segs.push((cur, start));
+                    if has_cur {
+                        sub_had_seg = true;
+                        if (cur[0] - start[0]).hypot(cur[1] - start[1]) > 1e-5 {
+                            if cur[0].max(start[0]) >= cull_x0
+                                && cur[0].min(start[0]) <= cull_x1
+                                && cur[1].max(start[1]) >= cull_y0
+                                && cur[1].min(start[1]) <= cull_y1
+                            {
+                                segs.push((cur, start));
+                            }
+                            segs_in_subpath += 1;
+                            max_segs_in_subpath = max_segs_in_subpath.max(segs_in_subpath);
+                            sub_has_len = true;
                         }
-                        segs_in_subpath += 1;
-                        max_segs_in_subpath = max_segs_in_subpath.max(segs_in_subpath);
-                        sub_has_len = true;
                     }
                     flush_zero(
                         &mut segs,
                         has_cur,
                         sub_has_len,
+                        sub_had_seg,
                         start,
                         round_cap,
                         &mut segs_in_subpath,
@@ -1548,6 +2230,7 @@ pub fn transduce_stroke_path(
                     cur = start;
                     has_cur = false;
                     sub_has_len = false;
+                    sub_had_seg = false;
                 }
                 _ => {}
             }
@@ -1556,6 +2239,7 @@ pub fn transduce_stroke_path(
             &mut segs,
             has_cur,
             sub_has_len,
+            sub_had_seg,
             start,
             round_cap,
             &mut segs_in_subpath,
@@ -1570,7 +2254,8 @@ pub fn transduce_stroke_path(
                 return;
             }
             let dev_lw = if gs.line_width <= 0.0
-                || ((0.10..1.0).contains(&raw_lw)
+                || (allow_hairline_snap
+                    && (0.10..1.0).contains(&raw_lw)
                     && path.els.len() < 1024
                     && is_axis_aligned_stroke(&path.els, gs.ctm)
                     && segs
@@ -1624,7 +2309,120 @@ pub fn transduce_stroke_path(
     let (expanded_bez, post_fwd, alpha_mul): (BezPath, Affine2DF64, f32) = if is_iso {
         let scale = gs.ctm.isotropic_scale();
         let raw_w = (gs.line_width as f64 * scale).clamp(1e-3, 65_536.0);
-        if !has_dash && gs.line_width > 0.0 && raw_w >= 1.0 && (0.05..=200.0).contains(&scale) {
+        if has_dash && !path.has_curves {
+            let dev_lw = if gs.line_width <= 0.0
+                || (allow_hairline_snap
+                    && (0.10..1.0).contains(&raw_w)
+                    && path.els.len() < 1024
+                    && is_axis_aligned_stroke(&path.els, gs.ctm))
+            {
+                1.0
+            } else {
+                raw_w
+            };
+            if let Some((out, duty)) = try_stroke_dashed_straight_segments(
+                &path.els,
+                gs.ctm,
+                dev_lw,
+                gs.line_cap,
+                &gs.dash_array,
+                gs.dash_phase,
+                scale,
+                cull_rect,
+            ) {
+                if out.elements().is_empty() || duty <= 1e-4 {
+                    return;
+                }
+                (out, Affine2DF64::IDENTITY, duty)
+            } else {
+                let (dev_path, total_len) =
+                    prepare_stroke_path(&path.els, round_cap, Some(gs.ctm), gs.ctm, cull_rect);
+                if dev_path.elements().is_empty() {
+                    return;
+                }
+                let mut style = Stroke::new(dev_lw)
+                    .with_caps(cap)
+                    .with_join(join)
+                    .with_miter_limit(gs.miter_limit.clamp(1.0, 1000.0) as f64);
+                let mut use_positive_poly = false;
+                let mut duty_mul = 1.0f32;
+                match sanitize_dashes(
+                    &gs.dash_array,
+                    gs.dash_phase,
+                    scale as f32,
+                    total_len,
+                    gs.line_cap,
+                    dev_lw,
+                ) {
+                    Ok(Some((phase, dashes))) => {
+                        style = style.with_dashes(phase, dashes);
+                    }
+                    Ok(None) => {
+                        use_positive_poly = true;
+                    }
+                    Err(duty) => {
+                        if duty <= 1e-4 {
+                            return;
+                        }
+                        duty_mul = duty;
+                        use_positive_poly = true;
+                    }
+                }
+                let out = if use_positive_poly {
+                    stroke_straight_polygon_positive_winding(
+                        dev_path.elements(),
+                        dev_lw * 0.5,
+                        gs.line_cap,
+                        gs.line_join,
+                        gs.miter_limit as f64,
+                        cull_rect,
+                    )
+                } else {
+                    let tol = 0.25_f64.max(dev_lw * 1e-4);
+                    kurbo::stroke(
+                        dev_path.elements().iter().copied(),
+                        &style,
+                        &kurbo::StrokeOpts::default(),
+                        tol,
+                    )
+                };
+                (out, Affine2DF64::IDENTITY, duty_mul)
+            }
+        } else if !has_dash && !path.has_curves {
+            // Strictly positive-winding polygonal expansion for undashed straight-edge paths:
+            // immune to inner-contour self-intersection holes when `line_width` exceeds polygon size.
+            let dev_lw = if gs.line_width <= 0.0
+                || (allow_hairline_snap
+                    && (0.10..1.0).contains(&raw_w)
+                    && path.els.len() < 1024
+                    && is_axis_aligned_stroke(&path.els, gs.ctm))
+            {
+                1.0
+            } else {
+                raw_w
+            };
+            let (dev_path, _) =
+                prepare_stroke_path(&path.els, round_cap, Some(gs.ctm), gs.ctm, cull_rect);
+            if dev_path.elements().is_empty() {
+                return;
+            }
+            let out = stroke_straight_polygon_positive_winding(
+                dev_path.elements(),
+                dev_lw * 0.5,
+                gs.line_cap,
+                gs.line_join,
+                gs.miter_limit as f64,
+                cull_rect,
+            );
+            if out.elements().is_empty() {
+                return;
+            }
+            (out, Affine2DF64::IDENTITY, 1.0)
+        } else if !has_dash
+            && gs.line_width > 0.0
+            && raw_w >= 1.0
+            && (0.05..=200.0).contains(&scale)
+        {
             // Expand solid non-hairline isotropic strokes in user space so `expanded_bez` and its
             // `BandCurveAtlas` object-space `contour_hash` are 100% DPI- and zoom-invariant!
             let user_lw = gs.line_width as f64;
@@ -1646,7 +2444,8 @@ pub fn transduce_stroke_path(
             (out, gs.ctm, 1.0)
         } else {
             let dev_lw = if gs.line_width <= 0.0
-                || ((0.10..1.0).contains(&raw_w)
+                || (allow_hairline_snap
+                    && (0.10..1.0).contains(&raw_w)
                     && path.els.len() < 1024
                     && is_axis_aligned_stroke(&path.els, gs.ctm))
             {
@@ -1815,12 +2614,10 @@ pub fn transduce_stroke_path(
         return;
     }
 
-    let color = if (alpha_mul - 1.0).abs() > 1e-4 {
-        let [r, g, b, a] = srgb_f32_to_u8(gs.stroke_rgb, eff_alpha);
-        PrimitiveInstance::pack_straight_rgba8(r, g, b, a)
-    } else {
-        base_color
-    };
+    // Keep `gs.stroke_alpha` as opacity `q` and pass `alpha_mul` (subpixel dash duty) separately
+    // via `shape_scale` (`aux_f16[2]`) so knockout groups (`B`/`b`) knock out only the dashed fraction!
+    let color = base_color;
+    let stroke_opacity = gs.stroke_alpha;
 
     let max_slug_stroke_els = if page.prefer_cpu_direct_paths {
         512
@@ -1858,8 +2655,9 @@ pub fn transduce_stroke_path(
             color,
             false,
             false,
-            eff_alpha,
+            stroke_opacity,
         );
+        page.set_last_instance_shape_scale(alpha_mul);
         return;
     }
     // Mega-stroke fallback (strokes exceeding the curve atlas limit): emit as one
@@ -1876,7 +2674,8 @@ pub fn transduce_stroke_path(
             gs.group_slot,
             color,
             false,
-            eff_alpha,
+            stroke_opacity,
         );
+        page.set_last_instance_shape_scale(alpha_mul);
     }
 }

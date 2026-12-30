@@ -57,33 +57,159 @@ pub fn standard14_width_encoded(
     }
     if code > 126 {
         use pedefeitor_glyph::SimpleEncodingKind as BaseEncoding;
+        // Resolve standard single-byte encoding codes > 126 to their Adobe glyph name so
+        // Standard 14 fonts omitting `/Widths` and `/Encoding` (or using Standard/WinAnsi/MacRoman)
+        // get exact Adobe AFM advance widths (e.g. `0xAE /fi`, `0xAF /fl`, `AE`, `ae`, `OE`, `oe`).
+        let enc_name: Option<&str> = match encoding {
+            BaseEncoding::BuiltIn | BaseEncoding::Standard => match code {
+                0xA1 => Some("exclamdown"),
+                0xA2 => Some("cent"),
+                0xA3 => Some("sterling"),
+                0xA4 => Some("fraction"),
+                0xA5 => Some("yen"),
+                0xA6 => Some("florin"),
+                0xA7 => Some("section"),
+                0xA8 => Some("currency"),
+                0xA9 => Some("quotesingle"),
+                0xAA => Some("quotedblleft"),
+                0xAB => Some("guillemotleft"),
+                0xAC => Some("guilsinglleft"),
+                0xAD => Some("guilsinglright"),
+                0xAE => Some("fi"),
+                0xAF => Some("fl"),
+                0xB1 => Some("endash"),
+                0xB2 => Some("dagger"),
+                0xB3 => Some("daggerdbl"),
+                0xB4 => Some("periodcentered"),
+                0xB6 => Some("paragraph"),
+                0xB7 => Some("bullet"),
+                0xB8 => Some("quotesinglbase"),
+                0xB9 => Some("quotedblbase"),
+                0xBA => Some("quotedblright"),
+                0xBB => Some("guillemotright"),
+                0xBC => Some("ellipsis"),
+                0xBD => Some("perthousand"),
+                0xBF => Some("questiondown"),
+                0xD0 => Some("emdash"),
+                0xE1 => Some("AE"),
+                0xE3 => Some("ordfeminine"),
+                0xE8 => Some("Lslash"),
+                0xE9 => Some("Oslash"),
+                0xEA => Some("OE"),
+                0xEB => Some("ordmasculine"),
+                0xF1 => Some("ae"),
+                0xF5 => Some("dotlessi"),
+                0xF8 => Some("lslash"),
+                0xF9 => Some("oslash"),
+                0xFA => Some("oe"),
+                0xFB => Some("germandbls"),
+                _ => None,
+            },
+            BaseEncoding::WinAnsi => match code {
+                0x80 => Some("Euro"),
+                0x82 => Some("quotesinglbase"),
+                0x83 => Some("florin"),
+                0x84 => Some("quotedblbase"),
+                0x85 => Some("ellipsis"),
+                0x86 => Some("dagger"),
+                0x87 => Some("daggerdbl"),
+                0x89 => Some("perthousand"),
+                0x8A => Some("Scaron"),
+                0x8B => Some("guilsinglleft"),
+                0x8C => Some("OE"),
+                0x8E => Some("Zcaron"),
+                0x91 => Some("quoteleft"),
+                0x92 => Some("quoteright"),
+                0x93 => Some("quotedblleft"),
+                0x94 => Some("quotedblright"),
+                0x95 => Some("bullet"),
+                0x96 => Some("endash"),
+                0x97 => Some("emdash"),
+                0x99 => Some("trademark"),
+                0x9A => Some("scaron"),
+                0x9B => Some("guilsinglright"),
+                0x9C => Some("oe"),
+                0x9E => Some("zcaron"),
+                0x9F => Some("Ydieresis"),
+                0xA0 => Some("nbspace"),
+                0xA1 => Some("exclamdown"),
+                0xA2 => Some("cent"),
+                0xA3 => Some("sterling"),
+                0xA4 => Some("currency"),
+                0xA5 => Some("yen"),
+                0xA7 => Some("section"),
+                0xA9 => Some("copyright"),
+                0xAA => Some("ordfeminine"),
+                0xAB => Some("guillemotleft"),
+                0xAE => Some("registered"),
+                0xB0 => Some("degree"),
+                0xB7 => Some("periodcentered"),
+                0xBA => Some("ordmasculine"),
+                0xBB => Some("guillemotright"),
+                0xBF => Some("questiondown"),
+                0xC6 => Some("AE"),
+                0xD8 => Some("Oslash"),
+                0xDF => Some("germandbls"),
+                0xE6 => Some("ae"),
+                0xF8 => Some("oslash"),
+                _ => None,
+            },
+            BaseEncoding::MacRoman => match code {
+                0xA0 => Some("dagger"),
+                0xA1 => Some("degree"),
+                0xA2 => Some("cent"),
+                0xA3 => Some("sterling"),
+                0xA4 => Some("section"),
+                0xA5 => Some("bullet"),
+                0xA6 => Some("paragraph"),
+                0xA7 => Some("germandbls"),
+                0xA8 => Some("registered"),
+                0xA9 => Some("copyright"),
+                0xAA => Some("trademark"),
+                0xAE => Some("AE"),
+                0xAF => Some("Oslash"),
+                0xB4 => Some("yen"),
+                0xBB => Some("ordfeminine"),
+                0xBC => Some("ordmasculine"),
+                0xBE => Some("ae"),
+                0xBF => Some("oslash"),
+                0xC0 => Some("questiondown"),
+                0xC1 => Some("exclamdown"),
+                0xC4 => Some("florin"),
+                0xC7 => Some("guillemotleft"),
+                0xC8 => Some("guillemotright"),
+                0xC9 => Some("ellipsis"),
+                0xCA => Some("nbspace"),
+                0xCE => Some("OE"),
+                0xCF => Some("oe"),
+                0xD0 => Some("endash"),
+                0xD1 => Some("emdash"),
+                0xD2 => Some("quotedblleft"),
+                0xD3 => Some("quotedblright"),
+                0xD4 => Some("quoteleft"),
+                0xD5 => Some("quoteright"),
+                0xDA => Some("fraction"),
+                0xDB => Some("Euro"),
+                0xDC => Some("guilsinglleft"),
+                0xDD => Some("guilsinglright"),
+                0xDE => Some("fi"),
+                0xDF => Some("fl"),
+                0xE0 => Some("daggerdbl"),
+                0xE1 => Some("periodcentered"),
+                0xE2 => Some("quotesinglbase"),
+                0xE3 => Some("quotedblbase"),
+                0xE4 => Some("perthousand"),
+                0xF5 => Some("dotlessi"),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(name) = enc_name
+            && let Some(w) = standard14_glyph_name_width(base_font, is_times, name)
+        {
+            return Some(w);
+        }
         return Some(match (encoding, code) {
-            // Non-breaking space: 0xCA in MacRoman, 0xA0 in WinAnsi
-            (BaseEncoding::MacRoman, 0xCA) | (BaseEncoding::WinAnsi, 0xA0) => {
-                if is_times {
-                    250.0
-                } else {
-                    278.0
-                }
-            }
-            // WinAnsi punctuation & symbols with non-500/556 widths
-            (BaseEncoding::WinAnsi, 0x85) => 1000.0, // ellipsis
-            (BaseEncoding::WinAnsi, 0x97) => 1000.0, // emdash
-            (BaseEncoding::WinAnsi, 0x91 | 0x92 | 0x82) => {
-                if is_times {
-                    333.0
-                } else {
-                    222.0
-                }
-            } // quoteleft/right
-            (BaseEncoding::WinAnsi, 0x93 | 0x94 | 0x84) => {
-                if is_times {
-                    444.0
-                } else {
-                    333.0
-                }
-            } // quotedblleft/right
-            (BaseEncoding::WinAnsi, 0x95) => 350.0,  // bullet
             // StandardEncoding / BuiltIn Type 1:
             // 0x80..=0xA0 are unencoded (.notdef -> 0), 0xC1..=0xCF are combining accents (333)
             (BaseEncoding::BuiltIn | BaseEncoding::Standard, 0x7F..=0xA0) => 0.0,

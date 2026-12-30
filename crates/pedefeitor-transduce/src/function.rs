@@ -71,6 +71,30 @@ pub struct PsProgram {
     pub reg: Option<Arc<PsRegProgram>>,
 }
 
+#[inline]
+fn safe_clamp_f32(v: f32, a: f32, b: f32) -> f32 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if !lo.is_finite() || !hi.is_finite() {
+        return if v.is_finite() { v } else { 0.0 };
+    }
+    if !v.is_finite() {
+        return lo;
+    }
+    v.clamp(lo, hi)
+}
+
+#[inline]
+fn safe_clamp_f64(v: f64, a: f64, b: f64) -> f64 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    if !lo.is_finite() || !hi.is_finite() {
+        return if v.is_finite() { v } else { 0.0 };
+    }
+    if !v.is_finite() {
+        return lo;
+    }
+    v.clamp(lo, hi)
+}
+
 impl PsProgram {
     /// Compile a PDF Type 4 PostScript stream `{ ... }` into flat `PsOp` bytecode + register IR.
     pub fn compile(src: &[u8], domain: Vec<(f32, f32)>, range: Vec<(f32, f32)>) -> Result<Self> {
@@ -102,7 +126,11 @@ impl PsProgram {
     pub fn eval_scalar(&self, inputs: &[f32], max_steps: u32) -> Result<SmallVec<[f32; 4]>> {
         let mut stack: SmallVec<[(f64, bool); 32]> = SmallVec::new();
         for (i, &(lo, hi)) in self.domain.iter().enumerate() {
-            let v = (inputs.get(i).copied().unwrap_or(0.0) as f64).clamp(lo as f64, hi as f64);
+            let v = safe_clamp_f64(
+                inputs.get(i).copied().unwrap_or(0.0) as f64,
+                lo as f64,
+                hi as f64,
+            );
             stack.push((v, false));
         }
 
@@ -353,9 +381,9 @@ impl PsProgram {
         for (i, &(lo, hi)) in self.range.iter().enumerate() {
             let v = stack.get(start + i).map_or(0.0, |&(x, _)| x);
             out.push(if v.is_finite() {
-                (v as f32).clamp(lo, hi)
+                safe_clamp_f32(v as f32, lo, hi)
             } else {
-                lo
+                lo.min(hi)
             });
         }
         Ok(out)
@@ -591,11 +619,7 @@ impl PdfFunction {
                 c1,
                 n,
             } => {
-                let x = inputs
-                    .first()
-                    .copied()
-                    .unwrap_or(0.0)
-                    .clamp(domain.0, domain.1);
+                let x = safe_clamp_f32(inputs.first().copied().unwrap_or(0.0), domain.0, domain.1);
                 let xn = if *n == 1.0 {
                     x
                 } else if *n == 0.0 {
@@ -608,7 +632,7 @@ impl PdfFunction {
                     let b = c1.get(i).copied().unwrap_or(1.0);
                     let mut v = a + xn * (b - a);
                     if let Some(&(lo, hi)) = range.get(i) {
-                        v = v.clamp(lo, hi);
+                        v = safe_clamp_f32(v, lo, hi);
                     }
                     out.push(v);
                 }
@@ -624,11 +648,7 @@ impl PdfFunction {
                 if functions.is_empty() {
                     return SmallVec::new();
                 }
-                let x = inputs
-                    .first()
-                    .copied()
-                    .unwrap_or(0.0)
-                    .clamp(domain.0, domain.1);
+                let x = safe_clamp_f32(inputs.first().copied().unwrap_or(0.0), domain.0, domain.1);
                 let mut seg = 0usize;
                 while seg < bounds.len() && seg + 1 < functions.len() && x >= bounds[seg] {
                     seg += 1;
@@ -648,7 +668,7 @@ impl PdfFunction {
                 let mut out = functions[seg].eval(&[t], max_ps_steps);
                 for (i, &(lo, hi)) in range.iter().enumerate() {
                     if let Some(v) = out.get_mut(i) {
-                        *v = v.clamp(lo, hi);
+                        *v = safe_clamp_f32(*v, lo, hi);
                     }
                 }
                 out
@@ -730,14 +750,14 @@ fn eval_sampled(
             .get(i)
             .copied()
             .unwrap_or((0.0, (size[i].saturating_sub(1)) as f32));
-        let x = inputs.get(i).copied().unwrap_or(d0).clamp(d0, d1);
+        let x = safe_clamp_f32(inputs.get(i).copied().unwrap_or(d0), d0, d1);
         let ei = if (d1 - d0).abs() > 1e-12 {
             e0 + ((x - d0) / (d1 - d0)) * (e1 - e0)
         } else {
             e0
         };
         let max_i = size[i].saturating_sub(1) as f32;
-        let clamped = ei.clamp(0.0, max_i);
+        let clamped = safe_clamp_f32(ei, 0.0, max_i);
         let f0 = clamped.floor() as usize;
         let f1 = clamped.ceil() as usize;
         idx0.push(f0);
@@ -765,25 +785,57 @@ fn eval_sampled(
         }
     }
 
-    let corners = 1usize << active_dims.len();
-    for corner in 0..corners {
-        let mut weight = 1.0f32;
-        let mut offset = base_offset;
-        for (bit, &d) in active_dims.iter().enumerate() {
-            if ((corner >> bit) & 1) == 0 {
-                weight *= 1.0 - frac[d];
-                offset += idx0[d] * strides[d];
-            } else {
-                weight *= frac[d];
-                offset += idx1[d] * strides[d];
+    if active_dims.len() <= 8 {
+        let corners = 1usize << active_dims.len();
+        for corner in 0..corners {
+            let mut weight = 1.0f32;
+            let mut offset = base_offset;
+            for (bit, &d) in active_dims.iter().enumerate() {
+                if ((corner >> bit) & 1) == 0 {
+                    weight *= 1.0 - frac[d];
+                    offset += idx0[d] * strides[d];
+                } else {
+                    weight *= frac[d];
+                    offset += idx1[d] * strides[d];
+                }
+            }
+            if weight == 0.0 {
+                continue;
+            }
+            for c in 0..n {
+                if let Some(&sv) = samples.get(offset + c) {
+                    out[c] += weight * sv;
+                }
             }
         }
-        if weight == 0.0 {
-            continue;
+    } else {
+        // High-dimensional (9..=16 simultaneous fractional channels): Kuhn simplex (barycentric)
+        // interpolation uses `k + 1` vertices instead of `2^k` corners (`O(k log k)`), remaining
+        // continuous across every simplex face and exact at all vertices and for linear functions.
+        active_dims.sort_unstable_by(|&a, &b| frac[b].total_cmp(&frac[a]));
+        let mut offset = base_offset;
+        for &d in &active_dims {
+            offset += idx0[d] * strides[d];
         }
-        for c in 0..n {
-            if let Some(&sv) = samples.get(offset + c) {
-                out[c] += weight * sv;
+        let mut prev_f = 1.0f32;
+        for &d in &active_dims {
+            let f = frac[d];
+            let w = prev_f - f;
+            if w > 0.0 {
+                for c in 0..n {
+                    if let Some(&sv) = samples.get(offset + c) {
+                        out[c] += w * sv;
+                    }
+                }
+            }
+            offset = offset - idx0[d] * strides[d] + idx1[d] * strides[d];
+            prev_f = f;
+        }
+        if prev_f > 0.0 {
+            for c in 0..n {
+                if let Some(&sv) = samples.get(offset + c) {
+                    out[c] += prev_f * sv;
+                }
             }
         }
     }
@@ -791,7 +843,7 @@ fn eval_sampled(
     for c in 0..n {
         let (dec0, dec1) = decode.get(c).copied().unwrap_or(range[c]);
         let v = dec0 + out[c] * (dec1 - dec0);
-        out[c] = v.clamp(range[c].0, range[c].1);
+        out[c] = safe_clamp_f32(v, range[c].0, range[c].1);
     }
     out
 }

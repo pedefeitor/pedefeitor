@@ -1,7 +1,8 @@
 //! PDF ShadingType 4, 5, 6, 7 Gouraud & Coons/Tensor-Product Patch Mesh decoders & rasterizer.
 //!
 //! Rasterizes directly into tight-bbox `PageAlignedSlab<u8>` premultiplied RGBA8 images (with
-//! optional O(1)-RAM streaming for large Type 5 lattice meshes).
+//! O(1)-RAM streaming for Type 5 lattices and Type 6/7 patch meshes, and exact per-pixel color
+//! evaluation for `/Function` and non-linear color spaces such as `/Separation` and `/DeviceN`).
 
 use std::io::Read;
 
@@ -15,9 +16,127 @@ use crate::function::PdfFunction;
 pub struct MeshVertex {
     pub x: f32,
     pub y: f32,
-    pub r: f32,
-    pub g: f32,
-    pub b: f32,
+    /// Linear sRGB `[r, g, b, 0]` when `MeshColorMap::DirectSrgb`, or raw native color/parametric
+    /// components `[c0, c1, c2, c3]` when mapping per-pixel via `Lut1D` / `General`.
+    pub c: [f32; 4],
+}
+
+/// Per-pixel color evaluator for Gouraud and Coons/Tensor-Product meshes (ISO 32000-1 §8.7.4.5.5).
+pub enum MeshColorMap<'a> {
+    /// Vertices already hold linear sRGB `[r, g, b]` (`DeviceRGB`/`DeviceGray` without `/Function`).
+    DirectSrgb,
+    /// 1D parametric or 1-component color space (`/Function`, `/Separation`, `/CalGray`, `/Indexed`)
+    /// pre-sampled into a 4096-entry sRGB8 lookup table for exact, O(1)-per-pixel evaluation.
+    Lut1D {
+        cmin: f32,
+        inv_span: f32,
+        lut: Vec<[u8; 3]>,
+    },
+    /// General multi-component color space (`/DeviceN`, `/DeviceCMYK`, `/Lab`, `/ICCBased`, etc.)
+    /// interpolated in native component space and transformed per pixel.
+    General {
+        nc: usize,
+        cs: &'a ColorSpace,
+        funcs: &'a [PdfFunction],
+        max_ps_steps: u32,
+    },
+}
+
+impl<'a> MeshColorMap<'a> {
+    pub fn build(
+        nc: usize,
+        decode: &[f32],
+        cs: &'a ColorSpace,
+        funcs: &'a [PdfFunction],
+        max_ps_steps: u32,
+    ) -> Self {
+        if funcs.is_empty() && matches!(cs, ColorSpace::DeviceRGB | ColorSpace::DeviceGray) {
+            return Self::DirectSrgb;
+        }
+        if nc == 1 {
+            let cmin = decode.get(4).copied().unwrap_or(0.0);
+            let cmax = decode.get(5).copied().unwrap_or(1.0);
+            let span = cmax - cmin;
+            let inv_span = if span.abs() > 1e-12 { 1.0 / span } else { 0.0 };
+            const LUT_LEN: usize = 4096;
+            let mut lut = Vec::with_capacity(LUT_LEN);
+            let mut f_out: SmallVec<[f32; 8]> = SmallVec::new();
+            for i in 0..LUT_LEN {
+                let t = cmin + (i as f32 / (LUT_LEN - 1) as f32) * span;
+                let rgb = if !funcs.is_empty() {
+                    f_out.clear();
+                    for f in funcs {
+                        f_out.extend_from_slice(&f.eval(&[t], max_ps_steps));
+                    }
+                    cs.to_srgb(&f_out, max_ps_steps)
+                } else {
+                    cs.to_srgb(&[t], max_ps_steps)
+                };
+                lut.push([
+                    (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                ]);
+            }
+            return Self::Lut1D {
+                cmin,
+                inv_span,
+                lut,
+            };
+        }
+        Self::General {
+            nc: nc.clamp(1, 4),
+            cs,
+            funcs,
+            max_ps_steps,
+        }
+    }
+
+    #[inline(always)]
+    fn is_direct_srgb(&self) -> bool {
+        matches!(self, Self::DirectSrgb)
+    }
+
+    #[inline(always)]
+    fn map_pixel(&self, comps: [f32; 4]) -> [u8; 3] {
+        match self {
+            Self::DirectSrgb => [
+                (comps[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (comps[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (comps[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+            ],
+            Self::Lut1D {
+                cmin,
+                inv_span,
+                lut,
+            } => {
+                let u = ((comps[0] - *cmin) * *inv_span).clamp(0.0, 1.0);
+                let idx = (u * (lut.len() - 1) as f32 + 0.5) as usize;
+                lut[idx.min(lut.len() - 1)]
+            }
+            Self::General {
+                nc,
+                cs,
+                funcs,
+                max_ps_steps,
+            } => {
+                let rgb = if !funcs.is_empty() {
+                    let mut f_out: SmallVec<[f32; 8]> = SmallVec::new();
+                    for f in *funcs {
+                        f_out.extend_from_slice(&f.eval(&comps[..*nc], *max_ps_steps));
+                    }
+                    cs.to_srgb(&f_out, *max_ps_steps)
+                } else {
+                    cs.to_srgb(&comps[..*nc], *max_ps_steps)
+                };
+                [
+                    (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                    (rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                ]
+            }
+        }
+    }
 }
 
 struct MeshBitReader<'a> {
@@ -77,33 +196,38 @@ impl<'a> MeshBitReader<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn read_color(
+    fn read_vertex_comps(
         &mut self,
         bpcomp: u32,
         comp_max: f64,
         decode: &[f32],
         nc: usize,
         cs: &ColorSpace,
-        funcs: &[PdfFunction],
-        max_ps_steps: u32,
-    ) -> Option<[f32; 3]> {
-        let mut comps: SmallVec<[f32; 4]> = SmallVec::new();
-        for c in 0..nc {
+        direct_srgb: bool,
+    ) -> Option<[f32; 4]> {
+        let mut comps = [0.0f32; 4];
+        for (c, slot) in comps.iter_mut().enumerate().take(nc) {
             let ci = self.read_bits(bpcomp)?;
             let cmin = decode.get(4 + 2 * c).copied().unwrap_or(0.0);
             let cmax = decode.get(5 + 2 * c).copied().unwrap_or(1.0);
-            comps.push(cmin + (ci as f64 / comp_max) as f32 * (cmax - cmin));
+            *slot = cmin + (ci as f64 / comp_max) as f32 * (cmax - cmin);
         }
-        let rgb = if !funcs.is_empty() {
-            let mut f_out: SmallVec<[f32; 4]> = SmallVec::new();
-            for f in funcs {
-                f_out.extend_from_slice(&f.eval(&comps, max_ps_steps));
+        for _ in 4..nc {
+            let _ = self.read_bits(bpcomp)?;
+        }
+        if direct_srgb {
+            if matches!(cs, ColorSpace::DeviceGray) {
+                let g = comps[0].clamp(0.0, 1.0);
+                return Some([g, g, g, 0.0]);
             }
-            cs.to_srgb(&f_out, max_ps_steps)
-        } else {
-            cs.to_srgb(&comps, max_ps_steps)
-        };
-        Some(rgb)
+            return Some([
+                comps[0].clamp(0.0, 1.0),
+                comps[1].clamp(0.0, 1.0),
+                comps[2].clamp(0.0, 1.0),
+                0.0,
+            ]);
+        }
+        Some(comps)
     }
 }
 
@@ -117,9 +241,8 @@ pub fn decode_gouraud_type4(
     decode: &[f32],
     nc: usize,
     cs: &ColorSpace,
-    funcs: &[PdfFunction],
+    direct_srgb: bool,
     ctm: Affine2D,
-    max_ps_steps: u32,
 ) -> Vec<[MeshVertex; 3]> {
     let mut br = MeshBitReader::new(raw);
     let coord_max = ((1u64 << bpc) - 1).max(1) as f64;
@@ -141,17 +264,11 @@ pub fn decode_gouraud_type4(
         let Some((dx, dy)) = br.read_point(bpc, coord_max, xmin, xmax, ymin, ymax, ctm) else {
             break;
         };
-        let Some(rgb) = br.read_color(bpcomp, comp_max, decode, nc, cs, funcs, max_ps_steps) else {
+        let Some(c) = br.read_vertex_comps(bpcomp, comp_max, decode, nc, cs, direct_srgb) else {
             break;
         };
         br.align_byte();
-        let v = MeshVertex {
-            x: dx,
-            y: dy,
-            r: rgb[0],
-            g: rgb[1],
-            b: rgb[2],
-        };
+        let v = MeshVertex { x: dx, y: dy, c };
         match flag {
             0 => {
                 pending.push(v);
@@ -188,9 +305,8 @@ pub fn decode_gouraud_type5(
     decode: &[f32],
     nc: usize,
     cs: &ColorSpace,
-    funcs: &[PdfFunction],
+    direct_srgb: bool,
     ctm: Affine2D,
-    max_ps_steps: u32,
 ) -> Vec<[MeshVertex; 3]> {
     if !(2..=65_536).contains(&vertices_per_row) {
         return Vec::new();
@@ -218,18 +334,12 @@ pub fn decode_gouraud_type5(
             let Some((dx, dy)) = br.read_point(bpc, coord_max, xmin, xmax, ymin, ymax, ctm) else {
                 break;
             };
-            let Some(rgb) = br.read_color(bpcomp, comp_max, decode, nc, cs, funcs, max_ps_steps)
+            let Some(c) = br.read_vertex_comps(bpcomp, comp_max, decode, nc, cs, direct_srgb)
             else {
                 break;
             };
             br.align_byte();
-            row.push(MeshVertex {
-                x: dx,
-                y: dy,
-                r: rgb[0],
-                g: rgb[1],
-                b: rgb[2],
-            });
+            row.push(MeshVertex { x: dx, y: dy, c });
         }
         if row.len() < vertices_per_row {
             break;
@@ -250,9 +360,10 @@ pub fn decode_gouraud_type5(
     tris
 }
 
-/// Coons (ShadingType 6) & Tensor-Product (ShadingType 7) Patch Mesh decoder.
+/// O(1)-RAM direct-rasterizing Coons (ShadingType 6) & Tensor-Product (ShadingType 7) Patch Mesh
+/// rasterizer with per-patch screen-space culling and adaptive subdivision.
 #[allow(clippy::too_many_arguments)]
-pub fn decode_patch_mesh_type6_7(
+pub fn stream_rasterize_patch_mesh_type6_7(
     raw: &[u8],
     is_type7: bool,
     bpc: u32,
@@ -261,10 +372,28 @@ pub fn decode_patch_mesh_type6_7(
     decode: &[f32],
     nc: usize,
     cs: &ColorSpace,
-    funcs: &[PdfFunction],
+    color_map: &MeshColorMap<'_>,
     ctm: Affine2D,
-    max_ps_steps: u32,
-) -> Vec<[MeshVertex; 3]> {
+    dest_box: RectF32,
+    background_rgb: Option<[u8; 3]>,
+) -> Option<(PageAlignedSlab<u8>, i32, i32, u32, u32)> {
+    let x0 = dest_box.x0.floor() as i32;
+    let y0 = dest_box.y0.floor() as i32;
+    let x1 = dest_box.x1.ceil() as i32;
+    let y1 = dest_box.y1.ceil() as i32;
+    let cw = (x1 - x0).max(0) as u32;
+    let ch = (y1 - y0).max(0) as u32;
+    if cw == 0 || ch == 0 || (cw as u64).saturating_mul(ch as u64) > 64 * 1024 * 1024 {
+        return None;
+    }
+
+    let mut slab = PageAlignedSlab::<u8>::zeroed((cw as usize) * (ch as usize) * 4);
+    if let Some([r, g, b]) = background_rgb {
+        for px in slab.as_mut_slice().as_chunks_mut::<4>().0 {
+            *px = [r, g, b, 255];
+        }
+    }
+
     let mut br = MeshBitReader::new(raw);
     let coord_max = ((1u64 << bpc) - 1).max(1) as f64;
     let comp_max = ((1u64 << bpcomp) - 1).max(1) as f64;
@@ -272,41 +401,30 @@ pub fn decode_patch_mesh_type6_7(
     let xmax = decode.get(1).copied().unwrap_or(1.0);
     let ymin = decode.get(2).copied().unwrap_or(0.0);
     let ymax = decode.get(3).copied().unwrap_or(1.0);
+    let direct_srgb = color_map.is_direct_srgb();
+
+    let ox = x0 as f32;
+    let oy = y0 as f32;
+    let ox1 = ox + cw as f32;
+    let oy1 = oy + ch as f32;
+    let cw_i = cw as i32;
+    let ch_i = ch as i32;
+    let dst = slab.as_mut_slice();
 
     let mut prev_pts = [(0.0f32, 0.0f32); 16];
-    let mut prev_cols = [[0.0f32; 3]; 4];
+    let mut prev_cols = [[0.0f32; 4]; 4];
     let mut have_prev = false;
-    let mut tris = Vec::new();
+    let mut drew_any = background_rgb.is_some();
+    let mut grid_v = [[MeshVertex::default(); 17]; 17];
 
-    let approx_bits_per_patch = (bpflag as usize)
-        + (if is_type7 { 16 } else { 12 }) * 2 * (bpc as usize)
-        + 4 * nc * (bpcomp as usize);
-    let approx_bytes_per_patch = approx_bits_per_patch.div_ceil(8).max(1);
-    let approx_patches = raw.len() / approx_bytes_per_patch;
-    let steps: usize = if approx_patches > 1500 {
-        2
-    } else if approx_patches > 400 {
-        3
-    } else {
-        6
-    };
-
+    const MAX_PATCHES: usize = 1_000_000;
     let mut patches = 0usize;
-    while br.bit_pos + (bpflag as usize) <= br.total_bits
-        && patches < 16_384
-        && tris.len() < 262_144
-    {
+    while br.bit_pos + (bpflag as usize) <= br.total_bits && patches < MAX_PATCHES {
         let Some(flag) = br.read_bits(bpflag) else {
             break;
         };
         let mut pts = [(0.0f32, 0.0f32); 16];
-        let mut cols = [[0.0f32; 3]; 4];
-
-        let read_pt =
-            |br: &mut MeshBitReader<'_>| br.read_point(bpc, coord_max, xmin, xmax, ymin, ymax, ctm);
-        let read_col = |br: &mut MeshBitReader<'_>| {
-            br.read_color(bpcomp, comp_max, decode, nc, cs, funcs, max_ps_steps)
-        };
+        let mut cols = [[0.0f32; 4]; 4];
 
         let n_read_pts = if flag == 0 {
             if is_type7 { 16 } else { 12 }
@@ -318,17 +436,29 @@ pub fn decode_patch_mesh_type6_7(
         };
 
         if flag == 0 {
+            let mut ok = true;
             for p in pts.iter_mut().take(n_read_pts) {
-                let Some(pt) = read_pt(&mut br) else {
-                    return tris;
-                };
-                *p = pt;
+                if let Some(pt) = br.read_point(bpc, coord_max, xmin, xmax, ymin, ymax, ctm) {
+                    *p = pt;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
             }
             for col in &mut cols {
-                let Some(c) = read_col(&mut br) else {
-                    return tris;
-                };
-                *col = c;
+                if let Some(c) = br.read_vertex_comps(bpcomp, comp_max, decode, nc, cs, direct_srgb)
+                {
+                    *col = c;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
             }
         } else {
             match flag {
@@ -358,22 +488,70 @@ pub fn decode_patch_mesh_type6_7(
                 }
                 _ => break,
             }
+            let mut ok = true;
             for p in pts.iter_mut().skip(4).take(n_read_pts) {
-                let Some(pt) = read_pt(&mut br) else {
-                    return tris;
-                };
-                *p = pt;
+                if let Some(pt) = br.read_point(bpc, coord_max, xmin, xmax, ymin, ymax, ctm) {
+                    *p = pt;
+                } else {
+                    ok = false;
+                    break;
+                }
             }
-            let Some(c2) = read_col(&mut br) else {
-                return tris;
+            if !ok {
+                break;
+            }
+            let Some(c2) = br.read_vertex_comps(bpcomp, comp_max, decode, nc, cs, direct_srgb)
+            else {
+                break;
             };
-            let Some(c3) = read_col(&mut br) else {
-                return tris;
+            let Some(c3) = br.read_vertex_comps(bpcomp, comp_max, decode, nc, cs, direct_srgb)
+            else {
+                break;
             };
             cols[2] = c2;
             cols[3] = c3;
         }
         br.align_byte();
+
+        prev_pts = pts;
+        prev_cols = cols;
+        have_prev = true;
+        patches += 1;
+
+        let n_hull = if is_type7 { 16 } else { 12 };
+        let (mut pmin_x, mut pmin_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut pmax_x, mut pmax_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &(px, py) in &pts[..n_hull] {
+            pmin_x = pmin_x.min(px);
+            pmin_y = pmin_y.min(py);
+            pmax_x = pmax_x.max(px);
+            pmax_y = pmax_y.max(py);
+        }
+        let span_x = pmax_x - pmin_x;
+        let span_y = pmax_y - pmin_y;
+        // Skip zero-area degenerate or off-screen patches in O(1) without subdividing.
+        if (span_x < 1e-4 && span_y < 1e-4)
+            || pmax_x < ox - 1.0
+            || pmin_x > ox1 + 1.0
+            || pmax_y < oy - 1.0
+            || pmin_y > oy1 + 1.0
+        {
+            continue;
+        }
+        drew_any = true;
+
+        let max_span = span_x.max(span_y);
+        let steps: usize = if max_span <= 2.0 {
+            1
+        } else if max_span <= 8.0 {
+            2
+        } else if max_span <= 24.0 {
+            4
+        } else if max_span <= 64.0 {
+            8
+        } else {
+            16
+        };
 
         let mut g = [[(0.0f32, 0.0f32); 4]; 4];
         g[0][0] = pts[0];
@@ -430,12 +608,12 @@ pub fn decode_patch_mesh_type6_7(
             let s = 1.0 - t;
             [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]
         };
-        let mut grid_v = [[MeshVertex::default(); 7]; 7];
+        let inv_steps = 1.0 / steps as f32;
         for (iu, row) in grid_v.iter_mut().enumerate().take(steps + 1) {
-            let u = iu as f32 / steps as f32;
+            let u = iu as f32 * inv_steps;
             let bu = bernstein(u);
             for (iv, cell) in row.iter_mut().enumerate().take(steps + 1) {
-                let v = iv as f32 / steps as f32;
+                let v = iv as f32 * inv_steps;
                 let bv = bernstein(v);
                 let (mut px, mut py) = (0.0f32, 0.0f32);
                 for i in 0..4 {
@@ -449,35 +627,47 @@ pub fn decode_patch_mesh_type6_7(
                 let w01 = (1.0 - u) * v;
                 let w11 = u * v;
                 let w10 = u * (1.0 - v);
-                *cell = MeshVertex {
-                    x: px,
-                    y: py,
-                    r: (w00 * cols[0][0] + w01 * cols[1][0] + w11 * cols[2][0] + w10 * cols[3][0])
-                        .clamp(0.0, 1.0),
-                    g: (w00 * cols[0][1] + w01 * cols[1][1] + w11 * cols[2][1] + w10 * cols[3][1])
-                        .clamp(0.0, 1.0),
-                    b: (w00 * cols[0][2] + w01 * cols[1][2] + w11 * cols[2][2] + w10 * cols[3][2])
-                        .clamp(0.0, 1.0),
-                };
+                let mut c = [0.0f32; 4];
+                for k in 0..4 {
+                    c[k] =
+                        w00 * cols[0][k] + w01 * cols[1][k] + w11 * cols[2][k] + w10 * cols[3][k];
+                }
+                *cell = MeshVertex { x: px, y: py, c };
             }
         }
         for iu in 0..steps {
             for iv in 0..steps {
-                tris.push([grid_v[iu][iv], grid_v[iu + 1][iv], grid_v[iu][iv + 1]]);
-                tris.push([
+                rasterize_gouraud_tri_into(
+                    grid_v[iu][iv],
+                    grid_v[iu + 1][iv],
+                    grid_v[iu][iv + 1],
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
+                rasterize_gouraud_tri_into(
                     grid_v[iu + 1][iv],
                     grid_v[iu + 1][iv + 1],
                     grid_v[iu][iv + 1],
-                ]);
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
             }
         }
-
-        prev_pts = pts;
-        prev_cols = cols;
-        have_prev = true;
-        patches += 1;
     }
-    tris
+    if !drew_any {
+        return None;
+    }
+    Some((slab, x0, y0, cw, ch))
 }
 
 /// Exact pixel-center Gouraud triangle rasterizer writing opaque premultiplied RGBA8 into `rgba`.
@@ -487,6 +677,7 @@ pub fn rasterize_gouraud_tri_into(
     v0: MeshVertex,
     v1: MeshVertex,
     v2: MeshVertex,
+    color_map: &MeshColorMap<'_>,
     ox: f32,
     oy: f32,
     cw_i: i32,
@@ -545,13 +736,17 @@ pub fn rasterize_gouraud_tri_into(
             let bw0 = w0.clamp(0.0, 1.0);
             let bw1 = w1.clamp(0.0, 1.0);
             let bw2 = w2.clamp(0.0, 1.0);
-            let r = (bw0 * v0.r + bw1 * v1.r + bw2 * v2.r).clamp(0.0, 1.0);
-            let g = (bw0 * v0.g + bw1 * v1.g + bw2 * v2.g).clamp(0.0, 1.0);
-            let b = (bw0 * v0.b + bw1 * v1.b + bw2 * v2.b).clamp(0.0, 1.0);
+            let comps = [
+                bw0 * v0.c[0] + bw1 * v1.c[0] + bw2 * v2.c[0],
+                bw0 * v0.c[1] + bw1 * v1.c[1] + bw2 * v2.c[1],
+                bw0 * v0.c[2] + bw1 * v1.c[2] + bw2 * v2.c[2],
+                bw0 * v0.c[3] + bw1 * v1.c[3] + bw2 * v2.c[3],
+            ];
+            let [r8, g8, b8] = color_map.map_pixel(comps);
             let off = (row_off + px as usize) * 4;
-            rgba[off] = (r * 255.0 + 0.5) as u8;
-            rgba[off + 1] = (g * 255.0 + 0.5) as u8;
-            rgba[off + 2] = (b * 255.0 + 0.5) as u8;
+            rgba[off] = r8;
+            rgba[off + 1] = g8;
+            rgba[off + 2] = b8;
             rgba[off + 3] = 255;
         }
     }
@@ -561,6 +756,7 @@ pub fn rasterize_gouraud_tri_into(
 /// covering `dest_box` (with optional opaque `background_rgb`), returning `(slab, x0, y0, w, h)`.
 pub fn rasterize_mesh_triangles(
     tris: &[[MeshVertex; 3]],
+    color_map: &MeshColorMap<'_>,
     dest_box: RectF32,
     background_rgb: Option<[u8; 3]>,
 ) -> Option<(PageAlignedSlab<u8>, i32, i32, u32, u32)> {
@@ -586,7 +782,7 @@ pub fn rasterize_mesh_triangles(
     let oy = y0 as f32;
     let dst = slab.as_mut_slice();
     for &[v0, v1, v2] in tris {
-        rasterize_gouraud_tri_into(v0, v1, v2, ox, oy, cw_i, ch_i, cw as usize, dst);
+        rasterize_gouraud_tri_into(v0, v1, v2, color_map, ox, oy, cw_i, ch_i, cw as usize, dst);
     }
     Some((slab, x0, y0, cw, ch))
 }
@@ -670,13 +866,12 @@ pub fn stream_rasterize_gouraud_type5(
     decode: &[f32],
     nc: usize,
     cs: &ColorSpace,
-    funcs: &[PdfFunction],
+    color_map: &MeshColorMap<'_>,
     ctm: Affine2DF64,
     dest_box: RectF32,
     scissor: ScissorRect,
     background_rgb: Option<[u8; 3]>,
     max_stream_bytes: u64,
-    max_ps_steps: u32,
 ) -> Option<(PageAlignedSlab<u8>, i32, i32, u32, u32)> {
     if !(2..=1_048_576).contains(&vertices_per_row) {
         return None;
@@ -723,14 +918,12 @@ pub fn stream_rasterize_gouraud_type5(
         c_scales[c] = ((cmax - cmin) as f64 / comp_max) as f32;
     }
 
-    let fast_rgb = funcs.is_empty() && matches!(cs, ColorSpace::DeviceRGB) && nc == 3;
-    let fast_gray = funcs.is_empty() && matches!(cs, ColorSpace::DeviceGray) && nc == 1;
+    let direct_srgb = color_map.is_direct_srgb();
+    let fast_gray = direct_srgb && matches!(cs, ColorSpace::DeviceGray) && nc == 1;
 
     let mut br = StreamingBitReader::new(reader, max_stream_bytes);
     let mut prev_row: Vec<MeshVertex> = Vec::with_capacity(vertices_per_row);
     let mut cur_row: Vec<MeshVertex> = Vec::with_capacity(vertices_per_row);
-    let mut comps: SmallVec<[f32; 8]> = SmallVec::new();
-    let mut f_out: SmallVec<[f32; 8]> = SmallVec::new();
 
     let cw_i = cw as i32;
     let ch_i = ch as i32;
@@ -751,57 +944,33 @@ pub fn stream_rasterize_gouraud_type5(
             let uy = ymin + (yi as f64) * y_scale;
             let (dx, dy) = ctm.transform_point(ux, uy);
 
-            let rgb = if fast_rgb {
-                let Some(c0) = br.read_bits(bpcomp) else {
+            let mut comps = [0.0f32; 4];
+            let mut ok = true;
+            for c in 0..nc_clamped {
+                let Some(ci) = br.read_bits(bpcomp) else {
+                    ok = false;
                     break;
                 };
-                let Some(c1) = br.read_bits(bpcomp) else {
-                    break;
-                };
-                let Some(c2) = br.read_bits(bpcomp) else {
-                    break;
-                };
-                [
-                    (c_mins[0] + c0 as f32 * c_scales[0]).clamp(0.0, 1.0),
-                    (c_mins[1] + c1 as f32 * c_scales[1]).clamp(0.0, 1.0),
-                    (c_mins[2] + c2 as f32 * c_scales[2]).clamp(0.0, 1.0),
-                ]
-            } else if fast_gray {
-                let Some(c0) = br.read_bits(bpcomp) else {
-                    break;
-                };
-                let g = (c_mins[0] + c0 as f32 * c_scales[0]).clamp(0.0, 1.0);
-                [g, g, g]
-            } else {
-                comps.clear();
-                let mut ok = true;
-                for c in 0..nc_clamped {
-                    let Some(ci) = br.read_bits(bpcomp) else {
-                        ok = false;
-                        break;
-                    };
-                    comps.push(c_mins[c] + ci as f32 * c_scales[c]);
+                if c < 4 {
+                    comps[c] = c_mins[c] + ci as f32 * c_scales[c];
                 }
-                if !ok {
-                    break;
-                }
-                if !funcs.is_empty() {
-                    f_out.clear();
-                    for f in funcs {
-                        f_out.extend_from_slice(&f.eval(&comps, max_ps_steps));
-                    }
-                    cs.to_srgb(&f_out, max_ps_steps)
-                } else {
-                    cs.to_srgb(&comps, max_ps_steps)
-                }
-            };
+            }
+            if !ok {
+                break;
+            }
+            if fast_gray {
+                let g = comps[0].clamp(0.0, 1.0);
+                comps = [g, g, g, 0.0];
+            } else if direct_srgb {
+                comps[0] = comps[0].clamp(0.0, 1.0);
+                comps[1] = comps[1].clamp(0.0, 1.0);
+                comps[2] = comps[2].clamp(0.0, 1.0);
+            }
             br.align_byte();
             cur_row.push(MeshVertex {
                 x: dx as f32,
                 y: dy as f32,
-                r: rgb[0],
-                g: rgb[1],
-                b: rgb[2],
+                c: comps,
             });
         }
         if cur_row.len() < vertices_per_row {
@@ -813,8 +982,30 @@ pub fn stream_rasterize_gouraud_type5(
                 let v01 = prev_row[c + 1];
                 let v10 = cur_row[c];
                 let v11 = cur_row[c + 1];
-                rasterize_gouraud_tri_into(v00, v01, v10, ox, oy, cw_i, ch_i, cw as usize, dst);
-                rasterize_gouraud_tri_into(v01, v10, v11, ox, oy, cw_i, ch_i, cw as usize, dst);
+                rasterize_gouraud_tri_into(
+                    v00,
+                    v01,
+                    v10,
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
+                rasterize_gouraud_tri_into(
+                    v01,
+                    v10,
+                    v11,
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
             }
         }
         std::mem::swap(&mut prev_row, &mut cur_row);

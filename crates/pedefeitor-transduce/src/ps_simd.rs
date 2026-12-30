@@ -173,6 +173,21 @@ fn bitshift_i32x16<S: Simd>(simd: S, a: i32x16<S>, shift: i32) -> i32x16<S> {
     out.simd_into(simd)
 }
 
+#[inline(always)]
+fn safe_clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if !v.is_finite() {
+        return if lo.is_finite() { lo } else { 0.0 };
+    }
+    let (a, b) = if lo <= hi {
+        (lo, hi)
+    } else if hi < lo {
+        (hi, lo)
+    } else {
+        return v;
+    };
+    v.clamp(a, b)
+}
+
 /// 16-lane `i32x16` SIMD evaluator for Type 4 programs with a long pure-integer core
 /// (e.g., cryptographic Feistel / PRNG / hash shaders: 16 pixels per AVX-512 instruction!).
 #[simd]
@@ -191,8 +206,8 @@ fn eval_reg_pure_int16<S: Simd>(
     let mut fregs_arr = [[0.0f64; 16]; MAX_PS_REGS];
     let mut iregs_arr = [[0i32; 16]; MAX_PS_REGS];
     for i in 0..16 {
-        fregs_arr[0][i] = in0[i].clamp(d0_lo, d0_hi);
-        fregs_arr[1][i] = in1[i].clamp(d1_lo, d1_hi);
+        fregs_arr[0][i] = safe_clamp_f64(in0[i], d0_lo, d0_hi);
+        fregs_arr[1][i] = safe_clamp_f64(in1[i], d1_lo, d1_hi);
     }
     for op in &reg.main_ops[..core.core_start] {
         exec_straight_16(op, &mut fregs_arr, &mut iregs_arr);
@@ -330,11 +345,7 @@ fn eval_reg_pure_int16<S: Simd>(
                 RegOut::I32(r) => iregs_arr[r as usize][lane] as f64,
                 RegOut::Const(val) => val,
             };
-            out_channels[c][lane] = if v.is_finite() {
-                v.clamp(lo, hi) as f32
-            } else {
-                lo as f32
-            };
+            out_channels[c][lane] = safe_clamp_f64(v, lo, hi) as f32;
         }
     }
 }
@@ -624,7 +635,7 @@ fn eval_reg_f64x8<S: Simd>(
     let (d0_lo, d0_hi) = reg.domain.first().copied().unwrap_or((0.0, 1.0));
     let mut x0 = [0.0f64; 8];
     for i in 0..8 {
-        x0[i] = in0[i].clamp(d0_lo, d0_hi);
+        x0[i] = safe_clamp_f64(in0[i], d0_lo, d0_hi);
     }
     fregs[0] = x0.simd_into(simd);
 
@@ -632,7 +643,7 @@ fn eval_reg_f64x8<S: Simd>(
         let (d1_lo, d1_hi) = reg.domain[1];
         let mut x1 = [0.0f64; 8];
         for i in 0..8 {
-            x1[i] = in1[i].clamp(d1_lo, d1_hi);
+            x1[i] = safe_clamp_f64(in1[i], d1_lo, d1_hi);
         }
         fregs[1] = x1.simd_into(simd);
     }
@@ -679,11 +690,7 @@ fn eval_reg_f64x8<S: Simd>(
         };
         for lane in 0..8 {
             let v = vals[lane];
-            out_channels[c][lane] = if v.is_finite() {
-                v.clamp(lo, hi) as f32
-            } else {
-                lo as f32
-            };
+            out_channels[c][lane] = safe_clamp_f64(v, lo, hi) as f32;
         }
     }
 }

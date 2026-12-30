@@ -21,6 +21,7 @@ use crate::standard14::{
     CjkFallbackOrdering, Standard14, load_cjk_fallback, load_named_system_font, load_standard14,
     load_standard14_unicode,
 };
+use crate::type1_cs::Type1CharStringTable;
 
 /// Input specification for preparing a `LoadedFont` from a PDF font dictionary.
 #[derive(Debug, Clone)]
@@ -41,9 +42,20 @@ pub struct FontLoadSpec<'a> {
 }
 
 enum FontBackend {
-    Sfnt { bytes: Arc<Vec<u8>>, upem: f32 },
-    BareCff { bytes: Arc<Vec<u8>>, upem: f32 },
-    Type1 { font: Arc<Type1Font>, upem: f32 },
+    Sfnt {
+        bytes: Arc<Vec<u8>>,
+        upem: f32,
+    },
+    BareCff {
+        bytes: Arc<Vec<u8>>,
+        upem: f32,
+    },
+    Type1 {
+        font: Arc<Type1Font>,
+        upem: f32,
+        cs_table: Option<Arc<Type1CharStringTable>>,
+        gid_names: Arc<[Option<String>]>,
+    },
     Empty,
 }
 
@@ -329,10 +341,33 @@ impl LoadedFont {
         if let Ok(t1) = Type1Font::new(&bytes) {
             let upem = t1.upem().max(1) as f32;
             let cmap = build_type1_cmap(&t1, is_fallback, spec);
+            let cs_table = if !t1.is_cid_keyed() {
+                Type1CharStringTable::parse(&bytes).map(Arc::new)
+            } else {
+                None
+            };
+            let gid_names: Arc<[Option<String>]> = if cs_table.is_some() {
+                let mut max_gid = 0usize;
+                for (gid, _) in t1.glyph_names() {
+                    max_gid = max_gid.max(gid.to_u32() as usize + 1);
+                }
+                let mut names = vec![None; max_gid.min(65_536)];
+                for (gid, name) in t1.glyph_names() {
+                    let idx = gid.to_u32() as usize;
+                    if idx < names.len() {
+                        names[idx] = Some(name.to_string());
+                    }
+                }
+                names.into()
+            } else {
+                Arc::from([])
+            };
             return Some(Self {
                 backend: FontBackend::Type1 {
                     font: Arc::new(t1),
                     upem,
+                    cs_table,
+                    gid_names,
                 },
                 cmap,
                 cjk_fallback: None,
@@ -400,7 +435,7 @@ impl LoadedFont {
                     .advance_width(glyph_id)?;
                 Some(adv * (1000.0 / *upem))
             }
-            FontBackend::Type1 { font, upem } => {
+            FontBackend::Type1 { font, upem, .. } => {
                 let adv = font.advance(glyph_id, None).ok()??;
                 Some(adv * (1000.0 / *upem))
             }
@@ -482,12 +517,28 @@ impl LoadedFont {
                     }
                 }
             }
-            FontBackend::Type1 { font, upem } => {
-                let mut sink = ScaledPen {
-                    inv_scale: 1.0 / *upem,
-                    out: &mut outline,
-                };
-                let _ = font.default_instance().draw(glyph_id, None, &mut sink);
+            FontBackend::Type1 {
+                font,
+                upem,
+                cs_table,
+                gid_names,
+            } => {
+                let drew_custom = cs_table
+                    .as_ref()
+                    .and_then(|tbl| {
+                        gid_names
+                            .get(gid as usize)
+                            .and_then(|n| n.as_deref())
+                            .map(|name| tbl.draw_glyph(name, &mut outline))
+                    })
+                    .unwrap_or(false);
+                if !drew_custom {
+                    let mut sink = ScaledPen {
+                        inv_scale: 1.0 / *upem,
+                        out: &mut outline,
+                    };
+                    let _ = font.default_instance().draw(glyph_id, None, &mut sink);
+                }
             }
             FontBackend::Empty => {}
         }
@@ -591,7 +642,12 @@ impl LoadedFont {
                     out.push((gid, outline));
                 }
             }
-            FontBackend::Type1 { font, upem } => {
+            FontBackend::Type1 {
+                font,
+                upem,
+                cs_table,
+                gid_names,
+            } => {
                 let inst = font.default_instance();
                 for &gid in gids {
                     if (gid & 0x8000_0000) != 0 {
@@ -600,11 +656,22 @@ impl LoadedFont {
                     }
                     let mut outline = GlyphOutline::default();
                     if !(gid == 0 && self.suppress_notdef_fallback) {
-                        let mut sink = ScaledPen {
-                            inv_scale: 1.0 / *upem,
-                            out: &mut outline,
-                        };
-                        let _ = inst.draw(GlyphId::new(gid), None, &mut sink);
+                        let drew_custom = cs_table
+                            .as_ref()
+                            .and_then(|tbl| {
+                                gid_names
+                                    .get(gid as usize)
+                                    .and_then(|n| n.as_deref())
+                                    .map(|name| tbl.draw_glyph(name, &mut outline))
+                            })
+                            .unwrap_or(false);
+                        if !drew_custom {
+                            let mut sink = ScaledPen {
+                                inv_scale: 1.0 / *upem,
+                                out: &mut outline,
+                            };
+                            let _ = inst.draw(GlyphId::new(gid), None, &mut sink);
+                        }
                     }
                     if !outline.is_empty() {
                         outline.compute_hash();

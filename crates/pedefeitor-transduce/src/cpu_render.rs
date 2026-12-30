@@ -2381,7 +2381,7 @@ fn sample_bilevel_1bpp(
 /// `4×4` subpixel rotated point-sampling in pattern space whenever supersampled or rotated.
 #[inline]
 fn sample_tiling_pattern(pat: &TilingPatternData, page_x: f64, page_y: f64) -> [f32; 4] {
-    if pat.cell_px_x < 0.5 || pat.cell_px_y < 0.5 || pat.tile_w == 0 || pat.tile_h == 0 {
+    if (pat.cell_px_x < 0.5 && pat.cell_px_y < 0.5) || pat.tile_w == 0 || pat.tile_h == 0 {
         return pat.avg_rgba;
     }
     let m = pat.dev_to_pat;
@@ -4047,6 +4047,7 @@ pub fn render_transduced_page_cpu_u16(
                 atlas,
                 &prepared_dps,
                 None,
+                &[],
                 &[],
                 &tile_ops[o0..o1],
                 tx,
@@ -5742,6 +5743,74 @@ pub fn render_transduced_page_cpu(
             }
         };
 
+    // Coalesce consecutive identical root-group `Normal`-blend `SdfRect` / `SdfLineCapsule`
+    // draws using the exact Porter-Duff SrcOver power law `1 - (1 - p)^k` before tile binning.
+    let mut inst_repeat_count: Vec<u32> = Vec::new();
+    if instances.len() >= start_inst + 16 {
+        let is_coalesce_eligible = |ii: usize| -> bool {
+            if skip_noop_group.get(ii).copied().unwrap_or(false) {
+                return false;
+            }
+            let ins = instances[ii];
+            matches!(
+                ins.kind(),
+                Some(PrimKind::SdfRect | PrimKind::SdfLineCapsule)
+            ) && ins.blend_mode() == PdfBlendMode::Normal
+                && ins.slot() == 0
+                && (ins.flags() & prim_flags::PAINT_INDIRECT) == 0
+                && (page.instance_extras.is_empty()
+                    || !page.instance_extras.contains_key(&(ii as u32)))
+        };
+        let same_coalesce_prim = |a_idx: usize, b_idx: usize| -> bool {
+            let a = instances[a_idx];
+            let b = instances[b_idx];
+            if a.kind_blend_meta != b.kind_blend_meta
+                || a.paint_or_color != b.paint_or_color
+                || a.payload_a != b.payload_a
+                || a.aux_f16 != b.aux_f16
+                || a.bbox_q12_4 != b.bbox_q12_4
+            {
+                return false;
+            }
+            let am_a = inst_alpha_mul.get(a_idx).copied().unwrap_or(1.0);
+            let am_b = inst_alpha_mul.get(b_idx).copied().unwrap_or(1.0);
+            if am_a.to_bits() != am_b.to_bits() {
+                return false;
+            }
+            let sm_a = page.instance_smasks.get(a_idx).copied().unwrap_or(u16::MAX);
+            let sm_b = page.instance_smasks.get(b_idx).copied().unwrap_or(u16::MAX);
+            if sm_a != sm_b {
+                return false;
+            }
+            let Some(ta) = transforms_sl.get(a.inv_ctm_idx as usize) else {
+                return false;
+            };
+            let Some(tb) = transforms_sl.get(b.inv_ctm_idx as usize) else {
+                return false;
+            };
+            ta.m.iter()
+                .zip(tb.m.iter())
+                .all(|(x, y)| x.to_bits() == y.to_bits())
+                && ta.px_scale[0].to_bits() == tb.px_scale[0].to_bits()
+                && ta.px_scale[1].to_bits() == tb.px_scale[1].to_bits()
+        };
+        let mut run_head: Option<usize> = None;
+        for ii in start_inst..instances.len() {
+            if let Some(head) = run_head
+                && is_coalesce_eligible(ii)
+                && same_coalesce_prim(head, ii)
+            {
+                if inst_repeat_count.is_empty() {
+                    inst_repeat_count.resize(instances.len(), 1);
+                }
+                inst_repeat_count[head] = inst_repeat_count[head].saturating_add(1);
+                inst_repeat_count[ii] = 0;
+            } else {
+                run_head = is_coalesce_eligible(ii).then_some(ii);
+            }
+        }
+    }
+
     // Pass 1: Resolve balanced tile-rect bounds for every instance (guaranteeing matched
     // ClipPush/ClipPop and GroupPush/GroupPop inside every tile!) and count per-tile ops.
     let mut inst_tile_rects: Vec<[u16; 4]> = Vec::with_capacity(instances.len());
@@ -5811,7 +5880,9 @@ pub fn render_transduced_page_cpu(
     };
 
     for (ii, inst) in instances.iter().enumerate().skip(start_inst) {
-        if skip_noop_group.get(ii).copied().unwrap_or(false) {
+        if skip_noop_group.get(ii).copied().unwrap_or(false)
+            || inst_repeat_count.get(ii).copied().unwrap_or(1) == 0
+        {
             inst_tile_rects.push([0, 0, 0, 0]);
             continue;
         }
@@ -6287,6 +6358,7 @@ pub fn render_transduced_page_cpu(
                     &prepared_dps,
                     glyph_cache.as_ref(),
                     &inst_alpha_mul,
+                    &inst_repeat_count,
                     eff_slice,
                     cur_tx,
                     ty,
@@ -6317,6 +6389,7 @@ pub fn render_transduced_page_cpu(
                 &prepared_dps,
                 glyph_cache.as_ref(),
                 &inst_alpha_mul,
+                &inst_repeat_count,
                 &tile_ops[o0..o1],
                 cur_tx,
                 ty,
@@ -6914,6 +6987,7 @@ fn render_page_with_clip_intersect(
                 prepared_dps,
                 glyph_cache,
                 &[],
+                &[],
                 ops,
                 tx,
                 ty,
@@ -7373,6 +7447,163 @@ fn blend_premul_u8(dst: &mut [u8; 4], pr: u8, pg: u8, pb: u8, sa: u8) {
     }
 }
 
+/// Predicate for consecutive ultra-tiny (`< 0.25 px` on at least one axis) same-color opaque
+/// axis-aligned `SdfRect` tiles that would underflow `u8` alpha or suffer 8×8 grid aliasing.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn is_subpixel_rect_run_op(
+    page: &TransducedPage,
+    transforms: &[TransformEntry],
+    inst_alpha_mul: &[f32],
+    idx_u32: u32,
+    target_col: u32,
+    zoom: [f32; 2],
+    require_normal_blend: bool,
+) -> bool {
+    let ii = idx_u32 as usize;
+    let ins = page.instances.as_slice()[ii];
+    if ins.kind() != Some(PrimKind::SdfRect)
+        || (ins.flags() & (prim_flags::STROKED_OR_MASK | prim_flags::PAINT_INDIRECT)) != 0
+        || ins.paint_or_color != target_col
+        || (ins.paint_or_color >> 24) != 255
+        || (require_normal_blend && ins.blend_mode() != PdfBlendMode::Normal)
+        || (!page.instance_extras.is_empty() && page.instance_extras.contains_key(&idx_u32))
+        || f16::from_bits(ins.aux_f16[1]).to_f32() < 0.999
+        || inst_alpha_mul.get(ii).copied().unwrap_or(1.0) < 0.999
+        || page.instance_smasks.get(ii).copied().unwrap_or(u16::MAX) != u16::MAX
+    {
+        return false;
+    }
+    let tr_i = transforms
+        .get(ins.inv_ctm_idx as usize)
+        .copied()
+        .unwrap_or(TransformEntry::IDENTITY);
+    if tr_i.m[1].abs() >= 1e-6
+        || tr_i.m[2].abs() >= 1e-6
+        || tr_i.m[0].abs() <= 1e-9
+        || tr_i.m[3].abs() <= 1e-9
+    {
+        return false;
+    }
+    let w_out = zoom[0].max(1e-4) / tr_i.px_scale[0].max(1e-6);
+    let h_out = zoom[1].max(1e-4) / tr_i.px_scale[1].max(1e-6);
+    w_out.min(h_out) < 0.25 && w_out.max(h_out) <= 3.0
+}
+
+/// Accumulate exact analytical area coverage for a contiguous run of ultra-tiny axis-aligned
+/// same-color opaque `SdfRect`s, clamped per pixel by the bounding box of touched sub-rects
+/// so disjoint subpixel grids reach exact `1.0` coverage without `u8` underflow or overlap inflation.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_subpixel_rect_run_cov(
+    page: &TransducedPage,
+    transforms: &[TransformEntry],
+    inst_alpha_mul: &[f32],
+    ops: &[u32],
+    start_pos: usize,
+    run_col: u32,
+    require_normal_blend: bool,
+    x0: usize,
+    y0: usize,
+    tile_w: usize,
+    tile_h: usize,
+    w: usize,
+    h: usize,
+    inv_sx: f32,
+    inv_sy: f32,
+    zoom: [f32; 2],
+    pan: [f32; 2],
+    cov_out: &mut [f32; TILE_PIXELS],
+) -> usize {
+    cov_out.fill(0.0);
+    let mut u_min_x = [1.0f32; TILE_PIXELS];
+    let mut u_min_y = [1.0f32; TILE_PIXELS];
+    let mut u_max_x = [0.0f32; TILE_PIXELS];
+    let mut u_max_y = [0.0f32; TILE_PIXELS];
+    let instances = page.instances.as_slice();
+    let mut run_pos = start_pos;
+    while run_pos < ops.len()
+        && is_subpixel_rect_run_op(
+            page,
+            transforms,
+            inst_alpha_mul,
+            ops[run_pos],
+            run_col,
+            zoom,
+            require_normal_blend,
+        )
+    {
+        let cur_ins = instances[ops[run_pos] as usize];
+        let cur_tr = transforms
+            .get(cur_ins.inv_ctm_idx as usize)
+            .copied()
+            .unwrap_or(TransformEntry::IDENTITY);
+        let cur_cb = inst_clip_bounds(cur_ins.bbox_q12_4, inv_sx, inv_sy, zoom, pan);
+        let inv_a = 1.0 / cur_tr.m[0];
+        let inv_d = 1.0 / cur_tr.m[3];
+        let px_a0 = (-cur_tr.m[4] * inv_a) * zoom[0] + pan[0];
+        let px_a1 = ((1.0 - cur_tr.m[4]) * inv_a) * zoom[0] + pan[0];
+        let py_a0 = (-cur_tr.m[5] * inv_d) * zoom[1] + pan[1];
+        let py_a1 = ((1.0 - cur_tr.m[5]) * inv_d) * zoom[1] + pan[1];
+        let rx0 = px_a0.min(px_a1).max(cur_cb[0]);
+        let rx1 = px_a0.max(px_a1).min(cur_cb[2]);
+        let ry0 = py_a0.min(py_a1).max(cur_cb[1]);
+        let ry1 = py_a0.max(py_a1).min(cur_cb[3]);
+        if rx1 > rx0 && ry1 > ry0 {
+            let pr = inst_pixel_rect(cur_ins.bbox_q12_4, inv_sx, inv_sy, zoom, pan, w, h);
+            let lx0 = pr[0].saturating_sub(x0).min(tile_w);
+            let lx1 = pr[2].saturating_sub(x0).min(tile_w);
+            let ly0 = pr[1].saturating_sub(y0).min(tile_h);
+            let ly1 = pr[3].saturating_sub(y0).min(tile_h);
+            for ly in ly0..ly1 {
+                let py_p = (y0 + ly) as f32;
+                let cy0 = (ry0 - py_p).clamp(0.0, 1.0);
+                let cy1 = (ry1 - py_p).clamp(0.0, 1.0);
+                let dy = cy1 - cy0;
+                if dy <= 0.0 {
+                    continue;
+                }
+                let rb = ly * TILE_SIZE;
+                for lx in lx0..lx1 {
+                    let px_p = (x0 + lx) as f32;
+                    let cx0 = (rx0 - px_p).clamp(0.0, 1.0);
+                    let cx1 = (rx1 - px_p).clamp(0.0, 1.0);
+                    let dx = cx1 - cx0;
+                    if dx <= 0.0 {
+                        continue;
+                    }
+                    let idx = rb + lx;
+                    cov_out[idx] = (cov_out[idx] + dx * dy).min(1.0);
+                    if cx0 < u_min_x[idx] {
+                        u_min_x[idx] = cx0;
+                    }
+                    if cx1 > u_max_x[idx] {
+                        u_max_x[idx] = cx1;
+                    }
+                    if cy0 < u_min_y[idx] {
+                        u_min_y[idx] = cy0;
+                    }
+                    if cy1 > u_max_y[idx] {
+                        u_max_y[idx] = cy1;
+                    }
+                }
+            }
+        }
+        run_pos += 1;
+    }
+    for ly in 0..tile_h {
+        let rb = ly * TILE_SIZE;
+        for lx in 0..tile_w {
+            let idx = rb + lx;
+            if cov_out[idx] > 0.0 {
+                let bb_area =
+                    (u_max_x[idx] - u_min_x[idx]).max(0.0) * (u_max_y[idx] - u_min_y[idx]).max(0.0);
+                cov_out[idx] = cov_out[idx].min(bb_area).clamp(0.0, 1.0);
+            }
+        }
+    }
+    run_pos
+}
+
 /// Shared predicate for consecutive small same-color opaque `SdfRect` / `SdfLineCapsule`
 /// primitives eligible for exact 8×8 subpixel bitmask union compositing.
 #[inline]
@@ -7416,7 +7647,7 @@ fn is_micro_sdf_union_op(
             }
             let w_out = zoom[0].max(1e-4) / tr_i.px_scale[0].max(1e-6);
             let h_out = zoom[1].max(1e-4) / tr_i.px_scale[1].max(1e-6);
-            (0.15..=3.0).contains(&w_out) && (0.15..=3.0).contains(&h_out)
+            (0.05..=3.0).contains(&w_out) && (0.05..=3.0).contains(&h_out)
         }
         _ => false,
     }
@@ -7667,6 +7898,7 @@ fn eval_single_tile_u8(
     prepared_dps: &[PreparedDirectPath],
     glyph_cache: Option<&GlyphMaskCache>,
     inst_alpha_mul: &[f32],
+    inst_repeat_count: &[u32],
     ops: &[u32],
     tx: usize,
     ty: usize,
@@ -8112,6 +8344,12 @@ fn eval_single_tile_u8(
                     None
                 };
 
+                let slug_shape_scale = if kind == PrimKind::SlugShape {
+                    let s = f16::from_bits(inst.aux_f16[2]).to_f32();
+                    if s > 0.0 { s } else { 1.0 }
+                } else {
+                    1.0
+                };
                 // Fast integer unpack of solid color `(sr, sg, sb, base_a_f32, is_opaque)`
                 let (sr, sg, sb, base_a, opaque_solid) =
                     if (flags & prim_flags::PAINT_INDIRECT) != 0 {
@@ -8120,7 +8358,7 @@ fn eval_single_tile_u8(
                             .map(|p| p.params0)
                             .unwrap_or([0.0; 4]);
                         let (cs, a0) = premul_to_straight(p);
-                        let a = (a0 * amul).clamp(0.0, 1.0);
+                        let a = (a0 * amul * slug_shape_scale).clamp(0.0, 1.0);
                         (
                             (cs[0] * 255.0 + 0.5) as u8,
                             (cs[1] * 255.0 + 0.5) as u8,
@@ -8130,13 +8368,14 @@ fn eval_single_tile_u8(
                         )
                     } else {
                         let [r, g, b, a0] = inst.paint_or_color.to_le_bytes();
-                        if a0 == 255 && amul >= 0.9999 {
+                        if a0 == 255 && amul >= 0.9999 && slug_shape_scale >= 0.9999 {
                             (r, g, b, 1.0f32, true)
                         } else if a0 == 0 || amul <= 0.0 {
                             (0, 0, 0, 0.0f32, false)
                         } else {
                             let inv = 255.0 / a0 as f32;
-                            let a = (a0 as f32 * (1.0 / 255.0) * amul).clamp(0.0, 1.0);
+                            let a = (a0 as f32 * (1.0 / 255.0) * amul * slug_shape_scale)
+                                .clamp(0.0, 1.0);
                             (
                                 ((r as f32 * inv).min(255.0) + 0.5) as u8,
                                 ((g as f32 * inv).min(255.0) + 0.5) as u8,
@@ -8430,6 +8669,90 @@ fn eval_single_tile_u8(
                     continue;
                 }
 
+                // Exact analytical area-union accumulator for ultra-tiny (`< 0.25 px`) same-color
+                // opaque axis-aligned `SdfRect` grids (eliminates `u8` alpha underflow).
+                if op_pos + 2 < ops.len()
+                    && is_subpixel_rect_run_op(
+                        page,
+                        transforms,
+                        inst_alpha_mul,
+                        inst_idx_u32,
+                        inst.paint_or_color,
+                        zoom,
+                        false,
+                    )
+                    && is_subpixel_rect_run_op(
+                        page,
+                        transforms,
+                        inst_alpha_mul,
+                        ops[op_pos],
+                        inst.paint_or_color,
+                        zoom,
+                        false,
+                    )
+                    && is_subpixel_rect_run_op(
+                        page,
+                        transforms,
+                        inst_alpha_mul,
+                        ops[op_pos + 1],
+                        inst.paint_or_color,
+                        zoom,
+                        false,
+                    )
+                {
+                    let run_col = inst.paint_or_color;
+                    let [rr, rg, rb_c, _] = run_col.to_le_bytes();
+                    let run_px = [rr, rg, rb_c, 255];
+                    op_pos = rasterize_subpixel_rect_run_cov(
+                        page,
+                        transforms,
+                        inst_alpha_mul,
+                        ops,
+                        op_pos - 1,
+                        run_col,
+                        false,
+                        x0,
+                        y0,
+                        tile_w,
+                        tile_h,
+                        w,
+                        h,
+                        inv_sx,
+                        inv_sy,
+                        zoom,
+                        pan,
+                        &mut scratch.cov_buf,
+                    );
+                    for ly in 0..tile_h {
+                        let rb = ly * TILE_SIZE;
+                        for lx in 0..tile_w {
+                            let idx = rb + lx;
+                            let mut c = scratch.cov_buf[idx];
+                            if c <= 0.0 {
+                                continue;
+                            }
+                            if let Some(cm) = active_clip {
+                                let m = cm[idx];
+                                if m == 0 {
+                                    continue;
+                                }
+                                if m != u64::MAX {
+                                    c *= m.count_ones() as f32 * (1.0 / 64.0);
+                                }
+                            }
+                            if c >= 0.9999 {
+                                tile_rgba[idx] = run_px;
+                            } else {
+                                let sa = (c * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                if sa > 0 {
+                                    blend_straight_u8(&mut tile_rgba[idx], rr, rg, rb_c, sa);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 // Fast exact 8×8 subpixel bitmask union for consecutive small same-color opaque SDF runs.
                 if op_pos + 2 < ops.len()
                     && is_micro_sdf_union_op(
@@ -8524,8 +8847,14 @@ fn eval_single_tile_u8(
                     continue;
                 }
 
+                let rep = inst_repeat_count
+                    .get(inst_idx_u32 as usize)
+                    .copied()
+                    .unwrap_or(1);
+
                 // Fast Path 1: Axis-aligned solid filled `SdfRect`
                 if kind == PrimKind::SdfRect
+                    && rep == 1
                     && smask.is_none()
                     && (flags & prim_flags::STROKED_OR_MASK) == 0
                     && tr.m[1].abs() < 1e-6
@@ -8643,7 +8972,7 @@ fn eval_single_tile_u8(
 
                 // Fast Path 2: Axis-aligned horizontal / vertical `SdfLineCapsule`
                 // Handles butt (`0`), square (`2`), and round (`1`, when `len_out >= 0.05`) caps.
-                if kind == PrimKind::SdfLineCapsule && smask.is_none() {
+                if kind == PrimKind::SdfLineCapsule && rep == 1 && smask.is_none() {
                     if base_a <= 0.0 {
                         continue;
                     }
@@ -9900,8 +10229,13 @@ fn eval_single_tile_u8(
                                     (flags & prim_flags::STROKED_OR_MASK) != 0,
                                 );
                                 if cov > 0.0 {
-                                    let sa =
-                                        (cov * cf * base_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                    let p = (cov * cf * base_a).clamp(0.0, 1.0);
+                                    let eff_p = if rep > 1 {
+                                        1.0 - (1.0 - p).powi(rep.min(i32::MAX as u32) as i32)
+                                    } else {
+                                        p
+                                    };
+                                    let sa = (eff_p * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                                     blend_straight_u8(&mut tile_rgba[idx], sr, sg, sb, sa);
                                 }
                             }
@@ -9913,8 +10247,13 @@ fn eval_single_tile_u8(
                                     inst.payload_a,
                                 );
                                 if cov > 0.0 {
-                                    let sa =
-                                        (cov * cf * base_a * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+                                    let p = (cov * cf * base_a).clamp(0.0, 1.0);
+                                    let eff_p = if rep > 1 {
+                                        1.0 - (1.0 - p).powi(rep.min(i32::MAX as u32) as i32)
+                                    } else {
+                                        p
+                                    };
+                                    let sa = (eff_p * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
                                     blend_straight_u8(&mut tile_rgba[idx], sr, sg, sb, sa);
                                 }
                             }
@@ -10184,6 +10523,7 @@ fn eval_single_tile(
     prepared_dps: &[PreparedDirectPath],
     glyph_cache: Option<&GlyphMaskCache>,
     inst_alpha_mul: &[f32],
+    inst_repeat_count: &[u32],
     ops: &[u32],
     tx: usize,
     ty: usize,
@@ -10855,6 +11195,10 @@ fn eval_single_tile(
                             unpack_premul_rgba8(inst.paint_or_color)
                         };
                         let (cs, base_a) = premul_to_straight(solid_premul);
+                        let shape_scale = {
+                            let s = f16::from_bits(inst.aux_f16[2]).to_f32();
+                            if s > 0.0 { s } else { 1.0 }
+                        };
                         let active_clip = if scratch.clip_depth > 0 {
                             Some(&scratch.clips[scratch.clip_depth - 1])
                         } else {
@@ -10868,6 +11212,7 @@ fn eval_single_tile(
                         let ly1 = pr[3].saturating_sub(y0).min(tile_h);
                         let opaque_fast = blend == PdfBlendMode::Normal
                             && base_a >= 0.9999
+                            && shape_scale >= 0.9999
                             && active_clip.is_none()
                             && smask.is_none()
                             && !dst.knockout;
@@ -10906,7 +11251,13 @@ fn eval_single_tile(
                                         let sm = smask
                                             .map(|m| m.sample((x0 + lx) as i32, py_i))
                                             .unwrap_or(1.0);
-                                        dst.composite_pixel(idx, cs, clip_f, base_a * sm, blend);
+                                        dst.composite_pixel(
+                                            idx,
+                                            cs,
+                                            clip_f * shape_scale,
+                                            base_a * sm,
+                                            blend,
+                                        );
                                     }
                                 }
                             }
@@ -10962,7 +11313,13 @@ fn eval_single_tile(
                                     let sm = smask
                                         .map(|m| m.sample((x0 + lx) as i32, py_i))
                                         .unwrap_or(1.0);
-                                    dst.composite_pixel(idx, cs, cov * clip_f, base_a * sm, blend);
+                                    dst.composite_pixel(
+                                        idx,
+                                        cs,
+                                        cov * clip_f * shape_scale,
+                                        base_a * sm,
+                                        blend,
+                                    );
                                 }
                             }
                         }
@@ -11091,6 +11448,95 @@ fn eval_single_tile(
                                 sa * opacity * sm,
                                 blend,
                             );
+                        }
+                    }
+                    continue;
+                }
+
+                // Exact analytical area-union accumulator for ultra-tiny (`< 0.25 px`) same-color
+                // opaque `Normal` `SdfRect` grids in `eval_single_tile`.
+                if scratch.group_depth == 1
+                    && !scratch.groups[0].knockout
+                    && op_pos + 2 < ops.len()
+                    && is_subpixel_rect_run_op(
+                        page,
+                        transforms,
+                        inst_alpha_mul,
+                        inst_idx_u32,
+                        inst.paint_or_color,
+                        zoom,
+                        true,
+                    )
+                    && is_subpixel_rect_run_op(
+                        page,
+                        transforms,
+                        inst_alpha_mul,
+                        ops[op_pos],
+                        inst.paint_or_color,
+                        zoom,
+                        true,
+                    )
+                    && is_subpixel_rect_run_op(
+                        page,
+                        transforms,
+                        inst_alpha_mul,
+                        ops[op_pos + 1],
+                        inst.paint_or_color,
+                        zoom,
+                        true,
+                    )
+                {
+                    let run_col = inst.paint_or_color;
+                    let [cr_u8, cg_u8, cb_u8, _] = run_col.to_le_bytes();
+                    let run_cs = [
+                        cr_u8 as f32 * (1.0 / 255.0),
+                        cg_u8 as f32 * (1.0 / 255.0),
+                        cb_u8 as f32 * (1.0 / 255.0),
+                    ];
+                    op_pos = rasterize_subpixel_rect_run_cov(
+                        page,
+                        transforms,
+                        inst_alpha_mul,
+                        ops,
+                        op_pos - 1,
+                        run_col,
+                        true,
+                        x0,
+                        y0,
+                        tile_w,
+                        tile_h,
+                        w,
+                        h,
+                        inv_sx,
+                        inv_sy,
+                        zoom,
+                        pan,
+                        &mut scratch.cov_buf,
+                    );
+                    let active_clip = if scratch.clip_depth > 0 {
+                        Some(&scratch.clips[scratch.clip_depth - 1])
+                    } else {
+                        None
+                    };
+                    let dst = &mut scratch.groups[0];
+                    for ly in 0..tile_h {
+                        let rb = ly * TILE_SIZE;
+                        for lx in 0..tile_w {
+                            let idx = rb + lx;
+                            let mut c = scratch.cov_buf[idx];
+                            if c <= 0.0 {
+                                continue;
+                            }
+                            if let Some(cm) = active_clip {
+                                let m = cm[idx];
+                                if m == 0 {
+                                    continue;
+                                }
+                                if m != u64::MAX {
+                                    c *= m.count_ones() as f32 * (1.0 / 64.0);
+                                }
+                            }
+                            dst.composite_pixel(idx, run_cs, c, 1.0, PdfBlendMode::Normal);
                         }
                     }
                     continue;
@@ -11225,8 +11671,14 @@ fn eval_single_tile(
                 let (solid_cs, solid_a0) = premul_to_straight(solid_premul);
                 let solid_a = (solid_a0 * amul).clamp(0.0, 1.0);
 
+                let rep = inst_repeat_count
+                    .get(inst_idx_u32 as usize)
+                    .copied()
+                    .unwrap_or(1);
+
                 // Ultra-fast axis-aligned solid filled `SdfRect` path!
                 if kind == PrimKind::SdfRect
+                    && rep == 1
                     && (flags & prim_flags::STROKED_OR_MASK) == 0
                     && tr.m[1].abs() < 1e-6
                     && tr.m[2].abs() < 1e-6
@@ -11894,13 +12346,20 @@ fn eval_single_tile(
                                     (flags & prim_flags::STROKED_OR_MASK) != 0,
                                 );
                                 if cov > 0.0 {
-                                    dst.composite_pixel(
-                                        idx,
-                                        solid_cs,
-                                        cov * clip_f,
-                                        solid_a * sm,
-                                        blend,
-                                    );
+                                    if rep > 1 {
+                                        let p = (cov * clip_f * solid_a * sm).clamp(0.0, 1.0);
+                                        let eff_a =
+                                            1.0 - (1.0 - p).powi(rep.min(i32::MAX as u32) as i32);
+                                        dst.composite_pixel(idx, solid_cs, eff_a, 1.0, blend);
+                                    } else {
+                                        dst.composite_pixel(
+                                            idx,
+                                            solid_cs,
+                                            cov * clip_f,
+                                            solid_a * sm,
+                                            blend,
+                                        );
+                                    }
                                 }
                             }
                             PrimKind::SdfLineCapsule => {
@@ -11911,13 +12370,20 @@ fn eval_single_tile(
                                     inst.payload_a,
                                 );
                                 if cov > 0.0 {
-                                    dst.composite_pixel(
-                                        idx,
-                                        solid_cs,
-                                        cov * clip_f,
-                                        solid_a * sm,
-                                        blend,
-                                    );
+                                    if rep > 1 {
+                                        let p = (cov * clip_f * solid_a * sm).clamp(0.0, 1.0);
+                                        let eff_a =
+                                            1.0 - (1.0 - p).powi(rep.min(i32::MAX as u32) as i32);
+                                        dst.composite_pixel(idx, solid_cs, eff_a, 1.0, blend);
+                                    } else {
+                                        dst.composite_pixel(
+                                            idx,
+                                            solid_cs,
+                                            cov * clip_f,
+                                            solid_a * sm,
+                                            blend,
+                                        );
+                                    }
                                 }
                             }
                             PrimKind::SlugShape => {
@@ -11931,10 +12397,14 @@ fn eval_single_tile(
                                         (flags & prim_flags::EVEN_ODD) != 0,
                                     );
                                     if cov > 0.0 {
+                                        let shape_scale = {
+                                            let s = f16::from_bits(inst.aux_f16[2]).to_f32();
+                                            if s > 0.0 { s } else { 1.0 }
+                                        };
                                         dst.composite_pixel(
                                             idx,
                                             solid_cs,
-                                            cov * clip_f,
+                                            cov * clip_f * shape_scale,
                                             solid_a * sm,
                                             blend,
                                         );

@@ -2,6 +2,8 @@
 //! plus PDF standard single-byte encodings (`WinAnsi`, `MacRoman`, `Standard`, `Symbol`, `ZapfDingbats`)
 //! and `/ToUnicode` CMap parser.
 
+use std::sync::Arc;
+
 use read_fonts::ps::agl;
 
 /// Flat character-code-to-`GlyphId` lookup table compiled once per font.
@@ -513,54 +515,157 @@ fn parse_hex_tok(tok: &str) -> Option<u32> {
     u32::from_str_radix(trimmed, 16).ok()
 }
 
-/// Parsed Type 0 `/Encoding` CMap stream (`begincodespacerange`, `begincidchar`, `begincidrange`, `/WMode`).
+/// Parsed Type 0 `/Encoding` CMap stream (`begincodespacerange`, `begincidchar`, `begincidrange`,
+/// `beginnotdefchar`, `beginnotdefrange`, `/WMode`, and `/UseCMap` / `usecmap` inheritance).
 #[derive(Debug, Clone, Default)]
 pub struct Type0CMap {
     /// Codespace ranges `(byte_len, lo_code, hi_code)` for variable-length decoding.
     pub codespaces: Vec<(u8, u32, u32)>,
     /// Explicit `(code, byte_len) -> cid` ranges `(byte_len, lo_code, hi_code, cid_start)`.
     pub cid_ranges: Vec<(u8, u32, u32, u16)>,
+    /// `beginnotdefchar` / `beginnotdefrange` constant-CID fallback ranges `(byte_len, lo, hi, cid)`.
+    /// Per ISO 32000-1 §9.7.6.3, every code in `lo..=hi` maps to the exact constant `cid`.
+    pub notdef_ranges: Vec<(u8, u32, u32, u16)>,
     /// Writing mode (`0` = horizontal, `1` = vertical).
     pub wmode: u8,
+    /// True when `/WMode` was explicitly specified in this CMap (otherwise inherited from parent).
+    pub wmode_explicit: bool,
+    /// Optional parent CMap name referenced via `/Name usecmap` inside the CMap stream body.
+    pub use_cmap_name: Option<String>,
+    /// Optional inherited parent CMap (`/UseCMap` stream or predefined Adobe CMap).
+    pub parent: Option<Arc<Type0CMap>>,
+    /// True when `cid_ranges` is strictly sorted and disjoint by `(byte_len, lo_code)` for O(log N) lookup.
+    cid_sorted: bool,
 }
 
 impl Type0CMap {
+    /// Construct a pre-sorted, disjoint `Type0CMap` (e.g. from compiled Adobe CMap tables)
+    /// enabling O(log N) binary-search lookups.
+    pub fn from_sorted_parts(
+        codespaces: Vec<(u8, u32, u32)>,
+        cid_ranges: Vec<(u8, u32, u32, u16)>,
+        notdef_ranges: Vec<(u8, u32, u32, u16)>,
+        wmode: u8,
+        parent: Option<Arc<Type0CMap>>,
+    ) -> Self {
+        Self {
+            codespaces,
+            cid_ranges,
+            notdef_ranges,
+            wmode,
+            wmode_explicit: true,
+            use_cmap_name: None,
+            parent,
+            cid_sorted: true,
+        }
+    }
+
+    /// Attach a parent CMap (`/UseCMap` / `usecmap`), inheriting `wmode` if not explicitly set.
+    pub fn set_parent(&mut self, parent: Arc<Type0CMap>) {
+        if !self.wmode_explicit {
+            self.wmode = parent.wmode;
+        }
+        self.parent = Some(parent);
+    }
+
+    /// Sort and normalize `cid_ranges` into strictly disjoint runs (later entries win on overlap)
+    /// so `lookup_cid` runs in O(log R) via binary search.
+    pub fn sort_cid_ranges(&mut self) {
+        if self.cid_ranges.len() <= 1 {
+            self.cid_sorted = true;
+            return;
+        }
+        // Preserve definition order for equal `(blen, lo)` so later entries override earlier ones.
+        let mut indexed: Vec<(usize, u8, u32, u32, u16)> = self
+            .cid_ranges
+            .iter()
+            .enumerate()
+            .map(|(i, &(bl, lo, hi, cid))| (i, bl, lo, hi, cid))
+            .collect();
+        indexed.sort_by_key(|&(i, bl, lo, _, _)| (bl, lo, i));
+
+        let mut disjoint: Vec<(u8, u32, u32, u16)> = Vec::with_capacity(indexed.len());
+        for (_, bl, lo, hi, cid) in indexed {
+            if lo > hi {
+                continue;
+            }
+            if let Some(last) = disjoint.last().copied()
+                && last.0 == bl
+                && lo <= last.2
+            {
+                disjoint.pop();
+                if last.1 < lo {
+                    disjoint.push((bl, last.1, lo - 1, last.3));
+                }
+                disjoint.push((bl, lo, hi, cid));
+                if last.2 > hi {
+                    let rem_cid = last.3.wrapping_add((hi + 1 - last.1) as u16);
+                    disjoint.push((bl, hi + 1, last.2, rem_cid));
+                }
+                // Keep suffix sorted for subsequent merges
+                let tail_start = disjoint.len().saturating_sub(3);
+                disjoint[tail_start..].sort_by_key(|&(b, l, _, _)| (b, l));
+            } else {
+                disjoint.push((bl, lo, hi, cid));
+            }
+        }
+        self.cid_ranges = disjoint;
+        self.cid_sorted = true;
+    }
+
     /// Decode the next character code from `bytes[pos..]`, returning `(cid, consumed_bytes)`.
     pub fn decode_next(&self, bytes: &[u8]) -> (u16, usize) {
         if bytes.is_empty() {
             return (0, 0);
         }
-        // Match longest valid codespace range (1..=4 bytes)
+        // Match longest valid codespace range (1..=4 bytes) across this CMap and inherited parents.
         let mut matched_len = 0usize;
         let mut matched_code = 0u32;
-        for &(blen, lo, hi) in &self.codespaces {
-            let n = blen as usize;
-            if n == 0 || n > bytes.len() || n > 4 {
-                continue;
+        let mut has_1byte_cs = false;
+        let mut cur = Some(self);
+        let mut depth = 0u32;
+        while let Some(cm) = cur {
+            if depth >= 16 {
+                break;
             }
-            let mut val = 0u32;
-            for &b in &bytes[..n] {
-                val = (val << 8) | (b as u32);
-            }
-            // Per PDF spec 9.7.6.2, each byte of `val` must fall between corresponding bytes of `lo` and `hi`.
-            let mut ok = true;
-            for k in 0..n {
-                let shift = (n - 1 - k) * 8;
-                let bv = (val >> shift) & 0xFF;
-                let blo = (lo >> shift) & 0xFF;
-                let bhi = (hi >> shift) & 0xFF;
-                if bv < blo || bv > bhi {
-                    ok = false;
-                    break;
+            depth += 1;
+            for &(blen, lo, hi) in &cm.codespaces {
+                let n = blen as usize;
+                if n == 1 {
+                    has_1byte_cs = true;
+                }
+                if n == 0 || n > bytes.len() || n > 4 {
+                    continue;
+                }
+                let mut val = 0u32;
+                for &b in &bytes[..n] {
+                    val = (val << 8) | (b as u32);
+                }
+                // Per PDF spec 9.7.6.2, each byte of `val` must fall between corresponding bytes of `lo` and `hi`.
+                let mut ok = true;
+                for k in 0..n {
+                    let shift = (n - 1 - k) * 8;
+                    let bv = (val >> shift) & 0xFF;
+                    let blo = (lo >> shift) & 0xFF;
+                    let bhi = (hi >> shift) & 0xFF;
+                    if bv < blo || bv > bhi {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && n > matched_len {
+                    matched_len = n;
+                    matched_code = val;
                 }
             }
-            if ok && n > matched_len {
-                matched_len = n;
-                matched_code = val;
-            }
+            cur = cm.parent.as_deref();
         }
         if matched_len == 0 {
-            matched_len = if bytes.len() >= 2 { 2 } else { 1 };
+            matched_len = if has_1byte_cs || bytes.len() < 2 {
+                1
+            } else {
+                2
+            };
             matched_code = if matched_len == 2 {
                 u16::from_be_bytes([bytes[0], bytes[1]]) as u32
             } else {
@@ -573,11 +678,64 @@ impl Type0CMap {
         (cid, matched_len)
     }
 
-    pub fn lookup_cid(&self, byte_len: u8, code: u32) -> Option<u16> {
+    #[inline]
+    fn lookup_cid_local(&self, byte_len: u8, code: u32) -> Option<u16> {
+        if self.cid_sorted {
+            let idx = self
+                .cid_ranges
+                .partition_point(|&(bl, lo, _, _)| (bl, lo) <= (byte_len, code));
+            if idx > 0 {
+                let (bl, lo, hi, cid_start) = self.cid_ranges[idx - 1];
+                if bl == byte_len && code >= lo && code <= hi {
+                    return Some(cid_start.wrapping_add((code - lo) as u16));
+                }
+            }
+            return None;
+        }
         for &(blen, lo, hi, cid_start) in &self.cid_ranges {
             if blen == byte_len && code >= lo && code <= hi {
                 return Some(cid_start.wrapping_add((code - lo) as u16));
             }
+        }
+        None
+    }
+
+    #[inline]
+    fn lookup_notdef_local(&self, byte_len: u8, code: u32) -> Option<u16> {
+        for &(blen, lo, hi, cid) in &self.notdef_ranges {
+            if blen == byte_len && code >= lo && code <= hi {
+                return Some(cid);
+            }
+        }
+        None
+    }
+
+    pub fn lookup_cid(&self, byte_len: u8, code: u32) -> Option<u16> {
+        // Pass 1: check explicit cidchar/cidrange mappings down the inheritance chain (child wins).
+        let mut cur = Some(self);
+        let mut depth = 0u32;
+        while let Some(cm) = cur {
+            if depth >= 16 {
+                break;
+            }
+            depth += 1;
+            if let Some(cid) = cm.lookup_cid_local(byte_len, code) {
+                return Some(cid);
+            }
+            cur = cm.parent.as_deref();
+        }
+        // Pass 2: check notdefchar/notdefrange constant-CID fallbacks down the inheritance chain.
+        let mut cur = Some(self);
+        let mut depth = 0u32;
+        while let Some(cm) = cur {
+            if depth >= 16 {
+                break;
+            }
+            depth += 1;
+            if let Some(cid) = cm.lookup_notdef_local(byte_len, code) {
+                return Some(cid);
+            }
+            cur = cm.parent.as_deref();
         }
         None
     }
@@ -646,8 +804,18 @@ pub fn parse_type0_cmap_stream(bytes: &[u8]) -> Type0CMap {
             "/WMode" if idx + 1 < tokens.len() => {
                 if let Ok(m) = tokens[idx + 1].parse::<u8>() {
                     cmap.wmode = m;
+                    cmap.wmode_explicit = true;
                 }
                 idx += 2;
+            }
+            "usecmap" => {
+                if idx > 0
+                    && let Some(parent_name) = tokens[idx - 1].strip_prefix('/')
+                    && !parent_name.is_empty()
+                {
+                    cmap.use_cmap_name = Some(parent_name.to_string());
+                }
+                idx += 1;
             }
             "begincodespacerange" => {
                 idx += 1;
@@ -686,8 +854,65 @@ pub fn parse_type0_cmap_stream(bytes: &[u8]) -> Type0CMap {
                     idx += 3;
                 }
             }
+            "beginnotdefchar" => {
+                idx += 1;
+                while idx + 1 < tokens.len() && tokens[idx] != "endnotdefchar" {
+                    if let (Some((blen, code)), Ok(cid)) = (
+                        parse_hex_with_len(tokens[idx]),
+                        tokens[idx + 1].parse::<u32>(),
+                    ) {
+                        cmap.notdef_ranges.push((blen, code, code, cid as u16));
+                    }
+                    idx += 2;
+                }
+            }
+            "beginnotdefrange" => {
+                idx += 1;
+                while idx + 2 < tokens.len() && tokens[idx] != "endnotdefrange" {
+                    if let (Some((l1, lo)), Some((l2, hi)), Ok(cid)) = (
+                        parse_hex_with_len(tokens[idx]),
+                        parse_hex_with_len(tokens[idx + 1]),
+                        tokens[idx + 2].parse::<u32>(),
+                    ) {
+                        cmap.notdef_ranges.push((l1.max(l2), lo, hi, cid as u16));
+                    }
+                    idx += 3;
+                }
+            }
             _ => idx += 1,
         }
     }
+    cmap.sort_cid_ranges();
     cmap
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type0_cmap_usecmap_and_notdefrange() {
+        let parent = Arc::new(parse_type0_cmap_stream(
+            b"1 begincodespacerange <0000> <FFFF> endcodespacerange
+              1 begincidchar <1234> 100 endcidchar
+              1 beginnotdefrange <8000> <8FFF> 5327 endnotdefrange",
+        ));
+        let mut child = parse_type0_cmap_stream(
+            b"/Padre usecmap
+              1 begincidchar <1234> 200 endcidchar
+              1 begincidchar <8123> 42 endcidchar",
+        );
+        assert_eq!(child.use_cmap_name.as_deref(), Some("Padre"));
+        child.set_parent(parent);
+
+        // Child overrides parent cidchar
+        assert_eq!(child.decode_next(&[0x12, 0x34]), (200, 2));
+        // Explicit cidchar takes priority over notdefrange
+        assert_eq!(child.decode_next(&[0x81, 0x23]), (42, 2));
+        // Unmapped codes in notdefrange all map to the exact constant CID (not offset!)
+        assert_eq!(child.decode_next(&[0x80, 0x00]), (5327, 2));
+        assert_eq!(child.decode_next(&[0x8F, 0xFF]), (5327, 2));
+        // Unmapped code outside notdefrange maps to 0
+        assert_eq!(child.decode_next(&[0x70, 0x00]), (0, 2));
+    }
 }

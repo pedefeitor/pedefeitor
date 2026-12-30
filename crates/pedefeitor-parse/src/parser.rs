@@ -786,8 +786,19 @@ impl<'a> PdfDocument<'a> {
         let (filters, parms) =
             extract_filters_and_parms(self, meta.dict, arena, objstm_cache, decompressor)?;
         let raw = arena.resolve_stream(self.data, meta)?;
-        let decoded =
-            decompressor.decode_stream(&filters, &parms, raw, self.limits.max_stream_bytes)?;
+        const MAX_SINGLE_OBJSTM_BYTES: usize = 64 * 1024 * 1024;
+        let max_stm = self.limits.max_stream_bytes.min(MAX_SINGLE_OBJSTM_BYTES);
+        let budget_rem = self
+            .limits
+            .max_page_decompressed_bytes
+            .saturating_sub(objstm_cache.total_unpacked_bytes);
+        if budget_rem == 0 {
+            return Err(PdfError::LimitExceeded("max_objstm_bytes"));
+        }
+        let decoded = decompressor.decode_stream(&filters, &parms, raw, max_stm.min(budget_rem))?;
+        objstm_cache.total_unpacked_bytes = objstm_cache
+            .total_unpacked_bytes
+            .saturating_add(decoded.len());
         if first > decoded.len() {
             return Err(PdfError::Syntax {
                 offset: first,
@@ -1464,6 +1475,7 @@ pub struct ObjStmCache {
     items: Vec<UnpackedObjStm>,
     by_id: HashMap<u32, usize>,
     total_bytes: usize,
+    total_unpacked_bytes: usize,
     evict_cursor: usize,
     active_stack: SmallVec<[u32; 8]>,
 }
@@ -2168,15 +2180,23 @@ fn build_linear_fallback_xref(
         };
         let mut cache = ObjStmCache::new();
         for stm_id in obj_stms {
-            if let Ok(unpacked) =
-                temp_doc.unpack_obj_stm(stm_id, &mut arena, &mut cache, decompressor)
-            {
-                for (idx, &(oid, _)) in unpacked.offsets.iter().enumerate() {
-                    if let Ok(idx16) = u16::try_from(idx) {
-                        let _ =
-                            xref.set_if_empty(oid, XRefEntry::in_obj_stm(stm_id, idx16), limits);
+            if cache.total_unpacked_bytes >= limits.max_page_decompressed_bytes / 2 {
+                break;
+            }
+            match temp_doc.unpack_obj_stm(stm_id, &mut arena, &mut cache, decompressor) {
+                Ok(unpacked) => {
+                    for (idx, &(oid, _)) in unpacked.offsets.iter().enumerate() {
+                        if let Ok(idx16) = u16::try_from(idx) {
+                            let _ = xref.set_if_empty(
+                                oid,
+                                XRefEntry::in_obj_stm(stm_id, idx16),
+                                limits,
+                            );
+                        }
                     }
                 }
+                Err(PdfError::LimitExceeded(_)) => break,
+                Err(_) => {}
             }
         }
     }

@@ -241,6 +241,7 @@ define_static_atoms! {
     BASE_ENCODING => b"BaseEncoding",
     DIFFERENCES => b"Differences",
     TO_UNICODE => b"ToUnicode",
+    USE_CMAP => b"UseCMap",
     FONT_DESCRIPTOR => b"FontDescriptor",
     FIRST_CHAR => b"FirstChar",
     LAST_CHAR => b"LastChar",

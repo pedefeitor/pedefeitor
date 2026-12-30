@@ -221,7 +221,7 @@ impl TransducedImage {
 
 type MediaCacheMap = HashMap<(u32, u32, u32), (TransducedImage, bool)>;
 type FormBitmapKey = (u32, u16, u16, u64);
-type DocTilingCacheKey = (u32, [u8; 3], [i64; 6]);
+type DocTilingCacheKey = (u32, [u8; 3], [i64; 6], u32);
 
 /// Compiled uncolored (`d1`) Type 3 `/CharProc` glyph outline cached in object space so repeat
 /// Type 3 characters skip `Bump` allocation, stream inflation, and `BandCurveAtlas` recompilation
@@ -246,6 +246,7 @@ pub struct DocumentMediaCache {
     form_visits: RwLock<HashMap<u32, u32>>,
     form_bitmaps: RwLock<HashMap<FormBitmapKey, TransducedImage>>,
     form_bitmaps_bytes: RwLock<usize>,
+    form_bitmap_stats: RwLock<HashMap<u32, (u32, u32)>>,
     form_normal_only: RwLock<HashMap<u32, bool>>,
     pattern_avg_colors: RwLock<HashMap<(u32, u64), [u8; 4]>>,
     tiling_patterns: RwLock<HashMap<DocTilingCacheKey, TilingPatternData>>,
@@ -253,6 +254,8 @@ pub struct DocumentMediaCache {
     type3_glyphs: RwLock<HashMap<u32, Option<Type3CachedGlyph>>>,
     icc_profiles: RwLock<HashMap<u32, crate::color::ColorSpace>>,
     font_streams: RwLock<HashMap<u32, Arc<Vec<u8>>>>,
+    failed_font_streams: RwLock<std::collections::HashSet<u32>>,
+    font_stream_bytes: RwLock<usize>,
     dash_arrays: RwLock<HashMap<u32, smallvec::SmallVec<[f32; 8]>>>,
 }
 
@@ -296,6 +299,35 @@ impl DocumentMediaCache {
         let c = map.entry(form_id).or_insert(0);
         *c = c.saturating_add(1);
         *c
+    }
+
+    #[inline]
+    pub fn should_cache_form_bitmap(&self, form_id: u32) -> bool {
+        const MAX_NEW_FORM_BITMAP_BYTES: usize = 256 * 1024 * 1024;
+        if *self.form_bitmaps_bytes.read().unwrap() >= MAX_NEW_FORM_BITMAP_BYTES {
+            return false;
+        }
+        let map = self.form_bitmap_stats.read().unwrap();
+        if let Some(&(hits, misses)) = map.get(&form_id)
+            && ((misses >= 8 && hits == 0) || (misses >= 32 && hits < misses.saturating_mul(2)))
+        {
+            return false;
+        }
+        true
+    }
+
+    #[inline]
+    pub fn record_form_bitmap_hit(&self, form_id: u32) {
+        let mut map = self.form_bitmap_stats.write().unwrap();
+        let entry = map.entry(form_id).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+    }
+
+    #[inline]
+    pub fn record_form_bitmap_miss(&self, form_id: u32) {
+        let mut map = self.form_bitmap_stats.write().unwrap();
+        let entry = map.entry(form_id).or_insert((0, 0));
+        entry.1 = entry.1.saturating_add(1);
     }
 
     #[inline]
@@ -437,6 +469,32 @@ impl DocumentMediaCache {
         if map.len() < 256 {
             map.insert(stream_obj_id, bytes);
         }
+    }
+
+    #[inline]
+    pub fn is_font_stream_failed(&self, stream_obj_id: u32) -> bool {
+        self.failed_font_streams
+            .read()
+            .unwrap()
+            .contains(&stream_obj_id)
+    }
+
+    #[inline]
+    pub fn mark_font_stream_failed(&self, stream_obj_id: u32) {
+        let mut set = self.failed_font_streams.write().unwrap();
+        if set.len() < 4096 {
+            set.insert(stream_obj_id);
+        }
+    }
+
+    #[inline]
+    pub fn add_font_stream_bytes(&self, added: usize, max_total: usize) -> bool {
+        let mut total = self.font_stream_bytes.write().unwrap();
+        if *total >= max_total {
+            return false;
+        }
+        *total = total.saturating_add(added);
+        *total <= max_total
     }
 }
 
@@ -1274,6 +1332,18 @@ impl TransducedPage {
             paint_or_color,
             aux_f16: PrimitiveInstance::pack_aux_f16(0.0, opacity, 0.0, 0.0),
         });
+    }
+
+    /// Override `aux_f16[2]` (`shape_scale`) on the most recently emitted `SlugShape`/`DirectPath`
+    /// instance so subpixel dash duty cycles modulate geometric shape `f` separately from opacity `q`
+    /// (preserving exact ISO 32000-1 §11.4.6 knockout semantics for `B`/`b`).
+    #[inline]
+    pub fn set_last_instance_shape_scale(&mut self, shape_scale: f32) {
+        if shape_scale < 0.9999
+            && let Some(last) = self.instances.as_mut_slice().last_mut()
+        {
+            last.aux_f16[2] = half::f16::from_f32(shape_scale.clamp(1e-4, 1.0)).to_bits();
+        }
     }
 
     /// Emit 1 `PrimKind::ImageQuad` (supports `RGBA8` textures, stencil `/ImageMask`, and 1-bpp bitplanes).

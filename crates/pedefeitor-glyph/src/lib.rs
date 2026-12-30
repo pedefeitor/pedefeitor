@@ -9,6 +9,7 @@ pub mod loader;
 pub mod outline;
 pub mod slug_atlas;
 pub mod standard14;
+pub mod type1_cs;
 
 pub use cmap::{
     CMapLut, SimpleEncodingKind, Type0CMap, encoding_code_to_name, encoding_code_to_unicode,

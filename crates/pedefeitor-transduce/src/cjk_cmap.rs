@@ -1,6 +1,16 @@
 //! Predefined Adobe CJK CMap decoders (`UniJIS/GB/KS/CNS-UTF16/UCS2`, `90ms-RKSJ`,
-//! `EUC-H/V`, `GBK-EUC`, `KSC-EUC`, `B5pc`, `ETen-B5`) backed by compact zero-copy
-//! `.rodata` tables (154 KiB total, O(1) lookup, zero heap allocations, `wasm32`-ready).
+//! `EUC-H/V`, `GBK-EUC`, `KSC-EUC`, `B5pc`, `ETen-B5`, `CNS-EUC`, `H`/`V`, `GBK2K`, etc.):
+//! - Exact Adobe CID tables compiled from official Adobe BSD-3-Clause `cmap-resources`
+//!   (see `cjk_tables/ADOBE_CMAP_LICENSE.txt`) for embedded `CIDFontType0`/`CIDFontType2` fonts
+//!   and `/UseCMap` inheritance, including 4-byte UTF-16 surrogate pairs and EUC-TW/GB18030 codes.
+//! - Compact `.rodata` Unicode tables for non-embedded system CJK fallback fonts.
+
+use std::collections::HashMap;
+use std::io::Read;
+use std::sync::{Arc, OnceLock};
+
+use flate2::read::ZlibDecoder;
+use pedefeitor_glyph::Type0CMap;
 
 /// Adobe CIDSystemInfo `/Ordering` classification for CJK fallback font selection.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
@@ -56,6 +66,193 @@ static CP932_LUT: &[u8; 60 * 189 * 2] = include_bytes!("cjk_tables/cp932_to_u16.
 static GBK_LUT: &[u8; 126 * 191 * 2] = include_bytes!("cjk_tables/gbk_to_u16.bin");
 static BIG5_LUT: &[u8; 94 * 191 * 2] = include_bytes!("cjk_tables/big5_to_u16.bin");
 static CP949_LUT: &[u8; 126 * 190 * 2] = include_bytes!("cjk_tables/cp949_to_u16.bin");
+static ADOBE_CMAPS_ZLIB: &[u8] = include_bytes!("cjk_tables/adobe_cmaps.zlib");
+
+static ADOBE_CMAP_STORE: OnceLock<HashMap<String, Arc<Type0CMap>>> = OnceLock::new();
+
+fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u32> {
+    let mut val = 0u32;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 35 {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= ((b & 0x7F) as u32) << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn read_svarint(buf: &[u8], pos: &mut usize) -> Option<i64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < buf.len() && shift < 64 {
+        let b = buf[*pos];
+        *pos += 1;
+        val |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            let signed = if (val & 1) == 0 {
+                (val >> 1) as i64
+            } else {
+                -((val >> 1) as i64) - 1
+            };
+            return Some(signed);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn decode_adobe_cmaps() -> HashMap<String, Arc<Type0CMap>> {
+    let mut dec = ZlibDecoder::new(ADOBE_CMAPS_ZLIB);
+    let mut raw = Vec::with_capacity(600 * 1024);
+    if dec.read_to_end(&mut raw).is_err() || raw.len() < 5 || &raw[..4] != b"ACM2" {
+        return HashMap::new();
+    }
+    let mut pos = 4usize;
+    let Some(count) = read_varint(&raw, &mut pos).map(|v| v as usize) else {
+        return HashMap::new();
+    };
+    struct RawEntry {
+        name: String,
+        wmode: u8,
+        parent_id: u8,
+        codespaces: Vec<(u8, u32, u32)>,
+        cid_ranges: Vec<(u8, u32, u32, u16)>,
+        notdef_ranges: Vec<(u8, u32, u32, u16)>,
+    }
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        if pos >= raw.len() {
+            return HashMap::new();
+        }
+        let nlen = raw[pos] as usize;
+        pos += 1;
+        if pos + nlen + 2 > raw.len() {
+            return HashMap::new();
+        }
+        let name = String::from_utf8_lossy(&raw[pos..pos + nlen]).into_owned();
+        pos += nlen;
+        let wmode = raw[pos];
+        let parent_id = raw[pos + 1];
+        pos += 2;
+
+        let cs_count = read_varint(&raw, &mut pos).unwrap_or(0) as usize;
+        let mut codespaces = Vec::with_capacity(cs_count);
+        for _ in 0..cs_count {
+            if pos >= raw.len() {
+                return HashMap::new();
+            }
+            let bl = raw[pos];
+            pos += 1;
+            let lo = read_varint(&raw, &mut pos).unwrap_or(0);
+            let hi = read_varint(&raw, &mut pos).unwrap_or(0);
+            codespaces.push((bl, lo, hi));
+        }
+
+        let mut cid_ranges = Vec::new();
+        for bl in 1u8..=4u8 {
+            let r_count = read_varint(&raw, &mut pos).unwrap_or(0) as usize;
+            cid_ranges.reserve(r_count);
+            let mut prev_hi: i64 = -1;
+            let mut prev_cid_end: i64 = 0;
+            for _ in 0..r_count {
+                let d_lo = read_varint(&raw, &mut pos).unwrap_or(0) as i64;
+                let span = read_varint(&raw, &mut pos).unwrap_or(0) as i64;
+                let d_cid = read_svarint(&raw, &mut pos).unwrap_or(0);
+                let lo = (prev_hi + 1 + d_lo) as u32;
+                let hi = (lo as i64 + span) as u32;
+                let cid = (prev_cid_end + d_cid) as u16;
+                cid_ranges.push((bl, lo, hi, cid));
+                prev_hi = hi as i64;
+                prev_cid_end = cid as i64 + span;
+            }
+        }
+
+        let nr_count = read_varint(&raw, &mut pos).unwrap_or(0) as usize;
+        let mut notdef_ranges = Vec::with_capacity(nr_count);
+        for _ in 0..nr_count {
+            if pos >= raw.len() {
+                return HashMap::new();
+            }
+            let bl = raw[pos];
+            pos += 1;
+            let lo = read_varint(&raw, &mut pos).unwrap_or(0);
+            let span = read_varint(&raw, &mut pos).unwrap_or(0);
+            let cid = read_varint(&raw, &mut pos).unwrap_or(0) as u16;
+            notdef_ranges.push((bl, lo, lo.saturating_add(span), cid));
+        }
+
+        entries.push(RawEntry {
+            name,
+            wmode,
+            parent_id,
+            codespaces,
+            cid_ranges,
+            notdef_ranges,
+        });
+    }
+
+    // Build Arc<Type0CMap> respecting parent_id dependencies (at most depth 4 in Adobe CMaps).
+    let mut built: Vec<Option<Arc<Type0CMap>>> = vec![None; entries.len()];
+    let mut raw_opts: Vec<Option<RawEntry>> = entries.into_iter().map(Some).collect();
+    for _pass in 0..8 {
+        let mut progressed = false;
+        for idx in 0..raw_opts.len() {
+            if built[idx].is_some() {
+                continue;
+            }
+            let pid = raw_opts[idx].as_ref().map(|e| e.parent_id).unwrap_or(0xFF);
+            let parent_arc = if pid == 0xFF {
+                None
+            } else if let Some(p) = built.get(pid as usize).and_then(|o| o.as_ref()) {
+                Some(Arc::clone(p))
+            } else {
+                continue;
+            };
+            if let Some(e) = raw_opts[idx].take() {
+                let cm = Arc::new(Type0CMap::from_sorted_parts(
+                    e.codespaces,
+                    e.cid_ranges,
+                    e.notdef_ranges,
+                    e.wmode,
+                    parent_arc,
+                ));
+                built[idx] = Some(cm);
+                raw_opts[idx] = Some(RawEntry {
+                    name: e.name,
+                    wmode: 0,
+                    parent_id: 0xFF,
+                    codespaces: Vec::new(),
+                    cid_ranges: Vec::new(),
+                    notdef_ranges: Vec::new(),
+                });
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    let mut map = HashMap::with_capacity(built.len());
+    for (opt_e, opt_cm) in raw_opts.into_iter().zip(built) {
+        if let (Some(e), Some(cm)) = (opt_e, opt_cm) {
+            map.insert(e.name, cm);
+        }
+    }
+    map
+}
+
+/// Look up an exact predefined ISO 32000-1 Table 118 Adobe CJK CMap (`char_code -> Adobe CID`),
+/// lazily decompressed once per process with O(log R) binary-search lookups.
+pub fn load_predefined_adobe_cmap(name: &[u8]) -> Option<Arc<Type0CMap>> {
+    let s = core::str::from_utf8(name).ok()?;
+    let store = ADOBE_CMAP_STORE.get_or_init(decode_adobe_cmaps);
+    store.get(s).cloned()
+}
 
 #[inline]
 fn read_u16_le(buf: &[u8], idx: usize) -> u16 {
@@ -124,7 +321,7 @@ impl PredefinedCMap {
                 proportional,
             };
         }
-        if s == "EUC-H" || s == "EUC-V" {
+        if s == "EUC-H" || s == "EUC-V" || s == "H" || s == "V" {
             return Self::EucJp { vertical };
         }
         if s.starts_with("GBK") || s.starts_with("GB-") || s.starts_with("GBpc-") {
@@ -133,7 +330,11 @@ impl PredefinedCMap {
         if s.starts_with("KSC") {
             return Self::EucKr { vertical };
         }
-        if s.starts_with("B5") || s.starts_with("ETen") || s.starts_with("HKscs") {
+        if s.starts_with("B5")
+            || s.starts_with("ETen")
+            || s.starts_with("HKscs")
+            || s.starts_with("CNS-")
+        {
             return Self::Big5 { vertical };
         }
         Self::None
@@ -186,6 +387,13 @@ impl PredefinedCMap {
                     return (bytes[0] as u16, bytes[0] as u16, 1, false);
                 }
                 let u = u16::from_be_bytes([bytes[0], bytes[1]]);
+                // Consume 4-byte UTF-16BE surrogate pair cleanly as one character in fallback mode.
+                if (0xD800..=0xDBFF).contains(&u) && bytes.len() >= 4 {
+                    let lo = u16::from_be_bytes([bytes[2], bytes[3]]);
+                    if (0xDC00..=0xDFFF).contains(&lo) {
+                        return (0xFFFD, 0xFFFF, 4, false);
+                    }
+                }
                 // Adobe-Japan1/GB1/Korea1/CNS1 proportional ASCII 0x20..=0x7E -> CID 1..=95
                 // (or half-width Japan1 CID 231..=325 when `-HW-` is requested).
                 let width_cid = if (0x20..=0x7E).contains(&u) {
@@ -356,6 +564,52 @@ mod tests {
         assert_eq!(
             unijis.decode_next(&[0x30, 0x42]),
             (0x3042, 0xFFFF, 2, false)
+        );
+    }
+
+    #[test]
+    fn predefined_adobe_cmaps_decode_cids_and_surrogates() {
+        // UniJIS-UTF16-H: 4-byte UTF-16BE surrogate pair <D842DFB7> (U+20BB7) -> Adobe-Japan1 CID 13706
+        let uj = load_predefined_adobe_cmap(b"UniJIS-UTF16-H").expect("UniJIS-UTF16-H");
+        assert_eq!(uj.wmode, 0);
+        assert_eq!(uj.decode_next(&[0xD8, 0x42, 0xDF, 0xB7]), (13706, 4));
+        assert_eq!(uj.decode_next(&[0x34, 0x02]), (13698, 2));
+
+        // Vertical child inherits parent's ranges and sets wmode = 1
+        let sjis_v = load_predefined_adobe_cmap(b"90ms-RKSJ-V").expect("90ms-RKSJ-V");
+        assert_eq!(sjis_v.wmode, 1);
+        assert_eq!(sjis_v.decode_next(&[0x83, 0x7C]), (985, 2));
+
+        // Representative Japan1 / GB1 / CNS1 / Korea1 predefined CMaps
+        assert_eq!(
+            load_predefined_adobe_cmap(b"CNS-EUC-H")
+                .unwrap()
+                .decode_next(&[0xA1, 0xA1]),
+            (99, 2)
+        );
+        assert_eq!(
+            load_predefined_adobe_cmap(b"H")
+                .unwrap()
+                .decode_next(&[0x21, 0x21]),
+            (633, 2)
+        );
+        assert_eq!(
+            load_predefined_adobe_cmap(b"GBK-EUC-H")
+                .unwrap()
+                .decode_next(&[0xB5, 0xBA]),
+            (1435, 2)
+        );
+        assert_eq!(
+            load_predefined_adobe_cmap(b"KSC-EUC-H")
+                .unwrap()
+                .decode_next(&[0xB0, 0xA1]),
+            (1086, 2)
+        );
+        assert_eq!(
+            load_predefined_adobe_cmap(b"ETen-B5-H")
+                .unwrap()
+                .decode_next(&[0xA4, 0x40]),
+            (595, 2)
         );
     }
 }

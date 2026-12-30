@@ -40,15 +40,15 @@ use pedefeitor_parse::{
 };
 use smallvec::SmallVec;
 
-use crate::cjk_cmap::{CjkOrdering, PredefinedCMap};
+use crate::cjk_cmap::{CjkOrdering, PredefinedCMap, load_predefined_adobe_cmap};
 use crate::color::{
     ColorSpace, cmyk_to_srgb, cmyk_to_srgb_u8, cmyk8_slice_to_rgba8, srgb_f32_to_u8,
 };
 use crate::cpu_render::render_transduced_page_cpu;
 use crate::function::{PdfFunction, PsProgram, unpack_sampled_table};
 use crate::mesh::{
-    decode_gouraud_type4, decode_gouraud_type5, decode_patch_mesh_type6_7,
-    rasterize_mesh_triangles, stream_rasterize_gouraud_type5,
+    MeshColorMap, decode_gouraud_type4, decode_gouraud_type5, rasterize_mesh_triangles,
+    stream_rasterize_gouraud_type5, stream_rasterize_patch_mesh_type6_7,
 };
 use crate::path_emit::{pack_fill_color, pack_stroke_color};
 use crate::scene::{
@@ -339,8 +339,12 @@ fn transduce_page_entry_inner(
         image_cache: RefCell::new(HashMap::new()),
         doc_media_cache: Some(effective_media_cache),
         cs_cache: RefCell::new(HashMap::new()),
+        default_device_cs: RefCell::new(None),
+        xobject_kind_cache: RefCell::new(HashMap::new()),
         smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
-        tiling_cache: RefCell::new(HashMap::new()),
+        tiling_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
+        form_calls: std::rc::Rc::new(Cell::new(0)),
+        inline_tiling_visits: std::rc::Rc::new(RefCell::new(HashMap::new())),
     };
 
     // Stage 2 Parallel Asset Decompression DAG: when a page references `>= 2` uncached `/Image`
@@ -379,25 +383,38 @@ fn transduce_page_entry_inner(
             let mut arena = ctx.arena.borrow_mut();
             let mut cache = ctx.cache.borrow_mut();
             let dec = CodecStreamDecompressor;
-            for &(meta, _) in &content_metas {
+            let mut filter_cache: HashMap<u32, Option<bool>> = HashMap::new();
+            for &(meta, oid) in &content_metas {
                 if meta.buf_id != 0 {
                     can_chain = false;
                     break;
                 }
-                let Ok((filters, parms)) =
-                    extract_filters_and_parms(doc, meta.dict, &mut arena, &mut cache, &dec)
-                else {
-                    can_chain = false;
-                    break;
-                };
-                let is_flate = if filters.is_empty() {
-                    false
-                } else if filters.len() == 1
-                    && matches!(filters[0], Atom::FLATE_DECODE | Atom::FL)
-                    && parms.predictor <= 1
+                let is_flate_opt = if let Some(id) = oid
+                    && let Some(&cached) = filter_cache.get(&id.0)
                 {
-                    true
+                    cached
                 } else {
+                    let res =
+                        extract_filters_and_parms(doc, meta.dict, &mut arena, &mut cache, &dec)
+                            .ok()
+                            .and_then(|(filters, parms)| {
+                                if filters.is_empty() {
+                                    Some(false)
+                                } else if filters.len() == 1
+                                    && matches!(filters[0], Atom::FLATE_DECODE | Atom::FL)
+                                    && parms.predictor <= 1
+                                {
+                                    Some(true)
+                                } else {
+                                    None
+                                }
+                            });
+                    if let Some(id) = oid {
+                        filter_cache.insert(id.0, res);
+                    }
+                    res
+                };
+                let Some(is_flate) = is_flate_opt else {
                     can_chain = false;
                     break;
                 };
@@ -414,7 +431,7 @@ fn transduce_page_entry_inner(
                 chain_segs.push((slice, is_flate));
             }
         }
-        if can_chain && total_raw_bytes >= 65_536 {
+        if can_chain && (total_raw_bytes >= 65_536 || content_metas.len() >= 16) {
             // Streaming L1d ring uses O(1) RAM (64 KiB): allow up to 4 GiB on 64-bit targets
             // (512 MiB on 32-bit targets like wasm32), guarded by 256× ratio cap against zip bombs.
             #[cfg(target_pointer_width = "64")]
@@ -684,8 +701,10 @@ struct Type3Data {
     font_matrix: Affine2DF64,
     char_procs: HashMap<u8, ObjId>,
     resources_obj: Option<ObjId>,
-    /// Inline `/Resources` dictionary on the Type 3 font (when not an indirect reference).
+    /// Inline `/Resources` dictionary on an indirect Type 3 font object.
     font_obj_id: Option<ObjId>,
+    /// `/Font` resource key name when the Type 3 font dictionary itself is inline in parent `/Resources`.
+    parent_font_name: Option<Vec<u8>>,
 }
 
 impl ResolvedFont {
@@ -750,14 +769,14 @@ impl ResolvedFont {
 }
 
 type ImageCacheMap = HashMap<(u32, u32, u32), (u32, u32, bool)>;
-/// Key for `/Form` template instancing guarding inherited color/stroke/font state.
-type FormTemplateKey = (u32, u32, u32, u32, u32, u32, u32, u32);
+/// Key for `/Form` template instancing guarding inherited color/stroke/font state and CTM scale.
+type FormTemplateKey = (u32, u32, u32, u32, u32, u32, u32, u32, i32, i32);
 /// Key for cached `/ExtGState /SMask` rasterizations:
 /// `(g_oid, is_lum, bc_rgb_u8, tr_hash, ctm_q_bits)`.
 type SmaskCacheKey = (u32, bool, [u8; 3], u64, [i64; 6]);
 /// Key for cached `PatternType 1` periodic tiles:
-/// `(pat_obj_id, base_rgb_u8, pat_base_ctm_q)`.
-type TilingCacheKey = (u32, [u8; 3], [i64; 6]);
+/// `(pat_obj_id, base_rgb_u8, pat_base_ctm_linear_q, screen_scale_q)`.
+type TilingCacheKey = (u32, [u8; 3], [i64; 6], u32);
 
 /// Full PDF 1.5–2.0 Optional Content state supporting `/BaseState`, `/ON`, `/OFF`, `/OCMD`
 /// policies (`/AllOn`, `/AnyOn`, `/AnyOff`, `/AllOff`), and `/VE` Visibility Expressions.
@@ -946,12 +965,27 @@ impl OcState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CachedXObjKind {
+    Form {
+        oid: ObjId,
+        oc_visible: bool,
+    },
+    Image {
+        meta: StreamMeta,
+        oid: Option<ObjId>,
+        oc_visible: bool,
+    },
+    Missing,
+}
+
 #[derive(Clone, Debug)]
 struct CachedFormMeta {
     bbox: RectF32,
     matrix: Affine2DF64,
     group_info: Option<(bool, bool)>,
     is_empty: bool,
+    oc_visible: bool,
     /// True when the Form declares non-Normal `/ExtGState` blend modes alongside nested
     /// `/Subtype /Form` XObjects (recursive or multi-level transparency-blend Form DAG).
     has_composite_blend_forms: bool,
@@ -984,8 +1018,12 @@ struct PageTransducerCtx<'doc, 'bump> {
     image_cache: RefCell<ImageCacheMap>,
     doc_media_cache: Option<&'doc DocumentMediaCache>,
     cs_cache: RefCell<HashMap<Vec<u8>, ColorSpace>>,
+    default_device_cs: RefCell<Option<[Option<ColorSpace>; 3]>>,
+    xobject_kind_cache: RefCell<HashMap<Vec<u8>, CachedXObjKind>>,
     smask_cache: std::rc::Rc<RefCell<HashMap<SmaskCacheKey, Arc<SoftMaskBuffer>>>>,
-    tiling_cache: RefCell<HashMap<TilingCacheKey, TilingPatternData>>,
+    tiling_cache: std::rc::Rc<RefCell<HashMap<TilingCacheKey, TilingPatternData>>>,
+    form_calls: std::rc::Rc<Cell<usize>>,
+    inline_tiling_visits: std::rc::Rc<RefCell<HashMap<u32, u32>>>,
 }
 
 // SAFETY: `PageTransducerCtx` is accessed synchronously during L1d ring streaming (parallel
@@ -1007,6 +1045,15 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
     }
 
     fn decode_stream_obj(&self, meta: StreamMeta, _obj_id: Option<ObjId>) -> Result<Vec<u8>> {
+        self.decode_stream_obj_with_limit(meta, _obj_id, self.doc.limits.max_stream_bytes)
+    }
+
+    fn decode_stream_obj_with_limit(
+        &self,
+        meta: StreamMeta,
+        _obj_id: Option<ObjId>,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>> {
         // Borrow raw stream zero-copy directly from `doc.data` when `meta.buf_id == 0` and unencrypted!
         let extra_raw_owned;
         let raw_slice: &[u8] = if meta.buf_id == 0 {
@@ -1034,15 +1081,13 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             extract_filters_and_parms(self.doc, meta.dict, &mut arena, &mut cache, &dec)?
         };
         if filters.is_empty() {
+            if effective_raw.len() > max_bytes {
+                return Err(PdfError::LimitExceeded("max_stream_bytes"));
+            }
             return Ok(effective_raw.to_vec());
         }
         let specs = build_filter_specs_simple(&filters, &parms);
-        decode_filter_chain(
-            effective_raw,
-            &specs,
-            None,
-            self.doc.limits.max_stream_bytes,
-        )
+        decode_filter_chain(effective_raw, &specs, None, max_bytes)
     }
 
     fn lookup_resource(&self, subdict_atom: Atom, name: &[u8]) -> Option<(RawVal, Option<ObjId>)> {
@@ -1851,12 +1896,17 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         }
         let (font_val, oid) = self.lookup_resource(Atom::FONT, name)?;
         let font_dict = font_val.as_dict()?;
-        let id = self.load_font_from_dict(font_dict, oid)?;
+        let id = self.load_font_from_dict(font_dict, oid, Some(name))?;
         self.font_name_map.borrow_mut().insert(name.to_vec(), id);
         Some(id)
     }
 
-    fn load_font_from_dict(&self, font_dict: DictRef, oid: Option<ObjId>) -> Option<u32> {
+    fn load_font_from_dict(
+        &self,
+        font_dict: DictRef,
+        oid: Option<ObjId>,
+        parent_font_name: Option<&[u8]>,
+    ) -> Option<u32> {
         let dec = CodecStreamDecompressor;
 
         let (subtype, base_font, is_cid) = {
@@ -1996,6 +2046,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                     char_procs,
                     resources_obj,
                     font_obj_id: oid,
+                    parent_font_name: parent_font_name.map(|n| n.to_vec()),
                 }),
             });
             let mut fonts = self.fonts.borrow_mut();
@@ -2019,6 +2070,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         let mut cjk_ordering = CjkFallbackOrdering::None;
 
         let mut target_dict = font_dict;
+        let mut predefined_adobe_cmap: Option<Arc<Type0CMap>> = None;
         if is_cid {
             is_2byte = true;
             let (enc_val, enc_oid) = {
@@ -2045,15 +2097,21 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             is_vertical = true;
                         }
                         predefined_cmap = PredefinedCMap::from_name(s.as_bytes());
+                        predefined_adobe_cmap = load_predefined_adobe_cmap(s.as_bytes());
+                        if let Some(ref acm) = predefined_adobe_cmap
+                            && acm.wmode == 1
+                        {
+                            is_vertical = true;
+                        }
                     }
-                } else if let Some(meta) = self.resolve_stream_meta(ev)
-                    && let Ok(cm_bytes) = self.decode_stream_obj(meta, enc_oid)
-                {
-                    let parsed_cm = parse_type0_cmap_stream(&cm_bytes);
-                    if parsed_cm.wmode == 1 {
-                        is_vertical = true;
+                } else {
+                    let mut visited = SmallVec::<[ObjId; 16]>::new();
+                    if let Some(cm) = self.load_type0_cmap_chain(ev, enc_oid, 0, &mut visited) {
+                        if cm.wmode == 1 {
+                            is_vertical = true;
+                        }
+                        custom_cmap = Some(cm);
                     }
-                    custom_cmap = Some(Arc::new(parsed_cm));
                 }
             }
 
@@ -2394,6 +2452,11 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             decode_to_unicode()
         };
 
+        // Embedded CID fonts using predefined Adobe CJK CMaps map character codes directly to
+        // Adobe CIDs (for CFF CID charsets and TrueType `/CIDToGIDMap`), NOT Unicode BMP.
+        // Only non-embedded system CJK fallback fonts decode predefined CMaps to Unicode!
+        let cid_is_unicode_initial = predefined_cmap.is_active()
+            && !(font_data.is_some() && predefined_adobe_cmap.is_some());
         let mut loaded = LoadedFont::load_cached_arc(
             &FontLoadSpec {
                 base_font: &base_font,
@@ -2405,14 +2468,14 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 cid_to_gid_map: cid_to_gid_map.as_deref().map(Vec::as_slice),
                 to_unicode: to_unicode.as_deref(),
                 flags,
-                cid_is_unicode: predefined_cmap.is_active(),
+                cid_is_unicode: cid_is_unicode_initial,
                 cjk_ordering,
             },
             font_data.clone(),
         );
         if skip_cid_tu && loaded.is_fallback() {
             let tu_fb = decode_to_unicode();
-            if tu_fb.is_some() {
+            if tu_fb.is_some() || !cid_is_unicode_initial {
                 loaded = LoadedFont::load_cached_arc(
                     &FontLoadSpec {
                         base_font: &base_font,
@@ -2430,6 +2493,13 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                     font_data.clone(),
                 );
             }
+        }
+        if !loaded.is_fallback()
+            && custom_cmap.is_none()
+            && let Some(acm) = predefined_adobe_cmap
+        {
+            custom_cmap = Some(acm);
+            predefined_cmap = PredefinedCMap::None;
         }
 
         let diff_names: HashMap<u8, String> = differences.iter().cloned().collect();
@@ -2458,6 +2528,59 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         let id = fonts.len() as u32;
         fonts.push(rf);
         Some(id)
+    }
+
+    /// Recursively load a Type 0 `/Encoding` CMap stream and any `/UseCMap` inheritance chain
+    /// (indirect stream ref, inline stream, or predefined Adobe CMap name), up to depth 16.
+    fn load_type0_cmap_chain(
+        &self,
+        enc_val: RawVal,
+        enc_oid: Option<ObjId>,
+        depth: u32,
+        visited: &mut SmallVec<[ObjId; 16]>,
+    ) -> Option<Arc<Type0CMap>> {
+        if depth >= 16 {
+            return None;
+        }
+        if let Some(oid) = enc_oid {
+            if visited.contains(&oid) {
+                return None;
+            }
+            visited.push(oid);
+        }
+        if let Some(a) = enc_val.as_atom() {
+            let s = self.atom_to_string(a)?;
+            return load_predefined_adobe_cmap(s.as_bytes());
+        }
+        let meta = self.resolve_stream_meta(enc_val)?;
+        let cm_bytes = self.decode_stream_obj(meta, enc_oid).ok()?;
+        let mut parsed = parse_type0_cmap_stream(&cm_bytes);
+
+        let dec = CodecStreamDecompressor;
+        let (use_val, use_oid) = {
+            let mut arena = self.arena.borrow_mut();
+            let mut cache = self.cache.borrow_mut();
+            let oid = arena
+                .dict_get(meta.dict, Atom::USE_CMAP)
+                .and_then(RawVal::as_ref)
+                .map(|r| r.obj_id());
+            let v = self
+                .doc
+                .dict_get_resolved(meta.dict, Atom::USE_CMAP, &mut arena, &mut cache, &dec)
+                .ok()
+                .flatten();
+            (v, oid)
+        };
+        if let Some(uv) = use_val {
+            if let Some(parent) = self.load_type0_cmap_chain(uv, use_oid, depth + 1, visited) {
+                parsed.set_parent(parent);
+            }
+        } else if let Some(ref pname) = parsed.use_cmap_name
+            && let Some(parent) = load_predefined_adobe_cmap(pname.as_bytes())
+        {
+            parsed.set_parent(parent);
+        }
+        Some(Arc::new(parsed))
     }
 
     fn parse_font_encoding(&self, font_dict: DictRef) -> (SimpleEncodingKind, Vec<(u8, String)>) {
@@ -2525,7 +2648,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         atlas: &BandCurveAtlas,
         page: &mut TransducedPage,
     ) -> Result<()> {
-        if self.depth >= self.doc.limits.max_nesting_depth || self.active_forms.contains(&form_id) {
+        let max_form_depth = if self.doc.limits.max_nesting_depth >= 64 {
+            self.doc.limits.max_nesting_depth.max(512)
+        } else {
+            self.doc.limits.max_nesting_depth
+        };
+        if self.depth >= max_form_depth || self.active_forms.contains(&form_id) {
             return Ok(());
         }
         let dec = CodecStreamDecompressor;
@@ -2690,11 +2818,16 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             })
                         })
                 });
+            let oc_visible = ta.dict_get(m.dict, Atom::OC).is_none_or(|oc_raw| {
+                self.oc
+                    .is_oc_val_visible(self.doc, oc_raw, &mut ta, &mut tc, &dec)
+            });
             let parsed = CachedFormMeta {
                 bbox,
                 matrix,
                 group_info,
                 is_empty: m.data_len == 0,
+                oc_visible,
                 has_composite_blend_forms,
             };
             self.form_meta_cache
@@ -2702,7 +2835,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 .insert(form_id.0, parsed.clone());
             parsed
         };
-        if cached_meta.is_empty {
+        if cached_meta.is_empty || !cached_meta.oc_visible {
             return Ok(());
         }
         let bbox = cached_meta.bbox;
@@ -2741,6 +2874,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             && gs.blend_mode == PdfBlendMode::Normal
             && (gs.fill_alpha - 1.0).abs() < 1e-4
             && eff_ctm.is_axis_aligned();
+        let sx_q = (eff_ctm.0[0].hypot(eff_ctm.0[1]) * 1024.0)
+            .round()
+            .clamp(0.0, i32::MAX as f64) as i32;
+        let sy_q = (eff_ctm.0[2].hypot(eff_ctm.0[3]) * 1024.0)
+            .round()
+            .clamp(0.0, i32::MAX as f64) as i32;
         let tmpl_key: FormTemplateKey = (
             form_id.0,
             pack_fill_color(gs),
@@ -2750,6 +2889,8 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             gs.stroke_alpha.to_bits(),
             gs.text.font_id.unwrap_or(u32::MAX),
             gs.text.font_size.to_bits(),
+            sx_q,
+            sy_q,
         );
 
         // Template instancing fast path for repeated `/FmX Do` calls with matching inherited state!
@@ -2819,8 +2960,11 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                         && px_w <= 2048.0
                         && px_h <= 2048.0));
             let can_cache_non_isolated = group_info.is_none()
-                && (self.depth >= 1 || (visits >= 8 && eff_ctm.is_axis_aligned()))
-                && visits >= 2
+                && ((self.depth >= 1 && visits >= 2)
+                    || (self.depth == 0
+                        && eff_ctm.is_axis_aligned()
+                        && visits >= 32
+                        && (px_w >= 32.0 && px_h >= 32.0 || visits >= 128)))
                 && gs.blend_mode == PdfBlendMode::Normal
                 && !gs.in_knockout_group
                 && gs.smask_idx.is_none()
@@ -2832,7 +2976,9 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 && px_h <= 2048.0
                 && dmc.get_form_normal_only(form_id.0) != Some(false);
 
-            if can_cache_isolated || can_cache_non_isolated {
+            if (can_cache_isolated || can_cache_non_isolated)
+                && (is_root_blend_dag || dmc.should_cache_form_bitmap(form_id.0))
+            {
                 let state_sig = hash_form_state(gs);
                 let page_aligned_root = is_root_blend_dag && !eff_ctm.is_axis_aligned();
                 let (tex_w, tex_h) = if page_aligned_root {
@@ -2864,17 +3010,30 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                         }
                     };
                     (mip(px_w), mip(px_h))
+                } else if self.depth >= 1 {
+                    (quantize_form_mip(px_w), quantize_form_mip(px_h))
                 } else {
+                    let ss = if px_w.max(px_h) < 128.0 {
+                        4.0
+                    } else if px_w.max(px_h) < 512.0 {
+                        2.0
+                    } else {
+                        1.0
+                    };
                     (
-                        px_w.round().clamp(1.0, 2048.0) as u16,
-                        px_h.round().clamp(1.0, 2048.0) as u16,
+                        (px_w * ss).ceil().clamp(64.0, 2048.0) as u16,
+                        (px_h * ss).ceil().clamp(64.0, 2048.0) as u16,
                     )
                 };
                 let bkey = (form_id.0, tex_w, tex_h, state_sig);
                 let cached_img = if !page_aligned_root && let Some(hit) = dmc.get_form_bitmap(&bkey)
                 {
+                    dmc.record_form_bitmap_hit(form_id.0);
                     Some(hit)
                 } else {
+                    if !page_aligned_root {
+                        dmc.record_form_bitmap_miss(form_id.0);
+                    }
                     let tw_u32 = tex_w as u32;
                     let th_u32 = tex_h as u32;
                     let (local_ctm, root_clip_quad) = if page_aligned_root {
@@ -2984,13 +3143,17 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             image_cache: RefCell::new(HashMap::new()),
                             doc_media_cache: self.doc_media_cache,
                             cs_cache: RefCell::new(HashMap::new()),
+                            default_device_cs: RefCell::new(None),
+                            xobject_kind_cache: RefCell::new(HashMap::new()),
                             smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
-                            tiling_cache: RefCell::new(HashMap::new()),
+                            tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
+                            form_calls: std::rc::Rc::clone(&self.form_calls),
+                            inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
                         };
                         let mut sub_page = TransducedPage::new(tw_u32, th_u32);
                         sub_page.viewport.bg_rgba8 = 0x0000_0000;
                         let mut sub_state = StreamTransduceState::new(sub_gs);
-                        if stream_content_meta_into_page(
+                        match stream_content_meta_into_page(
                             self.doc,
                             sub_meta,
                             Some(form_id),
@@ -2998,81 +3161,84 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             &sub_ctx,
                             atlas,
                             &mut sub_page,
-                        )
-                        .is_ok()
-                        {
-                            sub_state.finish(&mut sub_page);
-                            let ok_to_cache = if can_cache_isolated {
-                                true
-                            } else {
-                                let normal_only = sub_page.soft_masks.is_empty()
-                                    && sub_page
-                                        .instances
-                                        .as_slice()
-                                        .iter()
-                                        .all(|inst| inst.blend_mode() == PdfBlendMode::Normal);
-                                dmc.insert_form_normal_only(form_id.0, normal_only);
-                                normal_only
-                            };
-                            if ok_to_cache {
-                                let img = if is_root_blend_dag {
-                                    // Store root supersampled blend DAG in straight 16-bit RGBA
-                                    // so compositing onto the page rounds to `u8` once (eliminating
-                                    // double-u8 quantization on light pixels).
-                                    let mut slab16 = PageAlignedSlab::<u16>::for_overwrite(
-                                        (tw_u32 as usize) * (th_u32 as usize) * 4,
-                                    );
-                                    if crate::cpu_render::try_render_root_blend_dag_ss_u16(
-                                        &sub_page,
-                                        slab16.as_mut_slice(),
-                                        32,
-                                        root_clip_quad,
-                                    ) {
-                                        TransducedImage::rgba16_straight(tw_u32, th_u32, slab16)
+                        ) {
+                            Err(PdfError::LimitExceeded(msg)) => {
+                                return Err(PdfError::LimitExceeded(msg));
+                            }
+                            Err(_) => None,
+                            Ok(()) => {
+                                sub_state.finish(&mut sub_page);
+                                let ok_to_cache = if can_cache_isolated {
+                                    true
+                                } else {
+                                    let normal_only =
+                                        sub_page.soft_masks.is_empty()
+                                            && sub_page.instances.as_slice().iter().all(|inst| {
+                                                inst.blend_mode() == PdfBlendMode::Normal
+                                            });
+                                    dmc.insert_form_normal_only(form_id.0, normal_only);
+                                    normal_only
+                                };
+                                if ok_to_cache {
+                                    let img = if is_root_blend_dag {
+                                        // Store root supersampled blend DAG in straight 16-bit RGBA
+                                        // so compositing onto the page rounds to `u8` once (eliminating
+                                        // double-u8 quantization on light pixels).
+                                        let mut slab16 = PageAlignedSlab::<u16>::for_overwrite(
+                                            (tw_u32 as usize) * (th_u32 as usize) * 4,
+                                        );
+                                        if crate::cpu_render::try_render_root_blend_dag_ss_u16(
+                                            &sub_page,
+                                            slab16.as_mut_slice(),
+                                            32,
+                                            root_clip_quad,
+                                        ) {
+                                            TransducedImage::rgba16_straight(tw_u32, th_u32, slab16)
+                                        } else {
+                                            let mut slab = PageAlignedSlab::<u8>::for_overwrite(
+                                                (tw_u32 as usize) * (th_u32 as usize) * 4,
+                                            );
+                                            atlas.with_snapshot(|snap| {
+                                                render_transduced_page_cpu(
+                                                    &sub_page,
+                                                    snap,
+                                                    slab.as_mut_slice(),
+                                                );
+                                            });
+                                            TransducedImage::rgba8_with_tile_mask(
+                                                tw_u32, th_u32, slab,
+                                            )
+                                        }
                                     } else {
                                         let mut slab = PageAlignedSlab::<u8>::for_overwrite(
                                             (tw_u32 as usize) * (th_u32 as usize) * 4,
                                         );
-                                        atlas.with_snapshot(|snap| {
-                                            render_transduced_page_cpu(
+                                        let rendered_ss = self.exact_blend_dag
+                                            && crate::cpu_render::try_render_blend_dag_ss_u8(
                                                 &sub_page,
-                                                snap,
                                                 slab.as_mut_slice(),
+                                                1,
+                                                None,
                                             );
-                                        });
+                                        if !rendered_ss {
+                                            atlas.with_snapshot(|snap| {
+                                                render_transduced_page_cpu(
+                                                    &sub_page,
+                                                    snap,
+                                                    slab.as_mut_slice(),
+                                                );
+                                            });
+                                        }
                                         TransducedImage::rgba8_with_tile_mask(tw_u32, th_u32, slab)
+                                    };
+                                    if !page_aligned_root {
+                                        dmc.insert_form_bitmap(bkey, img.clone());
                                     }
+                                    Some(img)
                                 } else {
-                                    let mut slab = PageAlignedSlab::<u8>::for_overwrite(
-                                        (tw_u32 as usize) * (th_u32 as usize) * 4,
-                                    );
-                                    let rendered_ss = self.exact_blend_dag
-                                        && crate::cpu_render::try_render_blend_dag_ss_u8(
-                                            &sub_page,
-                                            slab.as_mut_slice(),
-                                            1,
-                                            None,
-                                        );
-                                    if !rendered_ss {
-                                        atlas.with_snapshot(|snap| {
-                                            render_transduced_page_cpu(
-                                                &sub_page,
-                                                snap,
-                                                slab.as_mut_slice(),
-                                            );
-                                        });
-                                    }
-                                    TransducedImage::rgba8_with_tile_mask(tw_u32, th_u32, slab)
-                                };
-                                if !page_aligned_root {
-                                    dmc.insert_form_bitmap(bkey, img.clone());
+                                    None
                                 }
-                                Some(img)
-                            } else {
-                                None
                             }
-                        } else {
-                            None
                         }
                     } else {
                         None
@@ -3125,6 +3291,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                     return Ok(());
                 }
             }
+        }
+
+        let form_calls = self.form_calls.get().saturating_add(1);
+        self.form_calls.set(form_calls);
+        if form_calls > 100_000 {
+            return Err(PdfError::LimitExceeded("max_form_invocations"));
         }
 
         // Clip non-axis-aligned Forms precisely to their transformed `/BBox` quad!
@@ -3261,8 +3433,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             image_cache: RefCell::new(HashMap::new()),
             doc_media_cache: self.doc_media_cache,
             cs_cache: RefCell::new(HashMap::new()),
+            default_device_cs: RefCell::new(None),
+            xobject_kind_cache: RefCell::new(HashMap::new()),
             smask_cache: std::rc::Rc::clone(&self.smask_cache),
-            tiling_cache: RefCell::new(HashMap::new()),
+            tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
+            form_calls: std::rc::Rc::clone(&self.form_calls),
+            inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
         };
 
         let mut child_state = StreamTransduceState::new(child_gs);
@@ -3293,7 +3469,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 smask_lum,
             );
         } else if is_plain_reusable
-            && form_end_idx > form_start_idx
+            && form_end_idx >= form_start_idx
             && form_end_idx - form_start_idx <= 4096
         {
             self.form_templates.borrow_mut().insert(
@@ -3346,12 +3522,33 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         meta: StreamMeta,
         oid: Option<ObjId>,
     ) -> Option<Arc<Vec<u8>>> {
-        if let (Some(dmc), Some(id)) = (self.doc_media_cache, oid)
-            && let Some(cached) = dmc.get_font_stream(id.0)
-        {
-            return Some(cached);
+        const MAX_FONT_STREAM_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_DOC_FONT_BYTES: usize = 256 * 1024 * 1024;
+        if let (Some(dmc), Some(id)) = (self.doc_media_cache, oid) {
+            if dmc.is_font_stream_failed(id.0) {
+                return None;
+            }
+            if let Some(cached) = dmc.get_font_stream(id.0) {
+                return Some(cached);
+            }
         }
-        let dec = Arc::new(self.decode_stream_obj(meta, oid).ok()?);
+        let max_bytes = self.doc.limits.max_stream_bytes.min(MAX_FONT_STREAM_BYTES);
+        let decoded = match self.decode_stream_obj_with_limit(meta, oid, max_bytes) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                if let (Some(dmc), Some(id)) = (self.doc_media_cache, oid) {
+                    dmc.mark_font_stream_failed(id.0);
+                }
+                return None;
+            }
+        };
+        if let (Some(dmc), Some(id)) = (self.doc_media_cache, oid)
+            && !dmc.add_font_stream_bytes(decoded.len(), MAX_DOC_FONT_BYTES)
+        {
+            dmc.mark_font_stream_failed(id.0);
+            return None;
+        }
+        let dec = Arc::new(decoded);
         if let (Some(dmc), Some(id)) = (self.doc_media_cache, oid)
             && dec.len() >= 16_384
         {
@@ -3400,7 +3597,10 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                     if meta.buf_id != 0 || (meta.data_len as usize) < 32_768 {
                         return;
                     }
-                    if !seen.insert(oid.0) || dmc.get_font_stream(oid.0).is_some() {
+                    if !seen.insert(oid.0)
+                        || dmc.is_font_stream_failed(oid.0)
+                        || dmc.get_font_stream(oid.0).is_some()
+                    {
                         return;
                     }
                     let s = meta.data_offset as usize;
@@ -3489,7 +3689,9 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         if jobs.len() < 2 && !has_huge_font {
             return;
         }
-        let max_bytes = self.doc.limits.max_stream_bytes;
+        const MAX_FONT_STREAM_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_DOC_FONT_BYTES: usize = 256 * 1024 * 1024;
+        let max_bytes = self.doc.limits.max_stream_bytes.min(MAX_FONT_STREAM_BYTES);
         use rayon::prelude::*;
         let decoded: Vec<(u32, Option<Vec<u8>>)> = pedefeitor_core::EnginePools::global()
             .install_primary(|| {
@@ -3500,18 +3702,26 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             && j.specs.len() == 1
                             && j.specs[0].kind == FilterKind::Flate
                             && j.specs[0].predictor.predictor <= 1
-                            && let Ok(Some(pi)) = decompress_zlib_parallel_high_ratio(
+                        {
+                            match decompress_zlib_parallel_high_ratio(
                                 j.raw,
                                 j.raw.len().saturating_mul(3),
                                 max_bytes,
-                            )
-                        {
-                            let total: usize = pi.chunks.iter().map(|c| c.as_slice().len()).sum();
-                            let mut out = Vec::with_capacity(total);
-                            for ch in &pi.chunks {
-                                out.extend_from_slice(ch.as_slice());
+                            ) {
+                                Ok(Some(pi)) => {
+                                    let total: usize =
+                                        pi.chunks.iter().map(|c| c.as_slice().len()).sum();
+                                    let mut out = Vec::with_capacity(total);
+                                    for ch in &pi.chunks {
+                                        out.extend_from_slice(ch.as_slice());
+                                    }
+                                    return (j.oid, Some(out));
+                                }
+                                Err(PdfError::LimitExceeded(_)) => {
+                                    return (j.oid, None);
+                                }
+                                _ => {}
                             }
-                            return (j.oid, Some(out));
                         }
                         let res = decode_filter_chain(j.raw, &j.specs, None, max_bytes).ok();
                         (j.oid, res)
@@ -3519,8 +3729,13 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                     .collect()
             });
         for (oid, bytes) in decoded {
-            if let Some(b) = bytes {
-                dmc.insert_font_stream(oid, Arc::new(b));
+            match bytes {
+                Some(b) if dmc.add_font_stream_bytes(b.len(), MAX_DOC_FONT_BYTES) => {
+                    dmc.insert_font_stream(oid, Arc::new(b));
+                }
+                _ => {
+                    dmc.mark_font_stream_failed(oid);
+                }
             }
         }
     }
@@ -6535,6 +6750,9 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             return None;
         }
 
+        let color_map = MeshColorMap::build(nc, &decode, &cs, &funcs, self.doc.limits.max_ps_steps);
+        let direct_srgb = matches!(color_map, MeshColorMap::DirectSrgb);
+
         // O(1)-RAM streaming fast path for large `FlateDecode` or uncompressed Type 5 lattice meshes.
         let (slab, x0, y0, cw, ch) = if sh_type == 5 {
             let (filters, parms) = {
@@ -6569,13 +6787,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                         &decode,
                         nc,
                         &cs,
-                        &funcs,
+                        &color_map,
                         ctm,
                         dest_box,
                         scissor,
                         background_rgb,
                         max_stream,
-                        self.doc.limits.max_ps_steps,
                     )?
                 } else {
                     let mut rd = std::io::Cursor::new(raw_slice);
@@ -6587,13 +6804,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                         &decode,
                         nc,
                         &cs,
-                        &funcs,
+                        &color_map,
                         ctm,
                         dest_box,
                         scissor,
                         background_rgb,
                         max_stream,
-                        self.doc.limits.max_ps_steps,
                     )?
                 }
             } else {
@@ -6606,49 +6822,49 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                     &decode,
                     nc,
                     &cs,
-                    &funcs,
+                    direct_srgb,
                     ctm.to_f32(),
-                    self.doc.limits.max_ps_steps,
                 );
                 if tris.is_empty() && background_rgb.is_none() {
                     return None;
                 }
-                rasterize_mesh_triangles(&tris, dest_box, background_rgb)?
+                rasterize_mesh_triangles(&tris, &color_map, dest_box, background_rgb)?
             }
-        } else {
+        } else if sh_type == 6 || sh_type == 7 {
             let raw = self.decode_stream_obj(sh_meta, sh_oid).ok()?;
-            let tris = match sh_type {
-                4 => decode_gouraud_type4(
-                    &raw,
-                    bpc,
-                    bpcomp,
-                    bpflag,
-                    &decode,
-                    nc,
-                    &cs,
-                    &funcs,
-                    ctm.to_f32(),
-                    self.doc.limits.max_ps_steps,
-                ),
-                6 | 7 => decode_patch_mesh_type6_7(
-                    &raw,
-                    sh_type == 7,
-                    bpc,
-                    bpcomp,
-                    bpflag,
-                    &decode,
-                    nc,
-                    &cs,
-                    &funcs,
-                    ctm.to_f32(),
-                    self.doc.limits.max_ps_steps,
-                ),
-                _ => return None,
-            };
+            stream_rasterize_patch_mesh_type6_7(
+                &raw,
+                sh_type == 7,
+                bpc,
+                bpcomp,
+                bpflag,
+                &decode,
+                nc,
+                &cs,
+                &color_map,
+                ctm.to_f32(),
+                dest_box,
+                background_rgb,
+            )?
+        } else if sh_type == 4 {
+            let raw = self.decode_stream_obj(sh_meta, sh_oid).ok()?;
+            let tris = decode_gouraud_type4(
+                &raw,
+                bpc,
+                bpcomp,
+                bpflag,
+                &decode,
+                nc,
+                &cs,
+                direct_srgb,
+                ctm.to_f32(),
+            );
             if tris.is_empty() && background_rgb.is_none() {
                 return None;
             }
-            rasterize_mesh_triangles(&tris, dest_box, background_rgb)?
+            rasterize_mesh_triangles(&tris, &color_map, dest_box, background_rgb)?
+        } else {
+            return None;
         };
 
         let img_idx = page.push_image(TransducedImage::rgba8(cw, ch, slab));
@@ -6884,8 +7100,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             image_cache: RefCell::new(HashMap::new()),
             doc_media_cache: self.doc_media_cache,
             cs_cache: RefCell::new(HashMap::new()),
+            default_device_cs: RefCell::new(None),
+            xobject_kind_cache: RefCell::new(HashMap::new()),
             smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
-            tiling_cache: RefCell::new(HashMap::new()),
+            tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
+            form_calls: std::rc::Rc::clone(&self.form_calls),
+            inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
         };
         let mut st = StreamTransduceState::new(sm_gs);
         let _ = stream_content_meta_into_page(
@@ -7054,8 +7274,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             image_cache: RefCell::new(HashMap::new()),
             doc_media_cache: self.doc_media_cache,
             cs_cache: RefCell::new(HashMap::new()),
+            default_device_cs: RefCell::new(None),
+            xobject_kind_cache: RefCell::new(HashMap::new()),
             smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
-            tiling_cache: RefCell::new(HashMap::new()),
+            tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
+            form_calls: std::rc::Rc::clone(&self.form_calls),
+            inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
         };
 
         let mut cell_page = TransducedPage::new(cw, ch);
@@ -7174,21 +7398,31 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             (base_ctm.0[1] * 1024.0).round() as i64,
             (base_ctm.0[2] * 1024.0).round() as i64,
             (base_ctm.0[3] * 1024.0).round() as i64,
-            (base_ctm.0[4] * 16.0).round() as i64,
-            (base_ctm.0[5] * 16.0).round() as i64,
+            0,
+            0,
         ];
-        let cache_key: TilingCacheKey = (pat_obj_id, base_rgb_u8, ctm_q);
+        let scale_q = (self.pattern_screen_scale * 1024.0)
+            .round()
+            .clamp(0.0, u32::MAX as f64) as u32;
+        let apply_base_translation = |mut data: TilingPatternData| -> TilingPatternData {
+            let tx = base_ctm.0[4];
+            let ty = base_ctm.0[5];
+            let d = &mut data.dev_to_pat;
+            d[4] -= d[0] * tx + d[2] * ty;
+            d[5] -= d[1] * tx + d[3] * ty;
+            data
+        };
+        let cache_key: TilingCacheKey = (pat_obj_id, base_rgb_u8, ctm_q, scale_q);
         if let Some(cached) = self.tiling_cache.borrow().get(&cache_key).cloned() {
-            return Some(cached);
+            return Some(apply_base_translation(cached));
         }
-        if self.pattern_screen_scale >= 0.999
-            && let Some(dmc) = self.doc_media_cache
+        if let Some(dmc) = self.doc_media_cache
             && let Some(cached) = dmc.get_tiling_pattern(&cache_key)
         {
             self.tiling_cache
                 .borrow_mut()
                 .insert(cache_key, cached.clone());
-            return Some(cached);
+            return Some(apply_base_translation(cached));
         }
 
         let dec = CodecStreamDecompressor;
@@ -7271,10 +7505,20 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             .or_else(|| self.load_fallback_resources(&mut ca, &mut cc));
 
         // ISO 32000-1 §8.7.3.1: Pattern space is relative to the enclosing content stream's initial CTM!
-        let pat_to_dev = self.page_base_ctm.get().pre_concat(pat_mat);
-        let dev_to_pat = pat_to_dev.inverse()?;
-        let scale_x = pat_to_dev.0[0].hypot(pat_to_dev.0[1]).max(1e-6);
-        let scale_y = pat_to_dev.0[2].hypot(pat_to_dev.0[3]).max(1e-6);
+        // Compute with zero base translation so cached tiles are translation-invariant; `apply_base_translation`
+        // shifts `dev_to_pat` to the exact `(base_ctm.0[4], base_ctm.0[5])` on every return.
+        let pat_to_dev_lin = Affine2DF64::new(
+            base_ctm.0[0],
+            base_ctm.0[1],
+            base_ctm.0[2],
+            base_ctm.0[3],
+            0.0,
+            0.0,
+        )
+        .pre_concat(pat_mat);
+        let dev_to_pat = pat_to_dev_lin.inverse()?;
+        let scale_x = pat_to_dev_lin.0[0].hypot(pat_to_dev_lin.0[1]).max(1e-6);
+        let scale_y = pat_to_dev_lin.0[2].hypot(pat_to_dev_lin.0[3]).max(1e-6);
         let cell_px_x = (x_step * scale_x) as f32;
         let cell_px_y = (y_step * scale_y) as f32;
         let max_cell_px = cell_px_x.max(cell_px_y);
@@ -7320,7 +7564,10 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             self.tiling_cache
                 .borrow_mut()
                 .insert(cache_key, data.clone());
-            return Some(data);
+            if let Some(dmc) = self.doc_media_cache {
+                dmc.insert_tiling_pattern(cache_key, data.clone());
+            }
+            return Some(apply_base_translation(data));
         }
 
         // Choose supersampling factor and tile budget:
@@ -7439,8 +7686,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             image_cache: RefCell::new(HashMap::new()),
             doc_media_cache: self.doc_media_cache,
             cs_cache: RefCell::new(HashMap::new()),
+            default_device_cs: RefCell::new(None),
+            xobject_kind_cache: RefCell::new(HashMap::new()),
             smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
-            tiling_cache: RefCell::new(HashMap::new()),
+            tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
+            form_calls: std::rc::Rc::clone(&self.form_calls),
+            inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
         };
 
         let npix = (tile_w as usize) * (tile_h as usize);
@@ -7661,12 +7912,10 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         self.tiling_cache
             .borrow_mut()
             .insert(cache_key, pat_data.clone());
-        if self.pattern_screen_scale >= 0.999
-            && let Some(dmc) = self.doc_media_cache
-        {
+        if let Some(dmc) = self.doc_media_cache {
             dmc.insert_tiling_pattern(cache_key, pat_data.clone());
         }
-        Some(pat_data)
+        Some(apply_base_translation(pat_data))
     }
 
     /// Attempt to compile an uncolored (`d1`) single-fill Type 3 `/CharProc` stream into a
@@ -7950,6 +8199,13 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             }
             if let Ok(Some(v)) =
                 self.doc
+                    .dict_get_resolved(d, Atom::TK, &mut arena, &mut cache, &dec)
+                && let Some(b) = v.as_bool()
+            {
+                gs.text_knockout = b;
+            }
+            if let Ok(Some(v)) =
+                self.doc
                     .dict_get_resolved(d, Atom::LW, &mut arena, &mut cache, &dec)
                 && let Some(w) = v.as_f32()
             {
@@ -8100,31 +8356,9 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                                 _ => {}
                             }
                         }
-                        if !has_explicit_bc
-                            && is_lum
-                            && let Ok(g_obj) =
-                                self.doc.load_object(g_oid, &mut arena, &mut cache, &dec)
-                            && let Some(g_idx) = g_obj.as_stream_idx()
-                            && let Some(g_meta) = arena.stream_meta(g_idx)
-                            && let Ok(Some(grp_v)) = self.doc.dict_get_resolved(
-                                g_meta.dict,
-                                Atom::GROUP,
-                                &mut arena,
-                                &mut cache,
-                                &dec,
-                            )
-                            && let Some(grp_d) = grp_v.as_dict()
-                            && let Ok(Some(cs_v)) = self.doc.dict_get_resolved(
-                                grp_d,
-                                Atom::CS,
-                                &mut arena,
-                                &mut cache,
-                                &dec,
-                            )
-                            && cs_v.as_atom() == Some(Atom::DEVICE_CMYK)
-                        {
-                            bc = [1.0, 1.0, 1.0];
-                        }
+                        // ISO 32000-1 Table 144: Omitted `/BC` defaults to black in the group's
+                        // color space (0.0 Gray, [0,0,0] RGB, [0,0,0,1] CMYK — sRGB [0,0,0]).
+                        let _ = has_explicit_bc;
                         let tr_spec = arena.dict_get(smd, Atom::TR).and_then(|tr_raw| {
                             let tr_oid = tr_raw.as_ref().map(|r| r.obj_id());
                             let tr_res = self
@@ -8149,14 +8383,14 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                 let cached = self.font_name_map.borrow().get(&key).copied();
                 if let Some(id) = cached {
                     Some(id)
-                } else if let Some(id) = self.load_font_from_dict(f_dict, Some(oid)) {
+                } else if let Some(id) = self.load_font_from_dict(f_dict, Some(oid), None) {
                     self.font_name_map.borrow_mut().insert(key, id);
                     Some(id)
                 } else {
                     None
                 }
             } else {
-                self.load_font_from_dict(f_dict, None)
+                self.load_font_from_dict(f_dict, None, None)
             };
             if let Some(id) = fid {
                 gs.text.font_id = Some(id);
@@ -8198,13 +8432,49 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
         Ok(())
     }
 
+    fn resolve_default_device_cs(&self, slot: u8) -> Option<ColorSpace> {
+        let idx = slot as usize;
+        if idx >= 3 {
+            return None;
+        }
+        if let Some(ref cached) = *self.default_device_cs.borrow() {
+            return cached[idx].clone();
+        }
+        let defaults = [
+            self.lookup_resource(Atom::COLOR_SPACE, b"DefaultGray")
+                .map(|(v, _)| self.parse_color_space_val(v, 0)),
+            self.lookup_resource(Atom::COLOR_SPACE, b"DefaultRGB")
+                .map(|(v, _)| self.parse_color_space_val(v, 0)),
+            self.lookup_resource(Atom::COLOR_SPACE, b"DefaultCMYK")
+                .map(|(v, _)| self.parse_color_space_val(v, 0)),
+        ];
+        let out = defaults[idx].clone();
+        *self.default_device_cs.borrow_mut() = Some(defaults);
+        out
+    }
+
     fn resolve_color_space(&self, name: &[u8]) -> Option<ColorSpace> {
-        // ISO 32000-1 §8.6.2: Only full device names are built-in to `cs`/`CS`;
-        // `/G`, `/RGB`, `/CMYK` are inline-image abbreviations only and may name custom `/ColorSpace` entries!
+        // ISO 32000-1 §8.6.2 & §8.6.5.6: Device names substitute `/DefaultGray`/`RGB`/`CMYK`
+        // when present in `/Resources /ColorSpace`.
         match name {
-            b"DeviceGray" => return Some(ColorSpace::DeviceGray),
-            b"DeviceRGB" => return Some(ColorSpace::DeviceRGB),
-            b"DeviceCMYK" => return Some(ColorSpace::DeviceCMYK),
+            b"DeviceGray" => {
+                return Some(
+                    self.resolve_default_device_cs(0)
+                        .unwrap_or(ColorSpace::DeviceGray),
+                );
+            }
+            b"DeviceRGB" => {
+                return Some(
+                    self.resolve_default_device_cs(1)
+                        .unwrap_or(ColorSpace::DeviceRGB),
+                );
+            }
+            b"DeviceCMYK" => {
+                return Some(
+                    self.resolve_default_device_cs(2)
+                        .unwrap_or(ColorSpace::DeviceCMYK),
+                );
+            }
             b"Pattern" => return Some(ColorSpace::Pattern(None)),
             _ => {}
         }
@@ -8298,7 +8568,8 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             && font.type3.is_none()
             && eff_font_px < 0.12
             && (!use_stroke || (gs.line_width as f64) * gs.ctm.max_singular_value() < 0.12);
-        let need_glyph = !oc_hidden && !subpixel_skip && (!invisible || use_clip);
+        let need_glyph =
+            !oc_hidden && !subpixel_skip && (!invisible || use_clip || font.type3.is_some());
 
         // Fast advance-only path for invisible/sub-pixel 1-byte horizontal text runs.
         if !need_glyph
@@ -8344,10 +8615,10 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                         st,
                     )
                 } else if font.predefined_cmap.is_active() {
-                    let (ch, w_code, consumed, vert) =
+                    let (ch, w_code, consumed, is_sp) =
                         font.predefined_cmap.decode_next(&decoded_bytes[i..]);
                     let st = consumed.max(1);
-                    (ch, w_code, ch == 0x20, vert, st)
+                    (ch, w_code, is_sp, font.predefined_cmap.is_vertical(), st)
                 } else if font.is_2byte {
                     if i + 1 < decoded_bytes.len() {
                         let c = u16::from_be_bytes([decoded_bytes[i], decoded_bytes[i + 1]]);
@@ -8473,6 +8744,34 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                                     .flatten()
                                     .and_then(RawVal::as_dict)
                             })
+                            .or_else(|| {
+                                let fname = t3.parent_font_name.as_deref()?;
+                                let parent_res = self.load_fallback_resources(&mut ca, &mut cc)?;
+                                let font_map = self
+                                    .doc
+                                    .dict_get_resolved(
+                                        parent_res,
+                                        Atom::FONT,
+                                        &mut ca,
+                                        &mut cc,
+                                        &dec,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                    .and_then(RawVal::as_dict)?;
+                                let key = ca.intern(fname);
+                                let fobj = self
+                                    .doc
+                                    .dict_get_resolved(font_map, key, &mut ca, &mut cc, &dec)
+                                    .ok()
+                                    .flatten()?;
+                                let fd = fobj.as_dict()?;
+                                self.doc
+                                    .dict_get_resolved(fd, Atom::RESOURCES, &mut ca, &mut cc, &dec)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(RawVal::as_dict)
+                            })
                             .or_else(|| self.load_fallback_resources(&mut ca, &mut cc));
                         let proc_meta = self
                             .doc
@@ -8506,8 +8805,14 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                                 image_cache: RefCell::new(HashMap::new()),
                                 doc_media_cache: self.doc_media_cache,
                                 cs_cache: RefCell::new(HashMap::new()),
+                                default_device_cs: RefCell::new(None),
+                                xobject_kind_cache: RefCell::new(HashMap::new()),
                                 smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
-                                tiling_cache: RefCell::new(HashMap::new()),
+                                tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
+                                form_calls: std::rc::Rc::clone(&self.form_calls),
+                                inline_tiling_visits: std::rc::Rc::clone(
+                                    &self.inline_tiling_visits,
+                                ),
                             };
                             let mut st = StreamTransduceState::new(g_gs);
                             let _ = stream_content_meta_into_page(
@@ -8569,7 +8874,75 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
 
                     if let Some((header_idx, bbox_em)) = slug_entry {
                         let fwd = glyph_trm.to_f32();
-                        if use_fill {
+                        let same_color_opaque_bold = use_fill
+                            && use_stroke
+                            && gs.fill_pattern.is_none()
+                            && gs.stroke_pattern.is_none()
+                            && gs.fill_alpha >= 0.9999
+                            && gs.stroke_alpha >= 0.9999
+                            && gs.blend_mode == PdfBlendMode::Normal
+                            && !gs.in_knockout_group
+                            && fill_color == pack_stroke_color(gs);
+                        let mut handled_bold = false;
+                        if same_color_opaque_bold {
+                            let outline = font.loaded.extract_outline(gid, fsize as f32, true);
+                            if !outline.is_empty() {
+                                let mut pb = crate::path_emit::TransducePathBuilder::default();
+                                let mut ci = 0usize;
+                                for &v in &outline.verbs {
+                                    match v {
+                                        0 if ci + 1 < outline.coords.len() => {
+                                            pb.move_to(
+                                                outline.coords[ci] as f64,
+                                                outline.coords[ci + 1] as f64,
+                                            );
+                                            ci += 2;
+                                        }
+                                        1 if ci + 1 < outline.coords.len() => {
+                                            pb.line_to(
+                                                outline.coords[ci] as f64,
+                                                outline.coords[ci + 1] as f64,
+                                            );
+                                            ci += 2;
+                                        }
+                                        2 if ci + 3 < outline.coords.len() => {
+                                            pb.quad_to(
+                                                outline.coords[ci] as f64,
+                                                outline.coords[ci + 1] as f64,
+                                                outline.coords[ci + 2] as f64,
+                                                outline.coords[ci + 3] as f64,
+                                            );
+                                            ci += 4;
+                                        }
+                                        3 if ci + 5 < outline.coords.len() => {
+                                            pb.curve_to(
+                                                outline.coords[ci] as f64,
+                                                outline.coords[ci + 1] as f64,
+                                                outline.coords[ci + 2] as f64,
+                                                outline.coords[ci + 3] as f64,
+                                                outline.coords[ci + 4] as f64,
+                                                outline.coords[ci + 5] as f64,
+                                            );
+                                            ci += 6;
+                                        }
+                                        4 => pb.close(),
+                                        _ => {}
+                                    }
+                                }
+                                let mut stroke_gs = gs.clone();
+                                let rel_scale = (gs.ctm.isotropic_scale()
+                                    / glyph_trm.isotropic_scale().max(1e-6))
+                                    as f32;
+                                stroke_gs.ctm = glyph_trm;
+                                if stroke_gs.line_width > 0.0 {
+                                    stroke_gs.line_width *= rel_scale;
+                                }
+                                handled_bold = crate::path_emit::transduce_glyph_fill_stroke_union(
+                                    &pb, &stroke_gs, fill_color, page,
+                                );
+                            }
+                        }
+                        if !handled_bold && use_fill {
                             match gs.fill_pattern {
                                 Some(ActivePattern::Shading {
                                     paint_idx,
@@ -8639,7 +9012,7 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                                 }
                             }
                         }
-                        if use_stroke {
+                        if !handled_bold && use_stroke {
                             let outline = font.loaded.extract_outline(gid, fsize as f32, true);
                             if !outline.is_empty() {
                                 let mut pb = crate::path_emit::TransducePathBuilder::default();
@@ -8693,8 +9066,8 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                                 if stroke_gs.line_width > 0.0 {
                                     stroke_gs.line_width *= rel_scale;
                                 }
-                                crate::path_emit::transduce_stroke_path(
-                                    &pb, &stroke_gs, atlas, page,
+                                crate::path_emit::transduce_stroke_path_opts(
+                                    &pb, &stroke_gs, atlas, page, false,
                                 );
                             }
                         }
@@ -8723,49 +9096,79 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
         atlas: &BandCurveAtlas,
         page: &mut TransducedPage,
     ) -> Result<()> {
-        let Some((val, oid)) = self.lookup_resource(Atom::XOBJECT, name) else {
-            return Ok(());
+        let cached_kind = self.xobject_kind_cache.borrow().get(name).copied();
+        let kind = if let Some(k) = cached_kind {
+            k
+        } else {
+            let resolved = if let Some((val, oid)) = self.lookup_resource(Atom::XOBJECT, name)
+                && let Some(meta) = self.resolve_stream_meta(val)
+            {
+                let (subtype, oc_visible) = {
+                    let dec = CodecStreamDecompressor;
+                    let mut arena = self.arena.borrow_mut();
+                    let mut cache = self.cache.borrow_mut();
+                    let vis = arena.dict_get(meta.dict, Atom::OC).is_none_or(|oc_raw| {
+                        self.oc
+                            .is_oc_val_visible(self.doc, oc_raw, &mut arena, &mut cache, &dec)
+                    });
+                    let st = self
+                        .doc
+                        .dict_get_resolved(meta.dict, Atom::SUBTYPE, &mut arena, &mut cache, &dec)
+                        .ok()
+                        .flatten()
+                        .and_then(RawVal::as_atom);
+                    (st, vis)
+                };
+                match subtype {
+                    Some(Atom::FORM) => {
+                        if let Some(fid) = oid {
+                            CachedXObjKind::Form {
+                                oid: fid,
+                                oc_visible,
+                            }
+                        } else {
+                            CachedXObjKind::Missing
+                        }
+                    }
+                    Some(Atom::IMAGE) => CachedXObjKind::Image {
+                        meta,
+                        oid,
+                        oc_visible,
+                    },
+                    _ => CachedXObjKind::Missing,
+                }
+            } else {
+                CachedXObjKind::Missing
+            };
+            self.xobject_kind_cache
+                .borrow_mut()
+                .insert(name.to_vec(), resolved);
+            resolved
         };
-        let Some(meta) = self.resolve_stream_meta(val) else {
-            return Ok(());
-        };
-        let (subtype, oc_visible) = {
-            let dec = CodecStreamDecompressor;
-            let mut arena = self.arena.borrow_mut();
-            let mut cache = self.cache.borrow_mut();
-            let vis = arena.dict_get(meta.dict, Atom::OC).is_none_or(|oc_raw| {
-                self.oc
-                    .is_oc_val_visible(self.doc, oc_raw, &mut arena, &mut cache, &dec)
-            });
-            let st = self
-                .doc
-                .dict_get_resolved(meta.dict, Atom::SUBTYPE, &mut arena, &mut cache, &dec)
-                .ok()
-                .flatten()
-                .and_then(RawVal::as_atom);
-            (st, vis)
-        };
-        if !oc_visible {
-            return Ok(());
-        }
-        match subtype {
-            Some(Atom::FORM) => {
-                if let Some(fid) = oid {
-                    self.render_form_obj(fid, None, gs, atlas, page)?;
+        match kind {
+            CachedXObjKind::Form { oid, oc_visible } => {
+                if oc_visible {
+                    self.render_form_obj(oid, None, gs, atlas, page)?;
                 }
             }
-            Some(Atom::IMAGE) => {
-                #[cfg(not(target_arch = "wasm32"))]
-                let t_img = std::time::Instant::now();
-                self.render_image_obj(meta, oid, gs, atlas, page)?;
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    page.media_decode_ns = page
-                        .media_decode_ns
-                        .saturating_add(t_img.elapsed().as_nanos() as u64);
+            CachedXObjKind::Image {
+                meta,
+                oid,
+                oc_visible,
+            } => {
+                if oc_visible {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let t_img = std::time::Instant::now();
+                    self.render_image_obj(meta, oid, gs, atlas, page)?;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        page.media_decode_ns = page
+                            .media_decode_ns
+                            .saturating_add(t_img.elapsed().as_nanos() as u64);
+                    }
                 }
             }
-            _ => {}
+            CachedXObjKind::Missing => {}
         }
         Ok(())
     }
@@ -9159,6 +9562,14 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             if !(!self.pattern_for_avg && max_cell_px > 256.0 && min_cell_px > 4.0) {
                 break 'inline_tiling;
             }
+            {
+                let mut visits = self.inline_tiling_visits.borrow_mut();
+                let count = visits.entry(pat_obj_id).or_insert(0);
+                *count = count.saturating_add(1);
+                if self.depth >= 1 && *count >= 2 {
+                    break 'inline_tiling;
+                }
+            }
 
             // Fast path 1: single user-space rectangle covering all 4 corners of `gs.scissor`
             // under any CTM (including deeply rotated/zoomed patterns) requires no clip.
@@ -9366,8 +9777,12 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                 image_cache: RefCell::new(HashMap::new()),
                 doc_media_cache: self.doc_media_cache,
                 cs_cache: RefCell::new(HashMap::new()),
+                default_device_cs: RefCell::new(None),
+                xobject_kind_cache: RefCell::new(HashMap::new()),
                 smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
-                tiling_cache: RefCell::new(HashMap::new()),
+                tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
+                form_calls: std::rc::Rc::clone(&self.form_calls),
+                inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
             };
 
             // Wrap in an isolated transparency group when outer fill_alpha < 1 or non-Normal blend!
@@ -9402,9 +9817,16 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             let effective_slot = grp_info.map(|(s, ..)| s).unwrap_or(gs.group_slot);
             let pw_f64 = page.page_width_px() as f64;
             let ph_f64 = page.page_height_px() as f64;
-            for ky in ky0..=ky1 {
+            let mut limit_err: Option<&'static str> = None;
+            'cell_loop: for ky in ky0..=ky1 {
                 let oy = ky as f64 * y_step;
                 for kx in kx0..=kx1 {
+                    let calls = self.form_calls.get().saturating_add(1);
+                    self.form_calls.set(calls);
+                    if calls > 100_000 {
+                        limit_err = Some("max_pattern_invocations");
+                        break 'cell_loop;
+                    }
                     let ox = kx as f64 * x_step;
                     let cell_ctm = pat_to_dev.pre_concat(Affine2DF64::translate(ox, oy));
                     // Project `/BBox` corners in exact `f64` so deeply zoomed cells never suffer
@@ -9449,7 +9871,7 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                         cell_gs.ignore_color_ops = true;
                     }
                     let mut st = StreamTransduceState::new(cell_gs);
-                    let _ = stream_content_meta_into_page(
+                    let cell_res = stream_content_meta_into_page(
                         self.doc,
                         pat_meta,
                         Some(pid),
@@ -9459,6 +9881,10 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                         page,
                     );
                     st.finish(page);
+                    if let Err(PdfError::LimitExceeded(msg)) = cell_res {
+                        limit_err = Some(msg);
+                        break 'cell_loop;
+                    }
                 }
             }
 
@@ -9476,6 +9902,9 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             }
             if pushed_target_clip {
                 page.emit_clip_pop(gs.scissor, gs.clip_pushes_in_frame.saturating_add(1));
+            }
+            if let Some(msg) = limit_err {
+                return Err(PdfError::LimitExceeded(msg));
             }
             return Ok(());
         }
@@ -9842,7 +10271,8 @@ impl TransduceResources for ParallelFontTable {
         let subpixel_skip = !use_clip
             && eff_font_px < 0.12
             && (!use_stroke || (gs.line_width as f64) * gs.ctm.max_singular_value() < 0.12);
-        let need_glyph = !oc_hidden && !subpixel_skip && (!invisible || use_clip);
+        let need_glyph =
+            !oc_hidden && !subpixel_skip && (!invisible || use_clip || font.type3.is_some());
 
         if !need_glyph
             && !font.is_vertical
@@ -9876,10 +10306,10 @@ impl TransduceResources for ParallelFontTable {
                         st,
                     )
                 } else if font.predefined_cmap.is_active() {
-                    let (ch, w_code, consumed, vert) =
+                    let (ch, w_code, consumed, is_sp) =
                         font.predefined_cmap.decode_next(&decoded_bytes[i..]);
                     let st = consumed.max(1);
-                    (ch, w_code, ch == 0x20, vert, st)
+                    (ch, w_code, is_sp, font.predefined_cmap.is_vertical(), st)
                 } else if font.is_2byte {
                     if i + 1 < decoded_bytes.len() {
                         let c = u16::from_be_bytes([decoded_bytes[i], decoded_bytes[i + 1]]);
@@ -9956,21 +10386,17 @@ impl TransduceResources for ParallelFontTable {
 
                 if let Some((header_idx, bbox_em)) = slug_entry {
                     let fwd = glyph_trm.to_f32();
-                    if use_fill {
-                        page.emit_slug_shape(
-                            header_idx,
-                            bbox_em,
-                            fwd,
-                            gs.scissor,
-                            gs.blend_mode,
-                            gs.group_slot,
-                            fill_color,
-                            false,
-                            false,
-                            gs.fill_alpha,
-                        );
-                    }
-                    if use_stroke {
+                    let same_color_opaque_bold = use_fill
+                        && use_stroke
+                        && gs.fill_pattern.is_none()
+                        && gs.stroke_pattern.is_none()
+                        && gs.fill_alpha >= 0.9999
+                        && gs.stroke_alpha >= 0.9999
+                        && gs.blend_mode == PdfBlendMode::Normal
+                        && !gs.in_knockout_group
+                        && fill_color == pack_stroke_color(gs);
+                    let mut handled_bold = false;
+                    if same_color_opaque_bold {
                         let outline = font.loaded.extract_outline(gid, fsize as f32, true);
                         if !outline.is_empty() {
                             let mut pb = crate::path_emit::TransducePathBuilder::default();
@@ -10023,7 +10449,81 @@ impl TransduceResources for ParallelFontTable {
                             if stroke_gs.line_width > 0.0 {
                                 stroke_gs.line_width *= rel_scale;
                             }
-                            crate::path_emit::transduce_stroke_path(&pb, &stroke_gs, atlas, page);
+                            handled_bold = crate::path_emit::transduce_glyph_fill_stroke_union(
+                                &pb, &stroke_gs, fill_color, page,
+                            );
+                        }
+                    }
+                    if !handled_bold && use_fill {
+                        page.emit_slug_shape(
+                            header_idx,
+                            bbox_em,
+                            fwd,
+                            gs.scissor,
+                            gs.blend_mode,
+                            gs.group_slot,
+                            fill_color,
+                            false,
+                            false,
+                            gs.fill_alpha,
+                        );
+                    }
+                    if !handled_bold && use_stroke {
+                        let outline = font.loaded.extract_outline(gid, fsize as f32, true);
+                        if !outline.is_empty() {
+                            let mut pb = crate::path_emit::TransducePathBuilder::default();
+                            let mut ci = 0usize;
+                            for &v in &outline.verbs {
+                                match v {
+                                    0 if ci + 1 < outline.coords.len() => {
+                                        pb.move_to(
+                                            outline.coords[ci] as f64,
+                                            outline.coords[ci + 1] as f64,
+                                        );
+                                        ci += 2;
+                                    }
+                                    1 if ci + 1 < outline.coords.len() => {
+                                        pb.line_to(
+                                            outline.coords[ci] as f64,
+                                            outline.coords[ci + 1] as f64,
+                                        );
+                                        ci += 2;
+                                    }
+                                    2 if ci + 3 < outline.coords.len() => {
+                                        pb.quad_to(
+                                            outline.coords[ci] as f64,
+                                            outline.coords[ci + 1] as f64,
+                                            outline.coords[ci + 2] as f64,
+                                            outline.coords[ci + 3] as f64,
+                                        );
+                                        ci += 4;
+                                    }
+                                    3 if ci + 5 < outline.coords.len() => {
+                                        pb.curve_to(
+                                            outline.coords[ci] as f64,
+                                            outline.coords[ci + 1] as f64,
+                                            outline.coords[ci + 2] as f64,
+                                            outline.coords[ci + 3] as f64,
+                                            outline.coords[ci + 4] as f64,
+                                            outline.coords[ci + 5] as f64,
+                                        );
+                                        ci += 6;
+                                    }
+                                    4 => pb.close(),
+                                    _ => {}
+                                }
+                            }
+                            let mut stroke_gs = gs.clone();
+                            let rel_scale = (gs.ctm.isotropic_scale()
+                                / glyph_trm.isotropic_scale().max(1e-6))
+                                as f32;
+                            stroke_gs.ctm = glyph_trm;
+                            if stroke_gs.line_width > 0.0 {
+                                stroke_gs.line_width *= rel_scale;
+                            }
+                            crate::path_emit::transduce_stroke_path_opts(
+                                &pb, &stroke_gs, atlas, page, false,
+                            );
                         }
                     }
                 }
@@ -11556,12 +12056,22 @@ fn collect_content_stream_metas<'a, 'b>(
         }
     } else if let Some(ar) = val.as_array() {
         let items = arena.array_slice(ar).to_vec();
-        for item in items.into_iter().take(65_536) {
+        let mut resolved_metas: HashMap<u32, StreamMeta> = HashMap::new();
+        for item in items.into_iter().take(262_144) {
             let oid = item.as_ref().map(|r| r.obj_id());
+            if let Some(id) = oid
+                && let Some(&m) = resolved_metas.get(&id.0)
+            {
+                out.push((m, oid));
+                continue;
+            }
             if let Ok(rv) = doc.resolve(item, arena, cache, dec)
                 && let Some(idx) = rv.as_stream_idx()
                 && let Some(m) = arena.stream_meta(idx)
             {
+                if let Some(id) = oid {
+                    resolved_metas.insert(id.0, m);
+                }
                 out.push((m, oid));
             }
         }
@@ -11584,7 +12094,7 @@ fn collect_page_annotations<'a, 'b>(
         return out;
     };
     let items = arena.array_slice(ar).to_vec();
-    for item in items.into_iter().take(1024) {
+    for item in items.into_iter().take(65_536) {
         let Ok(rv) = doc.resolve(item, arena, cache, dec) else {
             continue;
         };
