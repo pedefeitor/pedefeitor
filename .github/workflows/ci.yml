@@ -1,0 +1,234 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lint-and-audit:
+    name: Lint, Format & Supply-Chain Audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install cargo-deny and cargo-about
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-deny,cargo-about
+
+      - name: Verify Cargo.lock is synchronized
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
+      - name: Check rustfmt
+        run: cargo fmt --all -- --check
+
+      - name: Check clippy (strict)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Audit dependencies, licenses, and bans (cargo-deny)
+        run: cargo deny check
+
+      - name: Verify third-party license bundle generation (cargo-about)
+        run: cargo about generate --config about.toml --fail about.hbs -o /dev/null
+
+  test-linux-x86_64:
+    name: Test Linux (x86_64 + Lavapipe Vulkan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Mesa Lavapipe Vulkan ICD and validation layers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libvulkan1 \
+            mesa-vulkan-drivers \
+            vulkan-validationlayers
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace --locked
+
+      - name: Run zero-allocation steady-state gate
+        run: cargo test -p pedefeitor-transduce --release --locked --test zero_alloc_gate -- --nocapture
+
+      - name: Run Vulkan 1.3/1.4 acceptance gates (Lavapipe + Validation Layers)
+        env:
+          PEDEFEITOR_REQUIRE_VULKAN: "1"
+        run: cargo test -p pedefeitor-vulkan --locked --test vulkan_gates -- --nocapture
+
+      - name: Smoke-test pedefeitor CLI render
+        run: |
+          cargo build --locked -p pedefeitor-cli --bin pedefeitor
+          ./target/debug/pedefeitor --version
+          cat > /tmp/smoke.pdf <<'EOF'
+          %PDF-1.7
+          1 0 obj
+          << /Type /Catalog /Pages 2 0 R >>
+          endobj
+          2 0 obj
+          << /Type /Pages /Kids [3 0 R] /Count 1 >>
+          endobj
+          3 0 obj
+          << /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] /Contents 4 0 R >>
+          endobj
+          4 0 obj
+          << /Length 26 >>
+          stream
+          1 0 0 rg 10 10 40 40 re f
+          endstream
+          endobj
+          trailer
+          << /Root 1 0 R >>
+          %%EOF
+          EOF
+          ./target/debug/pedefeitor render /tmp/smoke.pdf --dpi 72 --backend ref -o /tmp/smoke_ref.png
+          ./target/debug/pedefeitor render /tmp/smoke.pdf --dpi 72 --backend auto -o /tmp/smoke_auto.png
+          for f in /tmp/smoke_ref.png /tmp/smoke_auto.png; do
+            magic=$(od -An -tx1 -N4 "$f" | tr -d ' \n')
+            test "$magic" = "89504e47"
+          done
+
+  test-linux-aarch64:
+    name: Test Linux (aarch64 NEON)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run workspace unit and integration tests (ARM64 NEON)
+        run: cargo test --workspace --locked
+
+      - name: Run zero-allocation steady-state gate
+        run: cargo test -p pedefeitor-transduce --release --locked --test zero_alloc_gate -- --nocapture
+
+  test-macos-arm64:
+    name: Test macOS (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace --locked
+
+      - name: Run zero-allocation steady-state gate
+        run: cargo test -p pedefeitor-transduce --release --locked --test zero_alloc_gate -- --nocapture
+
+      - name: Run Metal TBDR gates and check wgpu metal-hal-zerocopy
+        run: |
+          cargo test -p pedefeitor-metal --locked --test metal_gates -- --nocapture
+          cargo check -p pedefeitor-wgpu --locked --features metal-hal-zerocopy
+
+  test-windows-x86_64:
+    name: Test Windows (x86_64 MSVC)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run workspace unit and integration tests
+        run: cargo test --workspace --locked
+
+  check-wasm:
+    name: Build & Test WebAssembly (+simd128)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run host-side WASM ABI tests
+        run: cargo test -p pedefeitor-wasm --locked
+
+      - name: Build wasm32-unknown-unknown (+simd128, core & webgpu-canvas)
+        env:
+          RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          cargo build -p pedefeitor-wasm --locked --release --target wasm32-unknown-unknown
+          cargo build -p pedefeitor-wasm --locked --release --target wasm32-unknown-unknown --features webgpu-canvas

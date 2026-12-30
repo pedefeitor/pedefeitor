@@ -1,0 +1,37 @@
+[package]
+name = "pedefeitor-transduce"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+tracy = ["profiling/profile-with-tracy", "dep:tracy-client", "pedefeitor-core/tracy", "pedefeitor-parse/tracy", "pedefeitor-codec/tracy", "pedefeitor-glyph/tracy"]
+dhat-heap = ["dep:dhat"]
+
+[dependencies]
+pedefeitor-core.workspace = true
+pedefeitor-parse.workspace = true
+pedefeitor-codec.workspace = true
+pedefeitor-glyph.workspace = true
+fearless_simd.workspace = true
+fearless_simd_macros.workspace = true
+moxcms.workspace = true
+kurbo.workspace = true
+bumpalo.workspace = true
+bytemuck.workspace = true
+flate2.workspace = true
+half.workspace = true
+xxhash-rust.workspace = true
+smallvec.workspace = true
+profiling.workspace = true
+tracy-client = { workspace = true, optional = true }
+dhat = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon.workspace = true
+
+[[test]]
+name = "zero_alloc_gate"
+harness = false

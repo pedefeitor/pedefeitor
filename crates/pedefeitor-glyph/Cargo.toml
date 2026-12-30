@@ -1,0 +1,26 @@
+[package]
+name = "pedefeitor-glyph"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = []
+tracy = ["profiling/profile-with-tracy", "dep:tracy-client", "pedefeitor-core/tracy"]
+
+[dependencies]
+pedefeitor-core.workspace = true
+skrifa.workspace = true
+read-fonts.workspace = true
+half.workspace = true
+xxhash-rust.workspace = true
+bytemuck.workspace = true
+smallvec.workspace = true
+profiling.workspace = true
+tracy-client = { workspace = true, optional = true }
+
+[dev-dependencies]
+pedefeitor-parse.workspace = true
+pedefeitor-transduce.workspace = true
+bumpalo.workspace = true

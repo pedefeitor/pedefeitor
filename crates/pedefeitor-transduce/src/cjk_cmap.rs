@@ -1,0 +1,361 @@
+//! Predefined Adobe CJK CMap decoders (`UniJIS/GB/KS/CNS-UTF16/UCS2`, `90ms-RKSJ`,
+//! `EUC-H/V`, `GBK-EUC`, `KSC-EUC`, `B5pc`, `ETen-B5`) backed by compact zero-copy
+//! `.rodata` tables (154 KiB total, O(1) lookup, zero heap allocations, `wasm32`-ready).
+
+/// Adobe CIDSystemInfo `/Ordering` classification for CJK fallback font selection.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum CjkOrdering {
+    #[default]
+    None,
+    Japan1,
+    Gb1,
+    Cns1,
+    Korea1,
+}
+
+impl CjkOrdering {
+    pub fn from_ordering_bytes(b: &[u8]) -> Self {
+        if b.eq_ignore_ascii_case(b"Japan1") {
+            Self::Japan1
+        } else if b.eq_ignore_ascii_case(b"GB1") {
+            Self::Gb1
+        } else if b.eq_ignore_ascii_case(b"CNS1") {
+            Self::Cns1
+        } else if b.eq_ignore_ascii_case(b"Korea1") {
+            Self::Korea1
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Predefined PDF Type 0 CMap decoding rule (ISO 32000-1 Table 118).
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum PredefinedCMap {
+    #[default]
+    None,
+    /// 2-byte UTF-16BE / UCS-2 (`UniJIS-UTF16-H/V`, `UniKS-UCS2-H`, `UniCNS-UCS2-H`, `UniGB-UTF16-H`).
+    UniUtf16 {
+        vertical: bool,
+        half_width: bool,
+        ordering: CjkOrdering,
+    },
+    /// Shift-JIS / CP932 (`90ms-RKSJ-H/V`, `90msp-RKSJ-H/V`, `83pv-RKSJ-H`, `Add-RKSJ-H/V`).
+    ShiftJis { vertical: bool, proportional: bool },
+    /// EUC-JP (`EUC-H/V`).
+    EucJp { vertical: bool },
+    /// GBK / EUC-CN (`GBK-EUC-H/V`, `GB-EUC-H/V`, `GBpc-EUC-H/V`, `GBKp-EUC-H/V`, `GBK2K-H/V`).
+    Gbk { vertical: bool },
+    /// EUC-KR / UHC (`KSC-EUC-H/V`, `KSCms-UHC-H/V`, `KSCpc-EUC-H`).
+    EucKr { vertical: bool },
+    /// Big5 (`B5pc-H/V`, `ETen-B5-H/V`, `ETenms-B5-H/V`, `HKscs-B5-H/V`).
+    Big5 { vertical: bool },
+}
+
+static CP932_LUT: &[u8; 60 * 189 * 2] = include_bytes!("cjk_tables/cp932_to_u16.bin");
+static GBK_LUT: &[u8; 126 * 191 * 2] = include_bytes!("cjk_tables/gbk_to_u16.bin");
+static BIG5_LUT: &[u8; 94 * 191 * 2] = include_bytes!("cjk_tables/big5_to_u16.bin");
+static CP949_LUT: &[u8; 126 * 190 * 2] = include_bytes!("cjk_tables/cp949_to_u16.bin");
+
+#[inline]
+fn read_u16_le(buf: &[u8], idx: usize) -> u16 {
+    let off = idx * 2;
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+#[inline]
+fn cp932_to_bmp(lead: u8, trail: u8) -> u16 {
+    let li = if (0x81..=0x9F).contains(&lead) {
+        (lead - 0x81) as usize
+    } else if (0xE0..=0xFC).contains(&lead) {
+        31 + (lead - 0xE0) as usize
+    } else {
+        return 0;
+    };
+    if !(0x40..=0xFC).contains(&trail) || trail == 0x7F {
+        return 0;
+    }
+    let ti = (trail - 0x40) as usize;
+    read_u16_le(CP932_LUT, li * 189 + ti)
+}
+
+impl PredefinedCMap {
+    /// Parse a PDF `/Encoding` name atom into a `PredefinedCMap`.
+    pub fn from_name(name: &[u8]) -> Self {
+        let s = match core::str::from_utf8(name) {
+            Ok(s) => s,
+            Err(_) => return Self::None,
+        };
+        let vertical = s.ends_with("-V") || s == "V";
+        let hw = s.contains("-HW-");
+
+        if s.starts_with("UniJIS") {
+            return Self::UniUtf16 {
+                vertical,
+                half_width: hw,
+                ordering: CjkOrdering::Japan1,
+            };
+        }
+        if s.starts_with("UniGB") {
+            return Self::UniUtf16 {
+                vertical,
+                half_width: hw,
+                ordering: CjkOrdering::Gb1,
+            };
+        }
+        if s.starts_with("UniKS") {
+            return Self::UniUtf16 {
+                vertical,
+                half_width: hw,
+                ordering: CjkOrdering::Korea1,
+            };
+        }
+        if s.starts_with("UniCNS") {
+            return Self::UniUtf16 {
+                vertical,
+                half_width: hw,
+                ordering: CjkOrdering::Cns1,
+            };
+        }
+        if s.contains("RKSJ") || s.contains("SJIS") || s.contains("Shift") {
+            let proportional = s.contains("90msp") || s.contains("83pv");
+            return Self::ShiftJis {
+                vertical,
+                proportional,
+            };
+        }
+        if s == "EUC-H" || s == "EUC-V" {
+            return Self::EucJp { vertical };
+        }
+        if s.starts_with("GBK") || s.starts_with("GB-") || s.starts_with("GBpc-") {
+            return Self::Gbk { vertical };
+        }
+        if s.starts_with("KSC") {
+            return Self::EucKr { vertical };
+        }
+        if s.starts_with("B5") || s.starts_with("ETen") || s.starts_with("HKscs") {
+            return Self::Big5 { vertical };
+        }
+        Self::None
+    }
+
+    #[inline]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub const fn is_vertical(self) -> bool {
+        match self {
+            Self::None => false,
+            Self::UniUtf16 { vertical, .. }
+            | Self::ShiftJis { vertical, .. }
+            | Self::EucJp { vertical }
+            | Self::Gbk { vertical }
+            | Self::EucKr { vertical }
+            | Self::Big5 { vertical } => vertical,
+        }
+    }
+
+    #[inline]
+    pub const fn ordering(self) -> CjkOrdering {
+        match self {
+            Self::None => CjkOrdering::None,
+            Self::UniUtf16 { ordering, .. } => ordering,
+            Self::ShiftJis { .. } | Self::EucJp { .. } => CjkOrdering::Japan1,
+            Self::Gbk { .. } => CjkOrdering::Gb1,
+            Self::EucKr { .. } => CjkOrdering::Korea1,
+            Self::Big5 { .. } => CjkOrdering::Cns1,
+        }
+    }
+
+    /// Decode the next character from `bytes`, returning:
+    /// `(unicode_bmp, width_cid, consumed_bytes, is_single_byte_space)`.
+    pub fn decode_next(self, bytes: &[u8]) -> (u16, u16, usize, bool) {
+        if bytes.is_empty() {
+            return (0, 0, 0, false);
+        }
+        match self {
+            Self::None => (bytes[0] as u16, bytes[0] as u16, 1, bytes[0] == 0x20),
+            Self::UniUtf16 {
+                half_width,
+                ordering,
+                ..
+            } => {
+                if bytes.len() < 2 {
+                    return (bytes[0] as u16, bytes[0] as u16, 1, false);
+                }
+                let u = u16::from_be_bytes([bytes[0], bytes[1]]);
+                // Adobe-Japan1/GB1/Korea1/CNS1 proportional ASCII 0x20..=0x7E -> CID 1..=95
+                // (or half-width Japan1 CID 231..=325 when `-HW-` is requested).
+                let width_cid = if (0x20..=0x7E).contains(&u) {
+                    if half_width && ordering == CjkOrdering::Japan1 {
+                        (u - 0x20) + 231
+                    } else {
+                        u - 0x1F
+                    }
+                } else {
+                    0xFFFF
+                };
+                (u, width_cid, 2, false)
+            }
+            Self::ShiftJis { proportional, .. } => {
+                let b0 = bytes[0];
+                if ((0x81..=0x9F).contains(&b0) || (0xE0..=0xFC).contains(&b0)) && bytes.len() >= 2
+                {
+                    let b1 = bytes[1];
+                    let u = cp932_to_bmp(b0, b1);
+                    return (u, 0xFFFF, 2, false);
+                }
+                if (0xA1..=0xDF).contains(&b0) {
+                    let u = 0xFF61 + (b0 - 0xA1) as u16;
+                    let wcid = 326 + (b0 - 0xA1) as u16;
+                    return (u, wcid, 1, false);
+                }
+                let wcid = if (0x20..=0x7E).contains(&b0) {
+                    if proportional {
+                        (b0 as u16) - 0x1F
+                    } else {
+                        (b0 as u16 - 0x20) + 231
+                    }
+                } else {
+                    0
+                };
+                (b0 as u16, wcid, 1, b0 == 0x20)
+            }
+            Self::EucJp { .. } => {
+                let b0 = bytes[0];
+                if b0 == 0x8E && bytes.len() >= 2 {
+                    let b1 = bytes[1];
+                    if (0xA1..=0xDF).contains(&b1) {
+                        let u = 0xFF61 + (b1 - 0xA1) as u16;
+                        let wcid = 326 + (b1 - 0xA1) as u16;
+                        return (u, wcid, 2, false);
+                    }
+                    return (0, 0xFFFF, 2, false);
+                }
+                if (0xA1..=0xFE).contains(&b0) && bytes.len() >= 2 {
+                    let b1 = bytes[1];
+                    if (0xA1..=0xFE).contains(&b1) {
+                        // Bijective JIS X 0208 -> Shift-JIS mapping
+                        let j1 = b0 - 0x80;
+                        let j2 = b1 - 0x80;
+                        let s1 = ((j1 - 1) >> 1) + if j1 <= 0x5E { 0x71 } else { 0xB1 };
+                        let s2 = j2
+                            + if (j1 & 1) != 0 {
+                                0x1F + u8::from(j2 >= 0x60)
+                            } else {
+                                0x7E
+                            };
+                        let u = cp932_to_bmp(s1, s2);
+                        return (u, 0xFFFF, 2, false);
+                    }
+                }
+                let wcid = if (0x20..=0x7E).contains(&b0) {
+                    (b0 as u16 - 0x20) + 231
+                } else {
+                    0
+                };
+                (b0 as u16, wcid, 1, b0 == 0x20)
+            }
+            Self::Gbk { .. } => {
+                let b0 = bytes[0];
+                if (0x81..=0xFE).contains(&b0) && bytes.len() >= 2 {
+                    let b1 = bytes[1];
+                    if (0x40..=0xFE).contains(&b1) && b1 != 0x7F {
+                        let u =
+                            read_u16_le(GBK_LUT, (b0 - 0x81) as usize * 191 + (b1 - 0x40) as usize);
+                        return (u, 0xFFFF, 2, false);
+                    }
+                }
+                // Adobe-GB1 half-width ASCII: space = CID 7716, 0x21..=0x7E = CID 814..=907
+                let wcid = if b0 == 0x20 {
+                    7716
+                } else if (0x21..=0x7E).contains(&b0) {
+                    814 + (b0 - 0x21) as u16
+                } else {
+                    0
+                };
+                (b0 as u16, wcid, 1, b0 == 0x20)
+            }
+            Self::EucKr { .. } => {
+                let b0 = bytes[0];
+                if (0x81..=0xFE).contains(&b0) && bytes.len() >= 2 {
+                    let b1 = bytes[1];
+                    if (0x41..=0xFE).contains(&b1) {
+                        let u = read_u16_le(
+                            CP949_LUT,
+                            (b0 - 0x81) as usize * 190 + (b1 - 0x41) as usize,
+                        );
+                        return (u, 0xFFFF, 2, false);
+                    }
+                }
+                let wcid = if (0x20..=0x7E).contains(&b0) {
+                    (b0 as u16) - 0x1F
+                } else {
+                    0
+                };
+                (b0 as u16, wcid, 1, b0 == 0x20)
+            }
+            Self::Big5 { .. } => {
+                let b0 = bytes[0];
+                if (0xA1..=0xFE).contains(&b0) && bytes.len() >= 2 {
+                    let b1 = bytes[1];
+                    if (0x40..=0xFE).contains(&b1) && !(0x7F..=0xA0).contains(&b1) {
+                        let u = read_u16_le(
+                            BIG5_LUT,
+                            (b0 - 0xA1) as usize * 191 + (b1 - 0x40) as usize,
+                        );
+                        return (u, 0xFFFF, 2, false);
+                    }
+                }
+                let wcid = if (0x20..=0x7E).contains(&b0) {
+                    (b0 as u16) - 0x1F
+                } else {
+                    0
+                };
+                (b0 as u16, wcid, 1, b0 == 0x20)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predefined_cjk_cmaps_decode_correctly() {
+        // 90ms-RKSJ-H: Shift-JIS "あ" (0x82 0xA0 -> U+3042), ASCII 'A' (0x41 -> Adobe-Japan1 CID 264), space (CID 231)
+        let sjis = PredefinedCMap::from_name(b"90ms-RKSJ-H");
+        assert!(sjis.is_active());
+        assert!(!sjis.is_vertical());
+        assert_eq!(sjis.ordering(), CjkOrdering::Japan1);
+        assert_eq!(sjis.decode_next(&[0x82, 0xA0]), (0x3042, 0xFFFF, 2, false));
+        assert_eq!(sjis.decode_next(b"A"), (b'A' as u16, 264, 1, false));
+        assert_eq!(sjis.decode_next(b" "), (b' ' as u16, 231, 1, true));
+
+        // 90ms-RKSJ-V: vertical flag
+        let sjis_v = PredefinedCMap::from_name(b"90ms-RKSJ-V");
+        assert!(sjis_v.is_vertical());
+        assert_eq!(sjis_v.decode_next(&[0x82, 0xA0]).0, 0x3042);
+
+        // EUC-H: EUC-JP "あ" (0xA4 0xA2 -> U+3042)
+        let euc = PredefinedCMap::from_name(b"EUC-H");
+        assert_eq!(euc.ordering(), CjkOrdering::Japan1);
+        assert_eq!(euc.decode_next(&[0xA4, 0xA2]), (0x3042, 0xFFFF, 2, false));
+
+        // GBK-EUC-H: GBK "中" (0xD6 0xD0 -> U+4E2D)
+        let gbk = PredefinedCMap::from_name(b"GBK-EUC-H");
+        assert_eq!(gbk.ordering(), CjkOrdering::Gb1);
+        assert_eq!(gbk.decode_next(&[0xD6, 0xD0]), (0x4E2D, 0xFFFF, 2, false));
+
+        // UniJIS-UTF16-H: UTF-16BE "あ" (0x30 0x42 -> U+3042)
+        let unijis = PredefinedCMap::from_name(b"UniJIS-UTF16-H");
+        assert_eq!(unijis.ordering(), CjkOrdering::Japan1);
+        assert_eq!(
+            unijis.decode_next(&[0x30, 0x42]),
+            (0x3042, 0xFFFF, 2, false)
+        );
+    }
+}

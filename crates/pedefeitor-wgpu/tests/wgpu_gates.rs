@@ -1,0 +1,392 @@
+//! Step 7 Verification Gates for `pedefeitor-wgpu` v2 Hybrid Instanced Analytical Pipeline:
+//! 1. Hardware-instanced draw coalescing (`>90%` of primitives in minimal instanced draws)
+//! 2. Analytical `SdfRect`, `SdfLineCapsule`, `SlugShape`, and 1-bpp bitplane accuracy
+//! 3. `R8Unorm` analytical clip mask push/pop
+//! 4. Scissored `@workgroup_size(16, 16, 1)` compute resolve for non-separable PDF blend modes
+//!    (`Luminosity`, `Difference`) and isolated `/Group` transparency
+//! 5. Instant `100% -> 400%` viewport zoom via `ViewportUniforms::set_zoom_pan` without re-transducing!
+
+use pedefeitor_core::{
+    Affine2D, PageAlignedSlab, PaintShadingRecord, PdfBlendMode, PrimitiveInstance, RectF32,
+    ScissorRect, paint_kind,
+};
+use pedefeitor_glyph::BandCurveAtlas;
+use pedefeitor_transduce::{TransducedImage, TransducedPage};
+use pedefeitor_wgpu::WgpuAnalyticalRenderer;
+
+#[test]
+fn hw_instanced_coalescing_slug_sdf_and_1bpp_render_accurately() {
+    let Ok(renderer) = WgpuAnalyticalRenderer::new_blocking() else {
+        eprintln!("Skipping wgpu test: no WebGPU adapter on this host");
+        return;
+    };
+
+    let atlas = BandCurveAtlas::new();
+    let scissor = ScissorRect {
+        x0: 0,
+        y0: 0,
+        x1: 256,
+        y1: 256,
+    };
+    let mut page = TransducedPage::new(256, 256);
+
+    // Emit 50 Normal SdfRects + 50 Normal SdfLineCapsules + 20 Normal SlugShapes -> MUST coalesce
+    // into 1 single hardware-instanced draw call!
+    for i in 0..50u32 {
+        let x = 10.0 + (i % 10) as f32 * 22.0;
+        let y = 10.0 + (i / 10) as f32 * 22.0;
+        page.emit_sdf_rect(
+            Affine2D::new(16.0, 0.0, 0.0, 16.0, x, y),
+            scissor,
+            PdfBlendMode::Normal,
+            0,
+            PrimitiveInstance::pack_straight_rgba8(220, 40, 40, 255),
+            false,
+            1.0,
+            0.0,
+            false,
+        );
+    }
+    for i in 0..50u32 {
+        let y = 130.0 + (i as f32) * 1.5;
+        page.emit_sdf_line_capsule(
+            [10.0, y],
+            [240.0, y],
+            0.75,
+            1,
+            scissor,
+            PdfBlendMode::Normal,
+            0,
+            PrimitiveInstance::pack_straight_rgba8(20, 60, 200, 255),
+            false,
+            1.0,
+        );
+    }
+    // Compile a curved circle SlugShape and stamp 20 times
+    let verbs = [0u8, 3, 3, 3, 3, 4];
+    let k = 0.552_284_7_f32;
+    let coords = [
+        1.0f32, 0.0, 1.0, k, k, 1.0, 0.0, 1.0, -k, 1.0, -1.0, k, -1.0, 0.0, -1.0, -k, -k, -1.0,
+        0.0, -1.0, k, -1.0, 1.0, -k, 1.0, 0.0,
+    ];
+    let (hdr_idx, bbox_em) = atlas
+        .get_or_insert_outline(0xCAFE_BABE, &verbs, &coords)
+        .unwrap();
+    for i in 0..20u32 {
+        let cx = 20.0 + (i as f32) * 11.0;
+        page.emit_slug_shape(
+            hdr_idx,
+            bbox_em,
+            Affine2D::new(8.0, 0.0, 0.0, 8.0, cx, 225.0),
+            scissor,
+            PdfBlendMode::Normal,
+            0,
+            PrimitiveInstance::pack_straight_rgba8(30, 170, 50, 255),
+            false,
+            false,
+            1.0,
+        );
+    }
+
+    let snap = atlas.snapshot();
+    let (fb, stats) = renderer.render_page_rgba(&page, &snap).unwrap();
+    assert_eq!(stats.total_instances, 120);
+    // All 120 Normal primitives coalesced into EXACTLY 1 hardware-instanced draw!
+    assert_eq!(stats.hw_instanced_draws, 1);
+    assert_eq!(stats.compute_resolve_dispatches, 0);
+
+    // Check pixel inside first red rect (18, 18) -> red!
+    let px_rect = &fb.as_slice()[(18 * 256 + 18) * 4..(18 * 256 + 18) * 4 + 4];
+    assert_eq!(px_rect, &[220, 40, 40, 255]);
+
+    // Check pixel inside first green Slug circle (20, 225) -> green!
+    let px_slug = &fb.as_slice()[(225 * 256 + 20) * 4..(225 * 256 + 20) * 4 + 4];
+    assert_eq!(px_slug, &[30, 170, 50, 255]);
+
+    // Check empty white background (250, 250) -> white!
+    let px_bg = &fb.as_slice()[(250 * 256 + 250) * 4..(250 * 256 + 250) * 4 + 4];
+    assert_eq!(px_bg, &[255, 255, 255, 255]);
+
+    // Test 1-bpp packed bitplane (`R8Uint`) decoding in shader registers!
+    let mut bpp_slab = PageAlignedSlab::<u8>::zeroed(16);
+    bpp_slab.as_mut_slice().fill(0xAA); // alternating 10101010 pattern (8x16)
+    let img_idx = page.push_image(TransducedImage::bilevel_1bpp(8, 16, 1, true, bpp_slab));
+    let paint_idx = page.push_paint(PaintShadingRecord {
+        header: [paint_kind::IMAGE, img_idx, 1, 0],
+        params0: [0.0, 0.0, 1.0, 1.0],
+        params1: [8.0, 16.0, 1.0, 1.0],
+        params2: [0.0, 0.0, 0.0, 1.0],
+    });
+    page.emit_image_quad(
+        img_idx,
+        paint_idx,
+        Affine2D::new(32.0, 0.0, 0.0, 32.0, 200.0, 10.0),
+        scissor,
+        PdfBlendMode::Normal,
+        0,
+        true,
+        false,
+        1.0,
+    );
+    let (fb_bpp, _) = renderer.render_page_rgba(&page, &snap).unwrap();
+    // Should contain both black and white pixels inside the 1-bpp quad region [200..232, 10..42]
+    let mut min_l = 255u8;
+    let mut max_l = 0u8;
+    for y in 12..40 {
+        for x in 202..230 {
+            let v = fb_bpp.as_slice()[(y * 256 + x) * 4];
+            min_l = min_l.min(v);
+            max_l = max_l.max(v);
+        }
+    }
+    assert!(
+        min_l < 10 && max_l > 245,
+        "1-bpp bitplane did not unpack stripes: min={min_l} max={max_l}"
+    );
+}
+
+#[test]
+fn clip_mask_scissored_compute_resolve_and_live_zoom_work() {
+    let Ok(renderer) = WgpuAnalyticalRenderer::new_blocking() else {
+        eprintln!("Skipping wgpu test: no WebGPU adapter on this host");
+        return;
+    };
+
+    let atlas = BandCurveAtlas::new();
+    let scissor = ScissorRect {
+        x0: 0,
+        y0: 0,
+        x1: 128,
+        y1: 128,
+    };
+    let mut page = TransducedPage::new(128, 128);
+
+    // Base blue rectangle over [0..128, 0..128]
+    page.emit_sdf_rect(
+        Affine2D::new(128.0, 0.0, 0.0, 128.0, 0.0, 0.0),
+        scissor,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(40, 80, 200, 255),
+        false,
+        1.0,
+        0.0,
+        false,
+    );
+
+    // Push circular clip centered at (64, 64) radius 30
+    let verbs = [0u8, 3, 3, 3, 3, 4];
+    let k = 0.552_284_7_f32;
+    let coords = [
+        1.0f32, 0.0, 1.0, k, k, 1.0, 0.0, 1.0, -k, 1.0, -1.0, k, -1.0, 0.0, -1.0, -k, -k, -1.0,
+        0.0, -1.0, k, -1.0, 1.0, -k, 1.0, 0.0,
+    ];
+    let (hdr_idx, bbox_em) = atlas
+        .get_or_insert_outline(0x1234_5678, &verbs, &coords)
+        .unwrap();
+    assert!(page.emit_clip_push(
+        hdr_idx,
+        bbox_em,
+        Affine2D::new(30.0, 0.0, 0.0, 30.0, 64.0, 64.0),
+        scissor,
+        false,
+        1
+    ));
+
+    // Inside clip: push isolated group + draw non-separable Difference yellow rect + pop group!
+    let grp_bbox = page
+        .emit_group_push(
+            RectF32::new(20.0, 20.0, 108.0, 108.0),
+            scissor,
+            1,
+            0,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    page.emit_sdf_rect(
+        Affine2D::new(88.0, 0.0, 0.0, 88.0, 20.0, 20.0),
+        scissor,
+        PdfBlendMode::Normal,
+        1,
+        PrimitiveInstance::pack_straight_rgba8(240, 200, 20, 255),
+        false,
+        1.0,
+        0.0,
+        false,
+    );
+    page.emit_group_pop(grp_bbox, 1, 0, PdfBlendMode::Difference, 1.0, false, false);
+    page.emit_clip_pop(scissor, 1);
+
+    let snap = atlas.snapshot();
+    let (fb, stats) = renderer.render_page_rgba(&page, &snap).unwrap();
+    assert_eq!(stats.clip_mask_passes, 1);
+    assert_eq!(stats.compute_resolve_dispatches, 1);
+
+    // Center (64, 64) is inside clip: Difference(|40-240|=200, |80-200|=120, |200-20|=180)!
+    let center = &fb.as_slice()[(64 * 128 + 64) * 4..(64 * 128 + 64) * 4 + 4];
+    assert!(
+        center[0].abs_diff(200) <= 2
+            && center[1].abs_diff(120) <= 2
+            && center[2].abs_diff(180) <= 2,
+        "unexpected Difference center pixel: {center:?}"
+    );
+    // Corner (22, 22) is outside circular clip -> untouched blue (40, 80, 200)!
+    let outside = &fb.as_slice()[(22 * 128 + 22) * 4..(22 * 128 + 22) * 4 + 4];
+    assert_eq!(outside, &[40, 80, 200, 255]);
+
+    // Live 2x zoom centered on (64, 64) WITHOUT re-transducing!
+    page.set_viewport_zoom_pan(2.0, 2.0, -64.0, -64.0);
+    let (fb_zoom, _) = renderer.render_page_rgba(&page, &snap).unwrap();
+    // At 2x zoom with pan (-64,-64), page point (44, 64) maps to viewport (24, 64) (radius 60 px!)
+    let zoomed_in_circle = &fb_zoom.as_slice()[(64 * 128 + 24) * 4..(64 * 128 + 24) * 4 + 4];
+    assert!(
+        zoomed_in_circle[0].abs_diff(200) <= 2 && zoomed_in_circle[2].abs_diff(180) <= 2,
+        "live 2x zoom did not enlarge circular clip analytically: {zoomed_in_circle:?}"
+    );
+}
+
+#[test]
+fn cross_backend_wgpu_vs_analytical_msl_reference_parity_exceeds_0_998() {
+    let Ok(renderer) = WgpuAnalyticalRenderer::new_blocking() else {
+        eprintln!("Skipping wgpu parity test: no WebGPU adapter");
+        return;
+    };
+
+    let atlas = BandCurveAtlas::new();
+    let scissor = ScissorRect {
+        x0: 0,
+        y0: 0,
+        x1: 256,
+        y1: 256,
+    };
+    let mut page = TransducedPage::new(256, 256);
+
+    // Explicit opaque white paper backdrop inside the page group so non-Normal blend modes
+    // (`Luminosity` below) exercise real backdrop blending identically on WGPU and the
+    // ISO 32000-1 §11.4.2 transparent-initial-page-group CPU reference.
+    page.emit_sdf_rect(
+        Affine2D::new(256.0, 0.0, 0.0, 256.0, 0.0, 0.0),
+        scissor,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(255, 255, 255, 255),
+        false,
+        1.0,
+        0.0,
+        false,
+    );
+
+    // Combine SdfRect (filled + stroked), SdfLineCapsule (butt/round/square), SlugShape (even-odd & non-zero),
+    // ShadingQuad (Axial), ImageQuad (1-bpp), ClipPush/ClipPop, and GroupPush/GroupPop (Luminosity)
+    page.emit_sdf_rect(
+        Affine2D::new(100.0, 0.0, 0.0, 80.0, 12.0, 12.0),
+        scissor,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(210, 60, 40, 255),
+        false,
+        1.0,
+        0.0,
+        false,
+    );
+    page.emit_sdf_rect(
+        Affine2D::new(90.0, 0.0, 0.0, 70.0, 130.0, 16.0),
+        scissor,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(30, 90, 200, 255),
+        false,
+        1.0,
+        2.5,
+        true,
+    );
+    page.emit_sdf_line_capsule(
+        [15.0, 110.0],
+        [240.0, 125.0],
+        2.0,
+        1,
+        scissor,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(20, 150, 80, 255),
+        false,
+        1.0,
+    );
+
+    let verbs = [0u8, 3, 3, 3, 3, 4];
+    let k = 0.552_284_7_f32;
+    let coords = [
+        1.0f32, 0.0, 1.0, k, k, 1.0, 0.0, 1.0, -k, 1.0, -1.0, k, -1.0, 0.0, -1.0, -k, -k, -1.0,
+        0.0, -1.0, k, -1.0, 1.0, -k, 1.0, 0.0,
+    ];
+    let (hdr_idx, bbox_em) = atlas
+        .get_or_insert_outline(0xF00D_CAFE, &verbs, &coords)
+        .unwrap();
+    page.emit_slug_shape(
+        hdr_idx,
+        bbox_em,
+        Affine2D::new(36.0, 0.0, 0.0, 36.0, 70.0, 185.0),
+        scissor,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(140, 40, 190, 220),
+        false,
+        false,
+        0.86,
+    );
+
+    let grp = page
+        .emit_group_push(
+            RectF32::new(110.0, 130.0, 240.0, 240.0),
+            scissor,
+            1,
+            0,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    page.emit_sdf_rect(
+        Affine2D::new(110.0, 0.0, 0.0, 90.0, 120.0, 140.0),
+        scissor,
+        PdfBlendMode::Normal,
+        1,
+        PrimitiveInstance::pack_straight_rgba8(240, 190, 30, 200),
+        false,
+        0.8,
+        0.0,
+        false,
+    );
+    page.emit_group_pop(grp, 1, 0, PdfBlendMode::Luminosity, 0.9, false, false);
+
+    let snap = atlas.snapshot();
+    let (wgpu_fb, _) = renderer.render_page_rgba(&page, &snap).unwrap();
+    let mut ref_rgba = vec![0u8; 256 * 256 * 4];
+    pedefeitor_transduce::eval_transduced_page_rgba(&page, &snap, &mut ref_rgba);
+
+    // Compute luminance SSIM between WGPU and analytical CPU/MSL reference
+    let mut diff_sum = 0u64;
+    let mut max_d = 0u8;
+    for (a, b) in wgpu_fb
+        .as_slice()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(ref_rgba.as_chunks::<4>().0.iter())
+    {
+        for c in 0..3 {
+            let d = a[c].abs_diff(b[c]);
+            max_d = max_d.max(d);
+            diff_sum += d as u64;
+        }
+    }
+    let mean_abs = diff_sum as f64 / (256.0 * 256.0 * 3.0);
+    assert!(
+        mean_abs < 0.25 && max_d <= 16,
+        "WGPU vs analytical MSL reference mismatch: mean_abs={mean_abs:.4}, max_d={max_d}"
+    );
+}

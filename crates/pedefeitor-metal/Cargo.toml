@@ -1,0 +1,32 @@
+[package]
+name = "pedefeitor-metal"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+default = ["metal-apple7"]
+metal-apple7 = []
+tracy = ["profiling/profile-with-tracy", "dep:tracy-client", "pedefeitor-core/tracy", "pedefeitor-transduce/tracy"]
+
+[dependencies]
+pedefeitor-core.workspace = true
+pedefeitor-glyph.workspace = true
+pedefeitor-transduce.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+profiling.workspace = true
+tracy-client = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-core-foundation.workspace = true
+objc2-metal.workspace = true
+objc2-io-surface.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+pedefeitor-codec.workspace = true
+pedefeitor-wgpu.workspace = true

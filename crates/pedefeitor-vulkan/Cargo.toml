@@ -1,0 +1,31 @@
+[package]
+name = "pedefeitor-vulkan"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Zero-overhead Vulkan 1.3/1.4 analytical GPU backend (BDA + Push Constants + ROP/ROAA/FSI/Compute + DLPack)"
+
+[features]
+default = []
+vulkan-cuda-dlpack = []
+tracy = ["profiling/profile-with-tracy", "dep:tracy-client", "pedefeitor-core/tracy", "pedefeitor-transduce/tracy"]
+
+[dependencies]
+pedefeitor-core.workspace = true
+pedefeitor-glyph.workspace = true
+pedefeitor-transduce.workspace = true
+ash.workspace = true
+ash-window.workspace = true
+gpu-allocator.workspace = true
+raw-window-handle.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+libc.workspace = true
+profiling.workspace = true
+tracy-client = { workspace = true, optional = true }
+
+[dev-dependencies]
+pedefeitor-parse.workspace = true
+pedefeitor-wgpu.workspace = true
+png.workspace = true

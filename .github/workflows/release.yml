@@ -1,0 +1,595 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag created by release-please (e.g. v0.1.0-rc.2)"
+        required: true
+        type: string
+      existing_release:
+        description: "Whether release-please already created a draft GitHub release"
+        required: false
+        default: true
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, package, and smoke-test without creating a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+      sign_artifacts:
+        description: "Run keyless Sigstore Cosign signing (logs repo/ref to public Rekor)"
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate Version & Generate License Bundle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      checkout_ref: ${{ steps.meta.outputs.checkout_ref }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_sign: ${{ steps.meta.outputs.should_sign }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      existing_release: ${{ steps.meta.outputs.existing_release }}
+    steps:
+      - name: Determine checkout ref
+        id: ref
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_call" ]; then
+            echo "checkout_ref=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            echo "checkout_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "checkout_ref=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout exact release ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.ref.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Install cargo-about
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: cargo-about
+
+      - name: Validate Cargo.toml version and lockfile
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_EXISTING: ${{ inputs.existing_release }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_SIGN: ${{ inputs.sign_artifacts }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cargo metadata --locked --format-version 1 > /dev/null
+          CARGO_VERSION=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "pedefeitor-cli") | .version')
+          if [ -z "$CARGO_VERSION" ]; then
+            echo "::error::Failed to read pedefeitor-cli version from Cargo.toml"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "workflow_call" ]; then
+            TAG="$INPUT_TAG"
+            SHOULD_SIGN="true"
+            SHOULD_PUBLISH="true"
+            EXISTING="${INPUT_EXISTING:-true}"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+            SHOULD_SIGN="true"
+            SHOULD_PUBLISH="true"
+            EXISTING="false"
+          else
+            SHORT_SHA="${GITHUB_SHA:0:12}"
+            if [ "${INPUT_DRY_RUN:-true}" = "true" ]; then
+              TAG="v${CARGO_VERSION}-dryrun.${SHORT_SHA}"
+              SHOULD_PUBLISH="false"
+            else
+              TAG="v${CARGO_VERSION}"
+              SHOULD_PUBLISH="true"
+            fi
+            SHOULD_SIGN="${INPUT_SIGN:-false}"
+            EXISTING="false"
+          fi
+
+          if [ "$SHOULD_PUBLISH" = "true" ] && [ "$TAG" != "v${CARGO_VERSION}" ]; then
+            echo "::error::Release tag '${TAG}' does not match Cargo.toml workspace version 'v${CARGO_VERSION}'"
+            exit 1
+          fi
+
+          if [[ "$TAG" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${CARGO_VERSION}"
+            echo "checkout_ref=${{ steps.ref.outputs.checkout_ref }}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "should_sign=${SHOULD_SIGN}"
+            echo "should_publish=${SHOULD_PUBLISH}"
+            echo "existing_release=${EXISTING}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Validated release tag=${TAG} version=${CARGO_VERSION} prerelease=${IS_PRERELEASE} sign=${SHOULD_SIGN} publish=${SHOULD_PUBLISH} existing=${EXISTING}"
+
+      - name: Generate third-party license bundle
+        run: |
+          cargo about generate --config about.toml --fail about.hbs -o THIRD_PARTY_LICENSES.txt
+          test -s THIRD_PARTY_LICENSES.txt
+
+      - name: Upload third-party license bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses
+          path: THIRD_PARTY_LICENSES.txt
+          retention-days: 5
+          if-no-files-found: error
+
+  build-native:
+    name: Build Native (${{ matrix.target }})
+    needs: [validate]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.xz
+            bin_name: pedefeitor
+            extra_cargo_args: ""
+            rustflags_env: "-C target-cpu=x86-64"
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            archive: tar.xz
+            bin_name: pedefeitor
+            extra_cargo_args: ""
+            rustflags_env: ""
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive: tar.xz
+            bin_name: pedefeitor
+            extra_cargo_args: "--features metal-apple7"
+            rustflags_env: ""
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin_name: pedefeitor.exe
+            extra_cargo_args: ""
+            rustflags_env: ""
+    steps:
+      - name: Checkout exact release ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Download third-party license bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: .
+
+      - name: Build release binary (Unix)
+        if: runner.os != 'Windows'
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          TARGET: ${{ matrix.target }}
+          EXTRA_ARGS: ${{ matrix.extra_cargo_args }}
+          LINUX_X64_FLAGS: ${{ matrix.rustflags_env }}
+        run: |
+          set -euo pipefail
+          if [ -n "$LINUX_X64_FLAGS" ]; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="$LINUX_X64_FLAGS"
+          fi
+          # shellcheck disable=SC2086
+          cargo build --locked --release --target "$TARGET" -p pedefeitor-cli --bin pedefeitor $EXTRA_ARGS
+
+      - name: Build release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --locked --release --target $env:TARGET -p pedefeitor-cli --bin pedefeitor
+
+      - name: Smoke-test and package release archive (Unix)
+        if: runner.os != 'Windows'
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/pedefeitor"
+          chmod +x "$BIN"
+          GOT_VER=$("$BIN" --version)
+          echo "Binary version: ${GOT_VER}"
+          test "$GOT_VER" = "pedefeitor ${EXPECTED_VERSION}"
+
+          cat > /tmp/smoke.pdf <<'EOF'
+          %PDF-1.7
+          1 0 obj
+          << /Type /Catalog /Pages 2 0 R >>
+          endobj
+          2 0 obj
+          << /Type /Pages /Kids [3 0 R] /Count 1 >>
+          endobj
+          3 0 obj
+          << /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] /Contents 4 0 R >>
+          endobj
+          4 0 obj
+          << /Length 26 >>
+          stream
+          1 0 0 rg 10 10 40 40 re f
+          endstream
+          endobj
+          trailer
+          << /Root 1 0 R >>
+          %%EOF
+          EOF
+          "$BIN" render /tmp/smoke.pdf --dpi 72 --backend ref -o /tmp/smoke.png
+          MAGIC=$(od -An -tx1 -N4 /tmp/smoke.png | tr -d ' \n')
+          test "$MAGIC" = "89504e47"
+
+          STAGE="pedefeitor-${TAG}-${TARGET}"
+          mkdir -p "dist/${STAGE}"
+          cp "$BIN" "dist/${STAGE}/pedefeitor"
+          cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.txt README.md "dist/${STAGE}/"
+          tar -C dist -cJf "dist/${STAGE}.tar.xz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+          ls -lh "dist/${STAGE}.tar.xz"
+
+      - name: Smoke-test and package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "target\$($env:TARGET)\release\pedefeitor.exe"
+          $gotVer = (& $bin --version).Trim()
+          Write-Host "Binary version: $gotVer"
+          if ($gotVer -ne "pedefeitor $($env:EXPECTED_VERSION)") {
+            throw "Unexpected version output: $gotVer"
+          }
+
+          $smokePdf = Join-Path $env:RUNNER_TEMP "smoke.pdf"
+          @'
+          %PDF-1.7
+          1 0 obj
+          << /Type /Catalog /Pages 2 0 R >>
+          endobj
+          2 0 obj
+          << /Type /Pages /Kids [3 0 R] /Count 1 >>
+          endobj
+          3 0 obj
+          << /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] /Contents 4 0 R >>
+          endobj
+          4 0 obj
+          << /Length 26 >>
+          stream
+          1 0 0 rg 10 10 40 40 re f
+          endstream
+          endobj
+          trailer
+          << /Root 1 0 R >>
+          %%EOF
+          '@ | Set-Content -Path $smokePdf -Encoding Ascii
+          $smokePng = Join-Path $env:RUNNER_TEMP "smoke.png"
+          & $bin render $smokePdf --dpi 72 --backend ref -o $smokePng
+          if ($LASTEXITCODE -ne 0) { throw "Smoke render failed" }
+          $bytes = [System.IO.File]::ReadAllBytes($smokePng)
+          if ($bytes.Length -lt 8 -or $bytes[0] -ne 0x89 -or $bytes[1] -ne 0x50 -or $bytes[2] -ne 0x4E -or $bytes[3] -ne 0x47) {
+            throw "Invalid PNG output header"
+          }
+
+          $stage = "pedefeitor-$($env:TAG)-$($env:TARGET)"
+          $stageDir = Join-Path "dist" $stage
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item $bin (Join-Path $stageDir "pedefeitor.exe")
+          Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, THIRD_PARTY_LICENSES.txt, README.md $stageDir
+          $zipPath = Join-Path "dist" "$stage.zip"
+          Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item -Recurse -Force $stageDir
+          Get-Item $zipPath
+
+      - name: Upload packaged archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/pedefeitor-*
+          retention-days: 5
+          if-no-files-found: error
+
+  build-wasm:
+    name: Build WebAssembly (+simd128 & WebGPU)
+    needs: [validate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout exact release ref
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Install binaryen (wasm-opt)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binaryen
+
+      - name: Install Rust toolchain with wasm32 target
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-wasm32
+
+      - name: Resolve exact wasm-bindgen version from Cargo.lock
+        id: wbg
+        run: |
+          VER=$(cargo metadata --locked --format-version 1 | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version' | head -n 1)
+          test -n "$VER"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install matching wasm-bindgen CLI
+        uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: wasm-bindgen@${{ steps.wbg.outputs.version }}
+
+      - name: Download third-party license bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: .
+
+      - name: Build, optimize, and package WASM bundle
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          RUSTFLAGS: -C target-feature=+simd128
+        run: |
+          set -euo pipefail
+          STAGE="pedefeitor-${TAG}-wasm32-simd128"
+          mkdir -p "dist/${STAGE}/raw" "dist/${STAGE}/webgpu"
+
+          # 1. Core zero-copy SIMD128 C-ABI .wasm module
+          cargo build --locked --release -p pedefeitor-wasm --target wasm32-unknown-unknown
+          WASM_OPT_FLAGS="-O3 --enable-simd --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --enable-reference-types --enable-multivalue"
+          # shellcheck disable=SC2086
+          wasm-opt $WASM_OPT_FLAGS \
+            target/wasm32-unknown-unknown/release/pedefeitor_wasm.wasm \
+            -o "dist/${STAGE}/raw/pedefeitor_wasm.wasm"
+          test -s "dist/${STAGE}/raw/pedefeitor_wasm.wasm"
+
+          # 2. Browser WebGPU Canvas wasm-bindgen package
+          cargo build --locked --release -p pedefeitor-wasm --target wasm32-unknown-unknown --features webgpu-canvas
+          wasm-bindgen --target web --out-dir "dist/${STAGE}/webgpu" \
+            target/wasm32-unknown-unknown/release/pedefeitor_wasm.wasm
+          # shellcheck disable=SC2086
+          wasm-opt $WASM_OPT_FLAGS \
+            "dist/${STAGE}/webgpu/pedefeitor_wasm_bg.wasm" \
+            -o "dist/${STAGE}/webgpu/pedefeitor_wasm_bg.wasm"
+          test -s "dist/${STAGE}/webgpu/pedefeitor_wasm_bg.wasm"
+
+          cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.txt README.md "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          rm -rf "dist/${STAGE}"
+          ls -lh "dist/${STAGE}.tar.gz"
+
+      - name: Upload WASM archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-wasm32-simd128
+          path: dist/pedefeitor-*
+          retention-days: 5
+          if-no-files-found: error
+
+  sign-and-release:
+    name: Checksum, Sign, Attest & Publish Release
+    needs: [validate, build-native, build-wasm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify expected release artifacts and generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          COUNT=$(find . -maxdepth 1 -type f -name 'pedefeitor-*' | wc -l)
+          echo "Downloaded ${COUNT} release archive(s):"
+          ls -lh
+          if [ "$COUNT" -ne 5 ]; then
+            echo "::error::Expected 5 release archives, found ${COUNT}"
+            exit 1
+          fi
+          sha256sum pedefeitor-* | LC_ALL=C sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Install Cosign
+        if: needs.validate.outputs.should_sign == 'true'
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign and self-verify archives and SHA256SUMS with keyless Cosign
+        if: needs.validate.outputs.should_sign == 'true'
+        env:
+          CERT_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+        run: |
+          set -euo pipefail
+          cd dist
+          for f in pedefeitor-* SHA256SUMS; do
+            echo "Signing ${f}..."
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "${f}"
+            cosign verify-blob "${f}" \
+              --bundle "${f}.sigstore.json" \
+              --certificate-identity "${CERT_IDENTITY}" \
+              --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+          done
+
+      - name: Generate GitHub SLSA Build Level 3 Artifact Attestations
+        if: >-
+          needs.validate.outputs.should_sign == 'true' &&
+          (github.event.repository.private == false || vars.ENABLE_PRIVATE_ATTESTATIONS == 'true')
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/pedefeitor-*.tar.xz
+            dist/pedefeitor-*.tar.gz
+            dist/pedefeitor-*.zip
+            dist/SHA256SUMS
+
+      - name: Warn if SLSA attestations were skipped on a private repository
+        if: >-
+          needs.validate.outputs.should_sign == 'true' &&
+          github.event.repository.private == true &&
+          vars.ENABLE_PRIVATE_ATTESTATIONS != 'true'
+        run: |
+          echo "::warning::Skipping GitHub Artifact Attestations (SLSA L3) because repository is currently private (free on public repos; automatically enabled once public)."
+
+      - name: Upload dry-run release bundle
+        if: needs.validate.outputs.should_publish != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dry-run-dist-${{ needs.validate.outputs.tag }}
+          path: dist/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Publish GitHub Release atomically
+        if: needs.validate.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          EXISTING_RELEASE: ${{ needs.validate.outputs.existing_release }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          CERT_IDENTITY: https://github.com/${{ github.repository }}/.github/workflows/release.yml@${{ github.ref }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/verify_notes.md <<EOF
+
+          ---
+
+          ### Artifact Verification
+
+          Every release archive bundles \`LICENSE\`, \`THIRD_PARTY_NOTICES.md\`, and \`THIRD_PARTY_LICENSES.txt\`.
+
+          #### 1. Verify SHA-256 Checksum
+          \`\`\`bash
+          sha256sum -c SHA256SUMS --ignore-missing
+          \`\`\`
+
+          #### 2. Verify Keyless Sigstore Cosign Signature
+          \`\`\`bash
+          cosign verify-blob <archive> \\
+            --bundle <archive>.sigstore.json \\
+            --certificate-identity "${CERT_IDENTITY}" \\
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+          \`\`\`
+          EOF
+
+          if [ "$REPO_PRIVATE" = "false" ]; then
+            cat >> /tmp/verify_notes.md <<EOF
+
+          #### 3. Verify GitHub SLSA Build Level 3 Provenance Attestation
+          \`\`\`bash
+          gh attestation verify <archive> --repo ${REPO}
+          \`\`\`
+          EOF
+          fi
+
+          if [ "$EXISTING_RELEASE" = "true" ]; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+            EXISTING_BODY=$(gh release view "$TAG" --repo "$REPO" --json body --jq '.body')
+            {
+              printf '%s\n' "$EXISTING_BODY"
+              cat /tmp/verify_notes.md
+            } > /tmp/final_notes.md
+            EDIT_ARGS=(--notes-file /tmp/final_notes.md --draft=false)
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              EDIT_ARGS+=(--prerelease)
+            fi
+            gh release edit "$TAG" --repo "$REPO" "${EDIT_ARGS[@]}"
+          else
+            CREATE_ARGS=(--verify-tag --title "$TAG")
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+            else
+              gh release create "$TAG" dist/* --repo "$REPO" "${CREATE_ARGS[@]}" --generate-notes
+              GEN_BODY=$(gh release view "$TAG" --repo "$REPO" --json body --jq '.body')
+              {
+                printf '%s\n' "$GEN_BODY"
+                cat /tmp/verify_notes.md
+              } > /tmp/final_notes.md
+              gh release edit "$TAG" --repo "$REPO" --notes-file /tmp/final_notes.md
+            fi
+          fi

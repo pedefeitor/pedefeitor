@@ -1,0 +1,30 @@
+================================================================================
+pedefeitor — Third-Party Software Licenses & Attributions
+================================================================================
+
+pedefeitor is licensed under the MIT License (see LICENSE).
+This binary distribution statically links the open-source Rust crates listed
+below. For algorithmic attributions (including the Slug algorithm), also see
+THIRD_PARTY_NOTICES.md.
+
+SUMMARY BY LICENSE
+--------------------------------------------------------------------------------
+{{#each overview}}
+- {{{name}}} ({{id}}): {{count}} crate(s)
+{{/each}}
+
+================================================================================
+FULL LICENSE TEXTS
+================================================================================
+{{#each licenses}}
+
+--------------------------------------------------------------------------------
+LICENSE: {{{name}}} ({{id}})
+USED BY:
+{{#each used_by}}
+  - {{{crate.name}}} v{{crate.version}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+
+{{{text}}}
+{{/each}}

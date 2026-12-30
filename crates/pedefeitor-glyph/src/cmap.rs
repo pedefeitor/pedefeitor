@@ -1,0 +1,693 @@
+//! Pre-compiled flat `CMapLut` tables (zero tree walks during text rendering loops)
+//! plus PDF standard single-byte encodings (`WinAnsi`, `MacRoman`, `Standard`, `Symbol`, `ZapfDingbats`)
+//! and `/ToUnicode` CMap parser.
+
+use read_fonts::ps::agl;
+
+/// Flat character-code-to-`GlyphId` lookup table compiled once per font.
+#[derive(Debug, Clone)]
+pub enum CMapLut {
+    /// O(1) 256-entry direct lookup array for simple 1-byte PDF fonts (`Type1`, `TrueType`, `Type3`).
+    Simple(Box<[u32; 256]>),
+    /// O(1) 2-level page table for 16-bit CID fonts (`pages[cid >> 8][cid & 0xFF]`).
+    Cid {
+        identity: bool,
+        pages: Box<[Option<Box<[u32; 256]>>; 256]>,
+    },
+}
+
+impl CMapLut {
+    pub fn simple(table: [u32; 256]) -> Self {
+        Self::Simple(Box::new(table))
+    }
+
+    pub fn cid_identity() -> Self {
+        Self::Cid {
+            identity: true,
+            pages: Box::new([const { None }; 256]),
+        }
+    }
+
+    pub fn cid_from_gid_map(map_bytes: &[u8]) -> Self {
+        let mut pages: Box<[Option<Box<[u32; 256]>>; 256]> = Box::new([const { None }; 256]);
+        let count = (map_bytes.len() / 2).min(65_536);
+        for cid in 0..count {
+            let gid = u16::from_be_bytes([map_bytes[cid * 2], map_bytes[cid * 2 + 1]]) as u32;
+            if gid != 0 {
+                let hi = cid >> 8;
+                let lo = cid & 0xFF;
+                let page = pages[hi].get_or_insert_with(|| Box::new([0u32; 256]));
+                page[lo] = gid;
+            }
+        }
+        Self::Cid {
+            identity: false,
+            pages,
+        }
+    }
+
+    /// Build a 2-level O(1) CID->GID lookup table from explicit `(cid, gid)` pairs
+    /// (e.g., from a CID-keyed CFF font's `charset` table!).
+    pub fn cid_from_pairs(pairs: &[(u16, u32)]) -> Self {
+        let mut pages: Box<[Option<Box<[u32; 256]>>; 256]> = Box::new([const { None }; 256]);
+        for &(cid, gid) in pairs {
+            if gid != 0 {
+                let hi = (cid >> 8) as usize;
+                let lo = (cid & 0xFF) as usize;
+                let page = pages[hi].get_or_insert_with(|| Box::new([0u32; 256]));
+                page[lo] = gid;
+            }
+        }
+        Self::Cid {
+            identity: false,
+            pages,
+        }
+    }
+
+    /// O(1) branchless/flat lookup: zero tree walks!
+    #[inline(always)]
+    pub fn map(&self, code: u16) -> u32 {
+        match self {
+            Self::Simple(tbl) => tbl[(code & 0xFF) as usize],
+            Self::Cid { identity, pages } => {
+                if *identity {
+                    code as u32
+                } else {
+                    let hi = (code >> 8) as usize;
+                    let lo = (code & 0xFF) as usize;
+                    pages[hi].as_ref().map_or(0, |p| p[lo])
+                }
+            }
+        }
+    }
+}
+
+/// PDF single-byte encoding tables mapping byte `0..=255` -> Unicode scalar (or Adobe glyph name).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum SimpleEncodingKind {
+    Standard,
+    WinAnsi,
+    MacRoman,
+    MacExpert,
+    Symbol,
+    ZapfDingbats,
+    BuiltIn,
+}
+
+/// Resolve an Adobe glyph name (e.g., `"A"`, `"fi"`, `"uni0041"`, `"u1F600"`, `"a73"`) to Unicode `char`.
+pub fn glyph_name_to_char(name: &str) -> Option<char> {
+    if let Some(ch) = agl::name_to_char(name) {
+        return Some(ch);
+    }
+    // ZapfDingbats `aNNN` names (PDF Annex D.6)
+    if let Some(rest) = name.strip_prefix('a')
+        && let Ok(n) = rest.parse::<u16>()
+        && let Some(ch) = zapf_a_name_to_unicode(n)
+    {
+        return Some(ch);
+    }
+    // `uniXXXX` or `uXXXX` fallback (guard UTF-8 char boundaries on untrusted non-ASCII glyph names!)
+    if let Some(hex) = name.strip_prefix("uni")
+        && hex.len() >= 4
+        && hex.is_char_boundary(4)
+        && let Ok(cp) = u32::from_str_radix(&hex[..4], 16)
+    {
+        return char::from_u32(cp);
+    }
+    if let Some(hex) = name.strip_prefix('u')
+        && (4..=6).contains(&hex.len())
+        && let Ok(cp) = u32::from_str_radix(hex, 16)
+    {
+        return char::from_u32(cp);
+    }
+    None
+}
+
+/// Map a byte code `0..=255` in a standard PDF single-byte encoding to its Unicode codepoint.
+pub fn encoding_code_to_unicode(kind: SimpleEncodingKind, code: u8) -> Option<char> {
+    match kind {
+        SimpleEncodingKind::WinAnsi => win_ansi_to_unicode(code),
+        SimpleEncodingKind::MacRoman => mac_roman_to_unicode(code),
+        SimpleEncodingKind::Standard
+        | SimpleEncodingKind::BuiltIn
+        | SimpleEncodingKind::MacExpert => standard_to_unicode(code),
+        SimpleEncodingKind::Symbol => symbol_to_unicode(code),
+        SimpleEncodingKind::ZapfDingbats => zapf_dingbats_to_unicode(code),
+    }
+}
+
+/// Map a byte code `0..=255` in a standard PDF single-byte encoding to its PostScript glyph name.
+pub fn encoding_code_to_name(kind: SimpleEncodingKind, code: u8) -> Option<&'static str> {
+    if let Some(ch) = encoding_code_to_unicode(kind, code) {
+        // Fast ASCII direct check for Type 1 / CFF lookup
+        return match ch {
+            ' ' => Some("space"),
+            '!' => Some("exclam"),
+            '"' => Some("quotedbl"),
+            '#' => Some("numbersign"),
+            '$' => Some("dollar"),
+            '%' => Some("percent"),
+            '&' => Some("ampersand"),
+            '\'' => Some("quotesingle"),
+            '(' => Some("parenleft"),
+            ')' => Some("parenright"),
+            '*' => Some("asterisk"),
+            '+' => Some("plus"),
+            ',' => Some("comma"),
+            '-' => Some("hyphen"),
+            '.' => Some("period"),
+            '/' => Some("slash"),
+            ':' => Some("colon"),
+            ';' => Some("semicolon"),
+            '<' => Some("less"),
+            '=' => Some("equal"),
+            '>' => Some("greater"),
+            '?' => Some("question"),
+            '@' => Some("at"),
+            '[' => Some("bracketleft"),
+            '\\' => Some("backslash"),
+            ']' => Some("bracketright"),
+            '^' => Some("asciicircum"),
+            '_' => Some("underscore"),
+            '`' => Some("grave"),
+            '{' => Some("braceleft"),
+            '|' => Some("bar"),
+            '}' => Some("braceright"),
+            '~' => Some("asciitilde"),
+            '0' => Some("zero"),
+            '1' => Some("one"),
+            '2' => Some("two"),
+            '3' => Some("three"),
+            '4' => Some("four"),
+            '5' => Some("five"),
+            '6' => Some("six"),
+            '7' => Some("seven"),
+            '8' => Some("eight"),
+            '9' => Some("nine"),
+            'A' => Some("A"),
+            'B' => Some("B"),
+            'C' => Some("C"),
+            'D' => Some("D"),
+            'E' => Some("E"),
+            'F' => Some("F"),
+            'G' => Some("G"),
+            'H' => Some("H"),
+            'I' => Some("I"),
+            'J' => Some("J"),
+            'K' => Some("K"),
+            'L' => Some("L"),
+            'M' => Some("M"),
+            'N' => Some("N"),
+            'O' => Some("O"),
+            'P' => Some("P"),
+            'Q' => Some("Q"),
+            'R' => Some("R"),
+            'S' => Some("S"),
+            'T' => Some("T"),
+            'U' => Some("U"),
+            'V' => Some("V"),
+            'W' => Some("W"),
+            'X' => Some("X"),
+            'Y' => Some("Y"),
+            'Z' => Some("Z"),
+            'a' => Some("a"),
+            'b' => Some("b"),
+            'c' => Some("c"),
+            'd' => Some("d"),
+            'e' => Some("e"),
+            'f' => Some("f"),
+            'g' => Some("g"),
+            'h' => Some("h"),
+            'i' => Some("i"),
+            'j' => Some("j"),
+            'k' => Some("k"),
+            'l' => Some("l"),
+            'm' => Some("m"),
+            'n' => Some("n"),
+            'o' => Some("o"),
+            'p' => Some("p"),
+            'q' => Some("q"),
+            'r' => Some("r"),
+            's' => Some("s"),
+            't' => Some("t"),
+            'u' => Some("u"),
+            'v' => Some("v"),
+            'w' => Some("w"),
+            'x' => Some("x"),
+            'y' => Some("y"),
+            'z' => Some("z"),
+            _ => None,
+        };
+    }
+    None
+}
+
+fn win_ansi_to_unicode(b: u8) -> Option<char> {
+    const CP1252_HIGH: [u16; 32] = [
+        0x20AC, 0x0000, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160,
+        0x2039, 0x0152, 0x0000, 0x017D, 0x0000, 0x0000, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022,
+        0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x0000, 0x017E, 0x0178,
+    ];
+    if (0x80..=0x9F).contains(&b) {
+        let u = CP1252_HIGH[(b - 0x80) as usize];
+        if u != 0 {
+            char::from_u32(u as u32)
+        } else {
+            None
+        }
+    } else if b >= 0x20 {
+        char::from_u32(b as u32)
+    } else {
+        None
+    }
+}
+
+fn mac_roman_to_unicode(b: u8) -> Option<char> {
+    const MAC_HIGH: [u16; 128] = [
+        0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1, 0x00E0, 0x00E2, 0x00E4,
+        0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8, 0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF,
+        0x00F1, 0x00F3, 0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC, 0x2020,
+        0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF, 0x00AE, 0x00A9, 0x2122, 0x00B4,
+        0x00A8, 0x2260, 0x00C6, 0x00D8, 0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202,
+        0x2211, 0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8, 0x00BF, 0x00A1,
+        0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB, 0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3,
+        0x00D5, 0x0152, 0x0153, 0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA,
+        0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02, 0x2021, 0x00B7, 0x201A,
+        0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1, 0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC,
+        0x00D3, 0x00D4, 0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC, 0x00AF,
+        0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
+    ];
+    if b >= 0x80 {
+        char::from_u32(MAC_HIGH[(b - 0x80) as usize] as u32)
+    } else if b >= 0x20 {
+        char::from_u32(b as u32)
+    } else {
+        None
+    }
+}
+
+fn standard_to_unicode(b: u8) -> Option<char> {
+    match b {
+        0x27 => Some('\u{2019}'),
+        0x60 => Some('\u{2018}'),
+        0xA1 => Some('\u{00A1}'),
+        0xA2 => Some('\u{00A2}'),
+        0xA3 => Some('\u{00A3}'),
+        0xA4 => Some('\u{2044}'),
+        0xA5 => Some('\u{00A5}'),
+        0xA6 => Some('\u{0192}'),
+        0xA7 => Some('\u{00A7}'),
+        0xA8 => Some('\u{00A4}'),
+        0xA9 => Some('\''),
+        0xAA => Some('\u{201C}'),
+        0xAB => Some('\u{00AB}'),
+        0xAC => Some('\u{2039}'),
+        0xAD => Some('\u{203A}'),
+        0xAE => Some('\u{FB01}'),
+        0xAF => Some('\u{FB02}'),
+        0xB1 => Some('\u{2013}'),
+        0xB2 => Some('\u{2020}'),
+        0xB3 => Some('\u{2021}'),
+        0xB4 => Some('\u{00B7}'),
+        0xB6 => Some('\u{00B6}'),
+        0xB7 => Some('\u{2022}'),
+        0xB8 => Some('\u{201A}'),
+        0xB9 => Some('\u{201E}'),
+        0xBA => Some('\u{201D}'),
+        0xBB => Some('\u{00BB}'),
+        0xBC => Some('\u{2026}'),
+        0xBD => Some('\u{2030}'),
+        0xBF => Some('\u{00BF}'),
+        0xD0 => Some('\u{2014}'),
+        0xE1 => Some('\u{00C6}'),
+        0xE3 => Some('\u{00AA}'),
+        0xE8 => Some('\u{0141}'),
+        0xE9 => Some('\u{00D8}'),
+        0xEA => Some('\u{0152}'),
+        0xEB => Some('\u{00BA}'),
+        0xF1 => Some('\u{00E6}'),
+        0xF5 => Some('\u{0131}'),
+        0xF8 => Some('\u{0142}'),
+        0xF9 => Some('\u{00F8}'),
+        0xFA => Some('\u{0153}'),
+        0xFB => Some('\u{00DF}'),
+        0x20..=0x7E => char::from_u32(b as u32),
+        _ => win_ansi_to_unicode(b),
+    }
+}
+
+fn symbol_to_unicode(b: u8) -> Option<char> {
+    let cp = match b {
+        0x20 => 0x0020,
+        0x21 => 0x0021,
+        0x22 => 0x2200,
+        0x23 => 0x0023,
+        0x24 => 0x2203,
+        0x25 => 0x0025,
+        0x26 => 0x0026,
+        0x27 => 0x220B,
+        0x28 => 0x0028,
+        0x29 => 0x0029,
+        0x2A => 0x2217,
+        0x2B => 0x002B,
+        0x2C => 0x002C,
+        0x2D => 0x2212,
+        0x2E => 0x002E,
+        0x2F => 0x002F,
+        0x30..=0x39 => b as u32,
+        0x41 => 0x0391,
+        0x42 => 0x0392,
+        0x43 => 0x03A7,
+        0x44 => 0x0394,
+        0x45 => 0x0395,
+        0x46 => 0x03A6,
+        0x47 => 0x0393,
+        0x48 => 0x0397,
+        0x49 => 0x0399,
+        0x4B => 0x039A,
+        0x4C => 0x039B,
+        0x4D => 0x039C,
+        0x4E => 0x039D,
+        0x4F => 0x039F,
+        0x50 => 0x03A0,
+        0x51 => 0x0398,
+        0x52 => 0x03A1,
+        0x53 => 0x03A3,
+        0x54 => 0x03A4,
+        0x55 => 0x03A5,
+        0x57 => 0x03A9,
+        0x58 => 0x039E,
+        0x59 => 0x03A8,
+        0x5A => 0x0396,
+        0x61 => 0x03B1,
+        0x62 => 0x03B2,
+        0x63 => 0x03C7,
+        0x64 => 0x03B4,
+        0x65 => 0x03B5,
+        0x66 => 0x03C6,
+        0x67 => 0x03B3,
+        0x68 => 0x03B7,
+        0x69 => 0x03B9,
+        0x6B => 0x03BA,
+        0x6C => 0x03BB,
+        0x6D => 0x03BC,
+        0x6E => 0x03BD,
+        0x6F => 0x03BF,
+        0x70 => 0x03C0,
+        0x71 => 0x03B8,
+        0x72 => 0x03C1,
+        0x73 => 0x03C3,
+        0x74 => 0x03C4,
+        0x75 => 0x03C5,
+        0x77 => 0x03C9,
+        0x78 => 0x03BE,
+        0x79 => 0x03C8,
+        0x7A => 0x03B6,
+        0xA3 => 0x2264,
+        0xA5 => 0x221E,
+        0xB0 => 0x00B0,
+        0xB1 => 0x00B1,
+        0xB3 => 0x2265,
+        0xB4 => 0x00D7,
+        0xB5 => 0x221D,
+        0xB6 => 0x2202,
+        0xB7 => 0x2022,
+        0xB8 => 0x00F7,
+        0xB9 => 0x2260,
+        0xBA => 0x2261,
+        0xBB => 0x2248,
+        0xD6 => 0x221A,
+        0xE5 => 0x2211,
+        0xF2 => 0x222B,
+        _ => return None,
+    };
+    char::from_u32(cp)
+}
+
+fn zapf_dingbats_to_unicode(b: u8) -> Option<char> {
+    if (0x21..=0x7E).contains(&b) {
+        return char::from_u32(0x2700 + (b as u32 - 0x20));
+    }
+    if b == 0x20 {
+        return Some(' ');
+    }
+    None
+}
+
+fn zapf_a_name_to_unicode(n: u16) -> Option<char> {
+    if (1..=206).contains(&n) {
+        char::from_u32(0x2700 + (n as u32))
+    } else {
+        None
+    }
+}
+
+/// Parse a PDF `/ToUnicode` CMap stream (`beginbfchar` / `beginbfrange`) into flat `(code -> char)` entries.
+pub fn parse_to_unicode_cmap(bytes: &[u8]) -> Vec<(u16, char)> {
+    let mut out = Vec::new();
+    let text = String::from_utf8_lossy(bytes);
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if tokens[i] == "beginbfchar" {
+            i += 1;
+            while i + 1 < tokens.len() && tokens[i] != "endbfchar" {
+                if let (Some(src), Some(dst)) =
+                    (parse_hex_tok(tokens[i]), parse_hex_tok(tokens[i + 1]))
+                    && let Some(ch) = char::from_u32(dst)
+                {
+                    out.push((src as u16, ch));
+                }
+                i += 2;
+            }
+        } else if tokens[i] == "beginbfrange" {
+            i += 1;
+            while i + 2 < tokens.len() && tokens[i] != "endbfrange" {
+                if let (Some(lo), Some(hi)) =
+                    (parse_hex_tok(tokens[i]), parse_hex_tok(tokens[i + 1]))
+                {
+                    if tokens[i + 2].starts_with('[') {
+                        // Array form: skip until closing ']'
+                        let mut code = lo;
+                        let mut j = i + 2;
+                        while j < tokens.len() {
+                            let clean = tokens[j].trim_matches(|c| c == '[' || c == ']');
+                            if let Some(dst) = parse_hex_tok(clean)
+                                && let Some(ch) = char::from_u32(dst)
+                                && code <= hi
+                            {
+                                out.push((code as u16, ch));
+                                code += 1;
+                            }
+                            if tokens[j].contains(']') {
+                                j += 1;
+                                break;
+                            }
+                            j += 1;
+                        }
+                        i = j;
+                        continue;
+                    } else if let Some(dst_start) = parse_hex_tok(tokens[i + 2]) {
+                        let span = hi.saturating_sub(lo).min(4096);
+                        for off in 0..=span {
+                            if let Some(ch) = char::from_u32(dst_start + off) {
+                                out.push(((lo + off) as u16, ch));
+                            }
+                        }
+                    }
+                }
+                i += 3;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn parse_hex_tok(tok: &str) -> Option<u32> {
+    let trimmed = tok.trim_matches(|c| c == '<' || c == '>');
+    if trimmed.is_empty() || trimmed.len() > 8 {
+        return None;
+    }
+    u32::from_str_radix(trimmed, 16).ok()
+}
+
+/// Parsed Type 0 `/Encoding` CMap stream (`begincodespacerange`, `begincidchar`, `begincidrange`, `/WMode`).
+#[derive(Debug, Clone, Default)]
+pub struct Type0CMap {
+    /// Codespace ranges `(byte_len, lo_code, hi_code)` for variable-length decoding.
+    pub codespaces: Vec<(u8, u32, u32)>,
+    /// Explicit `(code, byte_len) -> cid` ranges `(byte_len, lo_code, hi_code, cid_start)`.
+    pub cid_ranges: Vec<(u8, u32, u32, u16)>,
+    /// Writing mode (`0` = horizontal, `1` = vertical).
+    pub wmode: u8,
+}
+
+impl Type0CMap {
+    /// Decode the next character code from `bytes[pos..]`, returning `(cid, consumed_bytes)`.
+    pub fn decode_next(&self, bytes: &[u8]) -> (u16, usize) {
+        if bytes.is_empty() {
+            return (0, 0);
+        }
+        // Match longest valid codespace range (1..=4 bytes)
+        let mut matched_len = 0usize;
+        let mut matched_code = 0u32;
+        for &(blen, lo, hi) in &self.codespaces {
+            let n = blen as usize;
+            if n == 0 || n > bytes.len() || n > 4 {
+                continue;
+            }
+            let mut val = 0u32;
+            for &b in &bytes[..n] {
+                val = (val << 8) | (b as u32);
+            }
+            // Per PDF spec 9.7.6.2, each byte of `val` must fall between corresponding bytes of `lo` and `hi`.
+            let mut ok = true;
+            for k in 0..n {
+                let shift = (n - 1 - k) * 8;
+                let bv = (val >> shift) & 0xFF;
+                let blo = (lo >> shift) & 0xFF;
+                let bhi = (hi >> shift) & 0xFF;
+                if bv < blo || bv > bhi {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && n > matched_len {
+                matched_len = n;
+                matched_code = val;
+            }
+        }
+        if matched_len == 0 {
+            matched_len = if bytes.len() >= 2 { 2 } else { 1 };
+            matched_code = if matched_len == 2 {
+                u16::from_be_bytes([bytes[0], bytes[1]]) as u32
+            } else {
+                bytes[0] as u32
+            };
+        }
+        let cid = self
+            .lookup_cid(matched_len as u8, matched_code)
+            .unwrap_or(0);
+        (cid, matched_len)
+    }
+
+    pub fn lookup_cid(&self, byte_len: u8, code: u32) -> Option<u16> {
+        for &(blen, lo, hi, cid_start) in &self.cid_ranges {
+            if blen == byte_len && code >= lo && code <= hi {
+                return Some(cid_start.wrapping_add((code - lo) as u16));
+            }
+        }
+        None
+    }
+}
+
+fn parse_hex_with_len(tok: &str) -> Option<(u8, u32)> {
+    let trimmed = tok.trim_matches(|c| c == '<' || c == '>');
+    if trimmed.is_empty() || trimmed.len() > 8 {
+        return None;
+    }
+    let byte_len = trimmed.len().div_ceil(2) as u8;
+    let val = u32::from_str_radix(trimmed, 16).ok()?;
+    Some((byte_len, val))
+}
+
+/// Parse a PDF Type 0 CMap stream (`begincodespacerange`, `begincidchar`, `begincidrange`, `/WMode`).
+pub fn parse_type0_cmap_stream(bytes: &[u8]) -> Type0CMap {
+    let mut cmap = Type0CMap::default();
+    let capped = &bytes[..bytes.len().min(2 * 1024 * 1024)];
+    let text = String::from_utf8_lossy(capped);
+    // Split keeping `<...>` as separate tokens even when adjacent (`<00><FF>`)!
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    let b = text.as_bytes();
+    while i < b.len() && tokens.len() < 262_144 {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == 0) {
+            i += 1;
+        }
+        if i >= b.len() {
+            break;
+        }
+        if b[i] == b'%' {
+            while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'<' {
+            let s = i;
+            i += 1;
+            while i < b.len() && b[i] != b'>' {
+                i += 1;
+            }
+            if i < b.len() {
+                i += 1;
+            }
+            tokens.push(&text[s..i]);
+        } else if b[i] == b'>' {
+            i += 1;
+        } else {
+            let s = i;
+            while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'<' && b[i] != b'>' {
+                i += 1;
+            }
+            if i == s {
+                i += 1;
+            } else {
+                tokens.push(&text[s..i]);
+            }
+        }
+    }
+
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        match tokens[idx] {
+            "/WMode" if idx + 1 < tokens.len() => {
+                if let Ok(m) = tokens[idx + 1].parse::<u8>() {
+                    cmap.wmode = m;
+                }
+                idx += 2;
+            }
+            "begincodespacerange" => {
+                idx += 1;
+                while idx + 1 < tokens.len() && tokens[idx] != "endcodespacerange" {
+                    if let (Some((l1, lo)), Some((l2, hi))) = (
+                        parse_hex_with_len(tokens[idx]),
+                        parse_hex_with_len(tokens[idx + 1]),
+                    ) {
+                        cmap.codespaces.push((l1.max(l2), lo, hi));
+                    }
+                    idx += 2;
+                }
+            }
+            "begincidchar" => {
+                idx += 1;
+                while idx + 1 < tokens.len() && tokens[idx] != "endcidchar" {
+                    if let (Some((blen, code)), Ok(cid)) = (
+                        parse_hex_with_len(tokens[idx]),
+                        tokens[idx + 1].parse::<u32>(),
+                    ) {
+                        cmap.cid_ranges.push((blen, code, code, cid as u16));
+                    }
+                    idx += 2;
+                }
+            }
+            "begincidrange" => {
+                idx += 1;
+                while idx + 2 < tokens.len() && tokens[idx] != "endcidrange" {
+                    if let (Some((l1, lo)), Some((l2, hi)), Ok(cid)) = (
+                        parse_hex_with_len(tokens[idx]),
+                        parse_hex_with_len(tokens[idx + 1]),
+                        tokens[idx + 2].parse::<u32>(),
+                    ) {
+                        cmap.cid_ranges.push((l1.max(l2), lo, hi, cid as u16));
+                    }
+                    idx += 3;
+                }
+            }
+            _ => idx += 1,
+        }
+    }
+    cmap
+}
