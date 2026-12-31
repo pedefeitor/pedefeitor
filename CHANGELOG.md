@@ -2,6 +2,19 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.0-rc.2](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.1...v0.1.0-rc.2) (2026-12-31)
+
+
+### Features
+
+* **glyph:** add runtime Standard 14 font registry and missing-slot tracking for wasm32 ([c9d81ec](https://github.com/pedefeitor/pedefeitor/commit/c9d81ecdf8fae4298a9902571d5fcba8f5677d8b9a62beff7ad32b722fc53ca7))
+* **wasm:** add persistent PedefeitorEngine/PedefeitorDocument with OffscreenCanvas WebGPU and automatic CPU fallback ([3522899](https://github.com/pedefeitor/pedefeitor/commit/3522899dfaa32b9523f4e79c145a2edc1a588e7736d89208250b640c7ba0a03d))
+
+
+### Bug Fixes
+
+* **wgpu:** add fullscreen Rgba8Unorm-to-Bgra8Unorm blit and GPU fault/limit tracking ([e2be88e](https://github.com/pedefeitor/pedefeitor/commit/e2be88e335399ae4ce3babf7e58d2839e4d67404d9a079f017263c958495daf8))
+
 ## [0.1.0-rc.1](https://github.com/pedefeitor/pedefeitor/releases/tag/v0.1.0-rc.1) (2026-12-30)
 
 ### Features
