@@ -15,16 +15,77 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::slice;
 
 use pedefeitor_core::{PdfError, RenderLimits};
-use pedefeitor_glyph::BandCurveAtlas;
+use pedefeitor_glyph::{
+    BandCurveAtlas, Standard14, register_standard14_font, take_missing_standard14_mask,
+};
 use pedefeitor_parse::PdfDocument;
 use pedefeitor_transduce::{
-    CodecStreamDecompressor, eval_transduced_page_rgba, page_pixel_dimensions, transduce_page,
+    CodecStreamDecompressor, TransducedPage, eval_transduced_page_rgba, page_pixel_dimensions,
+    transduce_page,
 };
 
 /// Stable ABI version for host bindings (v3: Zero-IR Slug + Analytical WebGPU Canvas ABI).
 #[unsafe(no_mangle)]
 pub extern "C" fn pedefeitor_abi_version() -> u32 {
     3
+}
+
+/// Register raw font bytes for a Standard 14 fallback slot (`0..18`) inside WASM linear memory.
+/// Returns `0` on success or [`err_code::INVALID_ARG`] on invalid slot/buffer.
+///
+/// # Safety
+/// `font_ptr` must be valid for reads of `font_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn register_std14_font(
+    slot: u32,
+    font_ptr: *const u8,
+    font_len: usize,
+    is_type1: u32,
+) -> i32 {
+    if font_ptr.is_null() || font_len == 0 {
+        return err_code::INVALID_ARG;
+    }
+    let Ok(slot_u8) = u8::try_from(slot) else {
+        return err_code::INVALID_ARG;
+    };
+    let Some(kind) = Standard14::from_index(slot_u8) else {
+        return err_code::INVALID_ARG;
+    };
+    // SAFETY: Caller guarantees `[font_ptr .. font_ptr + font_len]` is readable linear memory.
+    let bytes = unsafe { slice::from_raw_parts(font_ptr, font_len) }.to_vec();
+    register_standard14_font(kind, bytes, is_type1 != 0);
+    0
+}
+
+/// Atomically read and clear the bitmask of unregistered Standard 14 slots requested during
+/// recent page transduction (`bit i` corresponds to `Standard14::from_index(i)`).
+#[unsafe(no_mangle)]
+pub extern "C" fn take_missing_std14_mask() -> u32 {
+    take_missing_standard14_mask()
+}
+
+/// Determine whether a [`TransducedPage`] uses CPU-only sidecar tables or exceeds the active
+/// WebGPU texture limit, returning a stable diagnostic reason tag when CPU fallback is required.
+pub fn page_requires_cpu_fallback(page: &TransducedPage, max_tex_dim: u32) -> Option<&'static str> {
+    if page.page_width_px() > max_tex_dim || page.page_height_px() > max_tex_dim {
+        return Some("exceeds-gpu-texture-limit");
+    }
+    if !page.direct_paths.is_empty() {
+        return Some("direct-path");
+    }
+    if !page.tiling_patterns.is_empty() {
+        return Some("tiling-pattern");
+    }
+    if page.has_smask || !page.soft_masks.is_empty() {
+        return Some("soft-mask");
+    }
+    if !page.clip_shapes_f32.is_empty() {
+        return Some("exact-f32-clip");
+    }
+    if page.group_metas.iter().any(|g| g.knockout) {
+        return Some("knockout-group");
+    }
+    None
 }
 
 /// Error codes returned as negative `i32` values by the C/WASM ABI.
@@ -361,6 +422,570 @@ pub mod webgpu_canvas {
             used_wgpu: true,
         })
     }
+
+    /// Capabilities and diagnostics returned by [`PedefeitorEngine::init_webgpu`].
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    pub struct WebGpuInfo {
+        pub available: bool,
+        pub shader_f16: bool,
+        pub max_texture_dimension_2d: u32,
+        adapter_name: String,
+        preferred_format: String,
+        reason: Option<String>,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    impl WebGpuInfo {
+        #[wasm_bindgen(getter)]
+        pub fn adapter_name(&self) -> String {
+            self.adapter_name.clone()
+        }
+
+        #[wasm_bindgen(getter)]
+        pub fn preferred_format(&self) -> String {
+            self.preferred_format.clone()
+        }
+
+        #[wasm_bindgen(getter)]
+        pub fn reason(&self) -> Option<String> {
+            self.reason.clone()
+        }
+    }
+
+    /// Per-page render result and telemetry returned by [`PedefeitorEngine::render_page`].
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    pub struct RenderOutcome {
+        pub used_webgpu: bool,
+        pub shader_f16: bool,
+        pub width_px: u32,
+        pub height_px: u32,
+        pub total_instances: u32,
+        pub hw_instanced_draws: u32,
+        pub compute_resolve_dispatches: u32,
+        pub clip_mask_passes: u32,
+        pub slug_atlas_hits: u32,
+        pub slug_atlas_misses: u32,
+        pub missing_std14_mask: u32,
+        fallback_reason: Option<String>,
+        rgba_bytes: Option<js_sys::Uint8ClampedArray>,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    impl RenderOutcome {
+        #[wasm_bindgen(getter)]
+        pub fn fallback_reason(&self) -> Option<String> {
+            self.fallback_reason.clone()
+        }
+
+        /// Take ownership of the rendered `RGBA8` pixel buffer (populated when `used_webgpu` is
+        /// `false`; `undefined` when rendered directly to the WebGPU `OffscreenCanvas`).
+        pub fn take_rgba_bytes(&mut self) -> Option<js_sys::Uint8ClampedArray> {
+            self.rgba_bytes.take()
+        }
+    }
+
+    /// Persistent parsed PDF document handle retaining the XRef table, page tree, and shared
+    /// [`pedefeitor_transduce::DocumentMediaCache`] across page flips and zoom changes.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    pub struct PedefeitorDocument {
+        pdf_bytes: Vec<u8>,
+        pdf_offset: usize,
+        xref: pedefeitor_parse::XRefTable,
+        limits: RenderLimits,
+        security: Option<pedefeitor_parse::SecurityHandler>,
+        pages: Vec<pedefeitor_parse::PageEntry>,
+        page_sizes_pt: Vec<f32>,
+        media_cache: pedefeitor_transduce::DocumentMediaCache,
+        is_encrypted: bool,
+        used_linear_xref_recovery: bool,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    impl PedefeitorDocument {
+        fn open(pdf_bytes: Vec<u8>) -> Result<Self, JsValue> {
+            if pdf_bytes.is_empty() {
+                return Err(JsValue::from_str("empty PDF buffer"));
+            }
+            let limits = RenderLimits::default();
+            let dec = CodecStreamDecompressor;
+            let (pdf_offset, xref, security, pages, page_sizes_pt, is_encrypted, used_recovery) = {
+                let doc = PdfDocument::open_with_decompressor(&pdf_bytes, limits, &dec)
+                    .map_err(|e| JsValue::from_str(&format!("PDF open error: {e}")))?;
+                let pdf_offset = pdf_bytes.len().saturating_sub(doc.data.len());
+                let pages = doc
+                    .collect_pages(&dec)
+                    .map_err(|e| JsValue::from_str(&format!("PDF page tree error: {e}")))?;
+                let mut page_sizes_pt = Vec::with_capacity(pages.len() * 3);
+                for entry in &pages {
+                    let (w_pt, h_pt) = page_pixel_dimensions(&doc, entry, 72.0);
+                    page_sizes_pt.push(w_pt as f32);
+                    page_sizes_pt.push(h_pt as f32);
+                    page_sizes_pt.push(entry.rotate.rem_euclid(360) as f32);
+                }
+                let is_encrypted = doc.security.is_some();
+                let used_recovery = doc.xref.used_linear_fallback;
+                (
+                    pdf_offset,
+                    doc.xref,
+                    doc.security,
+                    pages,
+                    page_sizes_pt,
+                    is_encrypted,
+                    used_recovery,
+                )
+            };
+
+            Ok(Self {
+                pdf_bytes,
+                pdf_offset,
+                xref,
+                limits,
+                security,
+                pages,
+                page_sizes_pt,
+                media_cache: pedefeitor_transduce::DocumentMediaCache::new(),
+                is_encrypted,
+                used_linear_xref_recovery: used_recovery,
+            })
+        }
+
+        fn with_pdf_doc<R>(
+            &mut self,
+            f: impl FnOnce(
+                &PdfDocument<'_>,
+                &[pedefeitor_parse::PageEntry],
+                &pedefeitor_transduce::DocumentMediaCache,
+            ) -> R,
+        ) -> R {
+            let xref = std::mem::replace(&mut self.xref, pedefeitor_parse::XRefTable::new());
+            let security = self.security.take();
+            let doc = PdfDocument {
+                data: &self.pdf_bytes[self.pdf_offset..],
+                xref,
+                limits: self.limits,
+                security,
+            };
+            let result = f(&doc, &self.pages, &self.media_cache);
+            self.xref = doc.xref;
+            self.security = doc.security;
+            result
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    impl PedefeitorDocument {
+        pub fn page_count(&self) -> u32 {
+            self.pages.len() as u32
+        }
+
+        pub fn is_encrypted(&self) -> bool {
+            self.is_encrypted
+        }
+
+        pub fn used_linear_xref_recovery(&self) -> bool {
+            self.used_linear_xref_recovery
+        }
+
+        /// Flat `[width_pt, height_pt, rotate_deg, ...]` array for every page in the document.
+        pub fn all_page_sizes_pt(&self) -> js_sys::Float32Array {
+            js_sys::Float32Array::from(self.page_sizes_pt.as_slice())
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    struct PersistentWgpuState {
+        _instance: wgpu::Instance,
+        renderer: pedefeitor_wgpu::WgpuAnalyticalRenderer,
+        surface: wgpu::Surface<'static>,
+        canvas: web_sys::OffscreenCanvas,
+        surface_format: wgpu::TextureFormat,
+        surface_usage: wgpu::TextureUsages,
+        alpha_mode: wgpu::CompositeAlphaMode,
+        configured_size: (u32, u32),
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    impl PersistentWgpuState {
+        fn configure_if_needed(&mut self, w: u32, h: u32, force: bool) {
+            if !force && self.configured_size == (w, h) {
+                return;
+            }
+            self.canvas.set_width(w);
+            self.canvas.set_height(h);
+            let config = wgpu::SurfaceConfiguration {
+                usage: self.surface_usage,
+                format: self.surface_format,
+                width: w,
+                height: h,
+                present_mode: wgpu::PresentMode::Fifo,
+                desired_maximum_frame_latency: 2,
+                alpha_mode: self.alpha_mode,
+                view_formats: vec![],
+                color_space: wgpu::SurfaceColorSpace::Auto,
+            };
+            self.surface.configure(self.renderer.device(), &config);
+            self.configured_size = (w, h);
+        }
+    }
+
+    /// Persistent browser session engine holding one reusable WebGPU device/surface (targeting an
+    /// `OffscreenCanvas` inside a Web Worker) and a reusable CPU analytical scratch buffer.
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    pub struct PedefeitorEngine {
+        wgpu: Option<PersistentWgpuState>,
+        wgpu_init_reason: Option<String>,
+        rgba_scratch: Vec<u8>,
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    impl Default for PedefeitorEngine {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    #[wasm_bindgen]
+    impl PedefeitorEngine {
+        #[wasm_bindgen(constructor)]
+        pub fn new() -> Self {
+            Self {
+                wgpu: None,
+                wgpu_init_reason: Some("webgpu-not-initialized".to_string()),
+                rgba_scratch: Vec::new(),
+            }
+        }
+
+        /// Browser session ABI version (v4: persistent engine/document + `OffscreenCanvas` WebGPU
+        /// + automatic per-page CPU fallback + lazy Standard 14 font registration).
+        pub fn session_abi_version(&self) -> u32 {
+            4
+        }
+
+        /// Lazily initialize WebGPU once against a Worker-owned `OffscreenCanvas`.
+        pub async fn init_webgpu(&mut self, canvas: web_sys::OffscreenCanvas) -> WebGpuInfo {
+            let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::BROWSER_WEBGPU,
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
+            });
+            let surface = match instance
+                .create_surface(wgpu::SurfaceTarget::OffscreenCanvas(canvas.clone()))
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    let msg = format!("create_surface failed: {e}");
+                    self.wgpu = None;
+                    self.wgpu_init_reason = Some(msg.clone());
+                    return WebGpuInfo {
+                        available: false,
+                        shader_f16: false,
+                        max_texture_dimension_2d: 0,
+                        adapter_name: String::new(),
+                        preferred_format: String::new(),
+                        reason: Some(msg),
+                    };
+                }
+            };
+
+            let adapter = match instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                })
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => {
+                    let msg = format!("adapter unavailable: {e}");
+                    self.wgpu = None;
+                    self.wgpu_init_reason = Some(msg.clone());
+                    return WebGpuInfo {
+                        available: false,
+                        shader_f16: false,
+                        max_texture_dimension_2d: 0,
+                        adapter_name: String::new(),
+                        preferred_format: String::new(),
+                        reason: Some(msg),
+                    };
+                }
+            };
+
+            let renderer =
+                match pedefeitor_wgpu::WgpuAnalyticalRenderer::from_adapter_async(&adapter).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let msg = format!("device/pipeline init failed: {e}");
+                        self.wgpu = None;
+                        self.wgpu_init_reason = Some(msg.clone());
+                        return WebGpuInfo {
+                            available: false,
+                            shader_f16: false,
+                            max_texture_dimension_2d: 0,
+                            adapter_name: String::new(),
+                            preferred_format: String::new(),
+                            reason: Some(msg),
+                        };
+                    }
+                };
+
+            let surf_caps = surface.get_capabilities(&adapter);
+            // Prefer `Rgba8Unorm` when exposed (enables zero-blit copy on compute-resolve pages);
+            // otherwise use `Bgra8Unorm` (handled by `WgpuAnalyticalRenderer`'s fullscreen blit).
+            let surface_format = surf_caps
+                .formats
+                .iter()
+                .copied()
+                .find(|&f| f == wgpu::TextureFormat::Rgba8Unorm)
+                .or_else(|| {
+                    surf_caps
+                        .formats
+                        .iter()
+                        .copied()
+                        .find(|&f| f == wgpu::TextureFormat::Bgra8Unorm)
+                });
+            let Some(surface_format) = surface_format else {
+                let msg = "WebGPU surface reports neither Rgba8Unorm nor Bgra8Unorm".to_string();
+                self.wgpu = None;
+                self.wgpu_init_reason = Some(msg.clone());
+                return WebGpuInfo {
+                    available: false,
+                    shader_f16: false,
+                    max_texture_dimension_2d: 0,
+                    adapter_name: String::new(),
+                    preferred_format: String::new(),
+                    reason: Some(msg),
+                };
+            };
+
+            let mut surface_usage =
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST;
+            if surf_caps
+                .usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+            {
+                surface_usage |= wgpu::TextureUsages::STORAGE_BINDING;
+            }
+            let alpha_mode = surf_caps
+                .alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Opaque);
+
+            let info = WebGpuInfo {
+                available: true,
+                shader_f16: renderer.uses_shader_f16(),
+                max_texture_dimension_2d: renderer.max_texture_dimension_2d(),
+                adapter_name: renderer.adapter_name().to_string(),
+                preferred_format: format!("{surface_format:?}"),
+                reason: None,
+            };
+
+            self.wgpu_init_reason = None;
+            self.wgpu = Some(PersistentWgpuState {
+                _instance: instance,
+                renderer,
+                surface,
+                canvas,
+                surface_format,
+                surface_usage,
+                alpha_mode,
+                configured_size: (0, 0),
+            });
+
+            info
+        }
+
+        /// Register raw TTF/OTF/Type1 bytes for a Standard 14 slot (`0..18`).
+        pub fn register_standard14_font(&self, slot: u8, bytes: &[u8], is_type1: bool) -> bool {
+            let Some(kind) = Standard14::from_index(slot) else {
+                return false;
+            };
+            if bytes.is_empty() {
+                return false;
+            }
+            register_standard14_font(kind, bytes.to_vec(), is_type1);
+            true
+        }
+
+        pub fn registered_standard14_mask(&self) -> u32 {
+            pedefeitor_glyph::registered_standard14_mask()
+        }
+
+        /// Parse a PDF once into a persistent [`PedefeitorDocument`] handle.
+        pub fn open_document(&self, pdf_bytes: Vec<u8>) -> Result<PedefeitorDocument, JsValue> {
+            PedefeitorDocument::open(pdf_bytes)
+        }
+
+        /// Render `page_idx` at `dpi` using `backend_mode`:
+        /// - `0` = Auto (WebGPU first, automatic CPU fallback)
+        /// - `1` = Prefer WebGPU (still falls back cleanly on fault/unsupported page features)
+        /// - `2` = Force analytical CPU WASM (`+simd128`)
+        ///
+        /// When `RenderOutcome::used_webgpu` is `true`, the page has been submitted synchronously
+        /// to the `OffscreenCanvas` passed to [`Self::init_webgpu`] so the Worker can immediately
+        /// snapshot it with `offscreenCanvas.transferToImageBitmap()` in the same JS turn.
+        pub fn render_page(
+            &mut self,
+            doc: &mut PedefeitorDocument,
+            page_idx: u32,
+            dpi: f32,
+            backend_mode: u8,
+        ) -> Result<RenderOutcome, JsValue> {
+            if !dpi.is_finite() || dpi <= 0.0 {
+                return Err(JsValue::from_str("invalid dpi"));
+            }
+
+            // Clear any prior missing-font bits so the mask reflects strictly this page render.
+            let _ = take_missing_standard14_mask();
+
+            let atlas = BandCurveAtlas::global();
+            let limits = doc.limits;
+            let page = doc
+                .with_pdf_doc(|pdf_doc, pages, media_cache| {
+                    let Some(entry) = pages.get(page_idx as usize) else {
+                        return Err(PdfError::PageOutOfRange {
+                            page: page_idx as usize,
+                            count: pages.len(),
+                        });
+                    };
+                    let (w_est, h_est) = page_pixel_dimensions(pdf_doc, entry, dpi);
+                    limits.check_page_pixels(w_est, h_est)?;
+                    pedefeitor_transduce::transduce_page_entry_with_cache(
+                        pdf_doc,
+                        entry,
+                        dpi,
+                        atlas,
+                        Some(media_cache),
+                    )
+                })
+                .map_err(|e| JsValue::from_str(&format!("PDF render error: {e}")))?;
+
+            let missing_std14_mask = take_missing_standard14_mask();
+            let snap = atlas.snapshot();
+            let width_px = page.page_width_px().max(1);
+            let height_px = page.page_height_px().max(1);
+            let total_instances = page.instances.len() as u32;
+            let slug_atlas_hits = page.slug_atlas_hits.min(u32::MAX as u64) as u32;
+            let slug_atlas_misses = page.slug_atlas_misses.min(u32::MAX as u64) as u32;
+
+            // Drop a faulted WebGPU device immediately so subsequent pages go straight to CPU.
+            if let Some(ref st) = self.wgpu
+                && st.renderer.is_faulted()
+            {
+                self.wgpu = None;
+                self.wgpu_init_reason = Some("webgpu-device-faulted".to_string());
+            }
+
+            let fallback_reason: Option<String>;
+            if backend_mode == 2 {
+                fallback_reason = Some("forced-cpu".to_string());
+            } else if let Some(ref mut st) = self.wgpu {
+                if let Some(reason) =
+                    page_requires_cpu_fallback(&page, st.renderer.max_texture_dimension_2d())
+                {
+                    fallback_reason = Some(reason.to_string());
+                } else {
+                    st.configure_if_needed(width_px, height_px, false);
+                    let frame_opt = match st.surface.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(tex)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
+                        wgpu::CurrentSurfaceTexture::Lost
+                        | wgpu::CurrentSurfaceTexture::Outdated => {
+                            st.configure_if_needed(width_px, height_px, true);
+                            match st.surface.get_current_texture() {
+                                wgpu::CurrentSurfaceTexture::Success(tex)
+                                | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => Some(tex),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+
+                    if let Some(frame) = frame_opt {
+                        match st.renderer.render_page_to_surface_texture(
+                            &page,
+                            &snap,
+                            &frame.texture,
+                            st.surface_format,
+                        ) {
+                            Ok(stats) if !st.renderer.is_faulted() => {
+                                st.renderer.queue().present(frame);
+                                return Ok(RenderOutcome {
+                                    used_webgpu: true,
+                                    shader_f16: st.renderer.uses_shader_f16(),
+                                    width_px,
+                                    height_px,
+                                    total_instances: stats.total_instances,
+                                    hw_instanced_draws: stats.hw_instanced_draws,
+                                    compute_resolve_dispatches: stats.compute_resolve_dispatches,
+                                    clip_mask_passes: stats.clip_mask_passes,
+                                    slug_atlas_hits,
+                                    slug_atlas_misses,
+                                    missing_std14_mask,
+                                    fallback_reason: None,
+                                    rgba_bytes: None,
+                                });
+                            }
+                            Ok(_) => {
+                                self.wgpu = None;
+                                self.wgpu_init_reason = Some("webgpu-device-faulted".to_string());
+                                fallback_reason = Some("webgpu-device-faulted".to_string());
+                            }
+                            Err(e) => {
+                                fallback_reason = Some(format!("webgpu-render-error: {e}"));
+                            }
+                        }
+                    } else {
+                        fallback_reason = Some("webgpu-surface-unavailable".to_string());
+                    }
+                }
+            } else {
+                fallback_reason = self
+                    .wgpu_init_reason
+                    .clone()
+                    .or_else(|| Some("webgpu-unavailable".to_string()));
+            }
+
+            // Analytical CPU WASM (+simd128) fallback path (100% PDF 1.7/2.0 parity).
+            let byte_len = (width_px as usize)
+                .checked_mul(height_px as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| JsValue::from_str("page pixel buffer overflow"))?;
+            if self.rgba_scratch.len() < byte_len {
+                self.rgba_scratch.resize(byte_len, 0);
+            }
+            let out_slice = &mut self.rgba_scratch[..byte_len];
+            pedefeitor_transduce::render_transduced_page_cpu(&page, &snap, out_slice);
+
+            let clamped = js_sys::Uint8ClampedArray::new_with_length(byte_len as u32);
+            clamped.copy_from(out_slice);
+
+            Ok(RenderOutcome {
+                used_webgpu: false,
+                shader_f16: false,
+                width_px,
+                height_px,
+                total_instances,
+                hw_instanced_draws: 0,
+                compute_resolve_dispatches: 0,
+                clip_mask_passes: 0,
+                slug_atlas_hits,
+                slug_atlas_misses,
+                missing_std14_mask,
+                fallback_reason,
+                rgba_bytes: Some(clamped),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -455,5 +1080,45 @@ mod tests {
         unsafe { free_buf(out_ptr2, byte_len) };
 
         unsafe { free_buf(out_ptr, byte_len) };
+    }
+
+    #[test]
+    fn cpu_fallback_predicate_detects_gpu_limits_and_sidecars() {
+        let mut page = TransducedPage::new(512, 512);
+        assert_eq!(page_requires_cpu_fallback(&page, 8192), None);
+        assert_eq!(
+            page_requires_cpu_fallback(&page, 256),
+            Some("exceeds-gpu-texture-limit")
+        );
+
+        page.has_smask = true;
+        assert_eq!(page_requires_cpu_fallback(&page, 8192), Some("soft-mask"));
+        page.has_smask = false;
+
+        page.clip_shapes_f32
+            .push(pedefeitor_transduce::scene::ClipShapeF32 {
+                min_x: 0.0,
+                min_y: 0.0,
+                max_x: 10.0,
+                max_y: 10.0,
+                seg_start: 0,
+                seg_len: 0,
+            });
+        assert_eq!(
+            page_requires_cpu_fallback(&page, 8192),
+            Some("exact-f32-clip")
+        );
+        page.clip_shapes_f32.clear();
+
+        // C-ABI Standard 14 font registration argument validation
+        assert_eq!(
+            unsafe { register_std14_font(99, [1u8].as_ptr(), 1, 0) },
+            err_code::INVALID_ARG
+        );
+        assert_eq!(
+            unsafe { register_std14_font(0, std::ptr::null(), 0, 0) },
+            err_code::INVALID_ARG
+        );
+        let _ = take_missing_std14_mask();
     }
 }
