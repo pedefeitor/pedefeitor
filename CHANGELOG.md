@@ -2,6 +2,13 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.0-rc.3](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.2...v0.1.0-rc.3) (2026-12-31)
+
+
+### Bug Fixes
+
+* **wasm:** pin Binaryen version_134.a in release.yml and add V8 WASM smoke test ([c548046](https://github.com/pedefeitor/pedefeitor/commit/c5480464e9d4fe865ea55f40797ad365b5238d37def101fb74fcefe068bb43b2))
+
 ## [0.1.0-rc.2](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.1...v0.1.0-rc.2) (2026-12-31)
 
 
