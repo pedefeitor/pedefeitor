@@ -2,6 +2,13 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.0-rc.5](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.4...v0.1.0-rc.5) (2026-12-31)
+
+
+### Bug Fixes
+
+* **wgpu:** use textureSampleLevel(0.0) for browser WGSL uniformity and validate pipelines at init ([88131d3](https://github.com/pedefeitor/pedefeitor/commit/88131d359877dace4eccfb9cd402b9f72489ba813dcfc5fa100350afeb719f8c))
+
 ## [0.1.0-rc.4](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.3...v0.1.0-rc.4) (2026-12-31)
 
 
