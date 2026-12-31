@@ -364,10 +364,18 @@ jobs:
           ref: ${{ needs.validate.outputs.checkout_ref }}
           persist-credentials: false
 
-      - name: Install binaryen (wasm-opt)
+      - name: Install modern binaryen (wasm-opt version_134.a, SHA-256 verified)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends binaryen
+          set -euo pipefail
+          BIN_TAG="version_134.a"
+          BIN_ARCHIVE="binaryen-${BIN_TAG}-x86_64-linux.tar.gz"
+          BIN_SHA256="1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd"
+          curl -fsSL "https://github.com/WebAssembly/binaryen/releases/download/${BIN_TAG}/${BIN_ARCHIVE}" -o "/tmp/${BIN_ARCHIVE}"
+          echo "${BIN_SHA256}  /tmp/${BIN_ARCHIVE}" | sha256sum -c -
+          tar -xzf "/tmp/${BIN_ARCHIVE}" -C /tmp
+          sudo install -m 0755 "/tmp/binaryen-${BIN_TAG}/bin/wasm-opt" /usr/local/bin/wasm-opt
+          rm -rf "/tmp/${BIN_ARCHIVE}" "/tmp/binaryen-${BIN_TAG}"
+          wasm-opt --version
 
       - name: Install Rust toolchain with wasm32 target
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -424,6 +432,36 @@ jobs:
             "dist/${STAGE}/webgpu/pedefeitor_wasm_bg.wasm" \
             -o "dist/${STAGE}/webgpu/pedefeitor_wasm_bg.wasm"
           test -s "dist/${STAGE}/webgpu/pedefeitor_wasm_bg.wasm"
+
+          # 3. Smoke-test both raw and webgpu wasm-bindgen bundles in V8 (Node.js) to guarantee
+          #    valid externref tables, ABI exports, and end-to-end CPU SIMD rendering.
+          STAGE_DIR="dist/${STAGE}" node --input-type=module -e '
+            import fs from "node:fs";
+            import path from "node:path";
+            const stageDir = path.resolve(process.env.STAGE_DIR);
+            const rawMod = await WebAssembly.compile(fs.readFileSync(path.join(stageDir, "raw/pedefeitor_wasm.wasm")));
+            const rawInst = await WebAssembly.instantiate(rawMod, {});
+            if (rawInst.exports.pedefeitor_abi_version() !== 3) throw new Error("raw ABI mismatch");
+
+            const pkg = await import(path.join(stageDir, "webgpu/pedefeitor_wasm.js"));
+            await pkg.default({ module_or_path: fs.readFileSync(path.join(stageDir, "webgpu/pedefeitor_wasm_bg.wasm")) });
+            const eng = new pkg.PedefeitorEngine();
+            if (eng.session_abi_version() !== 4) throw new Error("session ABI mismatch");
+            const stream = "1 0 0 rg 10 10 40 40 re f\n";
+            const pdfStr = `%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}endstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n`;
+            const doc = eng.open_document(new TextEncoder().encode(pdfStr));
+            if (doc.page_count() !== 1) throw new Error("expected 1 page");
+            const out = eng.render_page(doc, 0, 72.0, 2);
+            const rgba = out.take_rgba_bytes();
+            const c = (42 * 72 + 30) * 4;
+            if (!rgba || rgba[c] !== 255 || rgba[c + 1] !== 0 || rgba[c + 2] !== 0 || rgba[c + 3] !== 255) {
+              throw new Error(`unexpected center pixel: ${rgba ? Array.from(rgba.slice(c, c + 4)) : "null"}`);
+            }
+            out.free();
+            doc.free();
+            eng.free();
+            console.log("WASM raw + webgpu V8 smoke test passed!");
+          '
 
           cp LICENSE THIRD_PARTY_NOTICES.md THIRD_PARTY_LICENSES.txt README.md "dist/${STAGE}/"
           tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
