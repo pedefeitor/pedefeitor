@@ -4,7 +4,8 @@
 //! fallback) once into an immutable `OnceLock` cache — zero C FFI, zero `ttf-parser`!
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 /// Canonical PDF Standard 14 font family slots (plus narrow sans-serif fallback).
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -133,6 +134,31 @@ impl Standard14 {
     pub const fn index(self) -> usize {
         self as usize
     }
+
+    /// Map a stable `0..18` slot index back to its [`Standard14`] variant.
+    pub const fn from_index(idx: u8) -> Option<Self> {
+        match idx {
+            0 => Some(Self::Helvetica),
+            1 => Some(Self::HelveticaBold),
+            2 => Some(Self::HelveticaOblique),
+            3 => Some(Self::HelveticaBoldOblique),
+            4 => Some(Self::TimesRoman),
+            5 => Some(Self::TimesBold),
+            6 => Some(Self::TimesItalic),
+            7 => Some(Self::TimesBoldItalic),
+            8 => Some(Self::Courier),
+            9 => Some(Self::CourierBold),
+            10 => Some(Self::CourierOblique),
+            11 => Some(Self::CourierBoldOblique),
+            12 => Some(Self::Symbol),
+            13 => Some(Self::ZapfDingbats),
+            14 => Some(Self::HelveticaNarrow),
+            15 => Some(Self::HelveticaNarrowBold),
+            16 => Some(Self::HelveticaNarrowOblique),
+            17 => Some(Self::HelveticaNarrowBoldOblique),
+            _ => None,
+        }
+    }
 }
 
 /// Raw bytes + format flag for a loaded Standard 14 fallback font.
@@ -142,8 +168,60 @@ pub struct FallbackFontBytes {
     pub is_type1: bool,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 static STD14_CACHE: [OnceLock<Option<FallbackFontBytes>>; 18] = [const { OnceLock::new() }; 18];
+#[cfg(not(target_arch = "wasm32"))]
 static STD14_TTF_CACHE: [OnceLock<Option<FallbackFontBytes>>; 18] = [const { OnceLock::new() }; 18];
+static REGISTERED_STD14: OnceLock<RwLock<[Option<FallbackFontBytes>; 18]>> = OnceLock::new();
+static MISSING_STD14_MASK: AtomicU32 = AtomicU32::new(0);
+
+/// Register runtime bytes for a Standard 14 fallback font slot (primarily for `wasm32` where OS
+/// font files are unavailable, or custom host embedding). Invalidates cached fallback `LoadedFont`
+/// entries so subsequent renders immediately pick up the newly registered font.
+pub fn register_standard14_font(kind: Standard14, bytes: Vec<u8>, is_type1: bool) {
+    if bytes.is_empty() {
+        return;
+    }
+    let lock = REGISTERED_STD14.get_or_init(|| RwLock::new([const { None }; 18]));
+    if let Ok(mut guard) = lock.write() {
+        guard[kind.index()] = Some(FallbackFontBytes {
+            bytes: Arc::new(bytes),
+            is_type1,
+        });
+    }
+    MISSING_STD14_MASK.fetch_and(!(1u32 << kind.index()), Ordering::AcqRel);
+    crate::loader::clear_font_cache();
+}
+
+/// Atomically return and clear the bitmask of unregistered [`Standard14`] font slots requested
+/// since the previous call (bit `1 << kind.index()`).
+pub fn take_missing_standard14_mask() -> u32 {
+    MISSING_STD14_MASK.swap(0, Ordering::AcqRel)
+}
+
+/// Return a bitmask of [`Standard14`] font slots currently registered via
+/// [`register_standard14_font`] (bit `1 << kind.index()`).
+pub fn registered_standard14_mask() -> u32 {
+    let Some(lock) = REGISTERED_STD14.get() else {
+        return 0;
+    };
+    let Ok(guard) = lock.read() else {
+        return 0;
+    };
+    let mut mask = 0u32;
+    for (idx, slot) in guard.iter().enumerate() {
+        if slot.is_some() {
+            mask |= 1u32 << idx;
+        }
+    }
+    mask
+}
+
+fn lookup_registered_standard14(kind: Standard14) -> Option<FallbackFontBytes> {
+    let lock = REGISTERED_STD14.get()?;
+    let guard = lock.read().ok()?;
+    guard[kind.index()].clone()
+}
 
 /// CJK fallback ordering for non-embedded Adobe-Japan1 / GB1 / CNS1 / Korea1 CID fonts.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
@@ -361,24 +439,50 @@ fn load_cjk_from_system(ordering: CjkFallbackOrdering) -> Option<FallbackFontByt
     None
 }
 
-/// Load the cached Standard 14 fallback font bytes (returns `None` on `wasm32` unless embedded/registered).
+/// Load the cached Standard 14 fallback font bytes (returns `None` on `wasm32` unless registered
+/// via [`register_standard14_font`], recording the missing slot in [`take_missing_standard14_mask`]).
 pub fn load_standard14(kind: Standard14) -> Option<FallbackFontBytes> {
-    STD14_CACHE[kind.index()]
-        .get_or_init(|| load_from_system(kind, false))
-        .clone()
+    if let Some(reg) = lookup_registered_standard14(kind) {
+        return Some(reg);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        MISSING_STD14_MASK.fetch_or(1u32 << kind.index(), Ordering::Relaxed);
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let res = STD14_CACHE[kind.index()]
+            .get_or_init(|| load_from_system(kind, false))
+            .clone();
+        if res.is_none() {
+            MISSING_STD14_MASK.fetch_or(1u32 << kind.index(), Ordering::Relaxed);
+        }
+        res
+    }
 }
 
 /// Load a Unicode-capable TrueType fallback (Liberation Sans/Serif/Mono) for non-embedded CID fonts
 /// with `/ToUnicode` (e.g. Cyrillic/Polish/Greek text not present in Adobe Latin-1 Type 1 `.pfb`s).
 pub fn load_standard14_unicode(kind: Standard14) -> Option<FallbackFontBytes> {
-    STD14_TTF_CACHE[kind.index()]
-        .get_or_init(|| load_from_system(kind, true))
-        .clone()
-}
-
-#[cfg(target_arch = "wasm32")]
-fn load_from_system(_kind: Standard14, _prefer_ttf: bool) -> Option<FallbackFontBytes> {
-    None
+    if let Some(reg) = lookup_registered_standard14(kind) {
+        return Some(reg);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        MISSING_STD14_MASK.fetch_or(1u32 << kind.index(), Ordering::Relaxed);
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let res = STD14_TTF_CACHE[kind.index()]
+            .get_or_init(|| load_from_system(kind, true))
+            .clone();
+        if res.is_none() {
+            MISSING_STD14_MASK.fetch_or(1u32 << kind.index(), Ordering::Relaxed);
+        }
+        res
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -769,4 +873,45 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn standard14_index_roundtrip() {
+        for idx in 0..18u8 {
+            let kind = Standard14::from_index(idx).expect("valid Standard14 slot");
+            assert_eq!(kind.index(), idx as usize);
+        }
+        assert!(Standard14::from_index(18).is_none());
+        assert!(Standard14::from_index(255).is_none());
+    }
+
+    #[test]
+    fn register_standard14_font_and_mask() {
+        let _ = take_missing_standard14_mask();
+        MISSING_STD14_MASK.fetch_or(1u32 << Standard14::Symbol.index(), Ordering::Relaxed);
+        let mask = take_missing_standard14_mask();
+        assert_ne!(mask & (1u32 << Standard14::Symbol.index()), 0);
+        assert_eq!(take_missing_standard14_mask(), 0);
+
+        register_standard14_font(Standard14::ZapfDingbats, vec![1, 2, 3, 4], false);
+        assert_ne!(
+            registered_standard14_mask() & (1u32 << Standard14::ZapfDingbats.index()),
+            0
+        );
+        let loaded = load_standard14(Standard14::ZapfDingbats).expect("registered font");
+        assert_eq!(loaded.bytes.as_slice(), &[1, 2, 3, 4]);
+        assert!(!loaded.is_type1);
+
+        // Clean up the test slot so other tests in the process continue using system fonts.
+        if let Some(lock) = REGISTERED_STD14.get()
+            && let Ok(mut guard) = lock.write()
+        {
+            guard[Standard14::ZapfDingbats.index()] = None;
+        }
+        crate::loader::clear_font_cache();
+    }
 }

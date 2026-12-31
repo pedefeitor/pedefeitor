@@ -93,6 +93,15 @@ pub struct LoadedFont {
 
 static FONT_CACHE: OnceLock<Mutex<HashMap<u64, Arc<LoadedFont>>>> = OnceLock::new();
 
+/// Clear cached `LoadedFont` entries (invoked when runtime Standard 14 fallback fonts are registered).
+pub(crate) fn clear_font_cache() {
+    if let Some(cache) = FONT_CACHE.get()
+        && let Ok(mut g) = cache.lock()
+    {
+        g.clear();
+    }
+}
+
 fn make_simple_hashes() -> Box<[AtomicU64; 256]> {
     let v: Vec<AtomicU64> = (0..256).map(|_| AtomicU64::new(HASH_UNSET)).collect();
     v.try_into().unwrap_or_else(|_| unreachable!())
@@ -161,7 +170,11 @@ impl LoadedFont {
             return Arc::clone(hit);
         }
         let built = Arc::new(Self::load_with_arc(spec, font_arc));
-        if let Ok(mut g) = cache.lock() {
+        // Never cache `FontBackend::Empty` so lazy runtime font registration (e.g. wasm32
+        // Standard 14 fetches) is observed immediately on re-render.
+        if !matches!(built.backend, FontBackend::Empty)
+            && let Ok(mut g) = cache.lock()
+        {
             if g.len() >= 512 {
                 g.clear();
             }

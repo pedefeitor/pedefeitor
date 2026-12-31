@@ -25,5 +25,6 @@ pub use slug_atlas::{
 };
 pub use standard14::{
     CjkFallbackOrdering, FallbackFontBytes, Standard14, load_cjk_fallback, load_standard14,
-    load_standard14_unicode,
+    load_standard14_unicode, register_standard14_font, registered_standard14_mask,
+    take_missing_standard14_mask,
 };
