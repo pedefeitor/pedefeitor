@@ -390,3 +390,151 @@ fn cross_backend_wgpu_vs_analytical_msl_reference_parity_exceeds_0_998() {
         "WGPU vs analytical MSL reference mismatch: mean_abs={mean_abs:.4}, max_d={max_d}"
     );
 }
+
+#[test]
+fn bgra_surface_blit_with_compute_resolve_matches_rgba() {
+    let Ok(renderer) = WgpuAnalyticalRenderer::new_blocking() else {
+        eprintln!("skipping wgpu bgra blit gate: no WebGPU adapter");
+        return;
+    };
+    assert!(!renderer.is_faulted());
+    assert!(renderer.max_texture_dimension_2d() >= 2048);
+
+    let atlas = BandCurveAtlas::new();
+    let mut page = TransducedPage::new(128, 128);
+    let scissor = ScissorRect {
+        x0: 0,
+        y0: 0,
+        x1: 128,
+        y1: 128,
+    };
+    // Background red rect + isolated group with Luminosity blend (forces scissored compute resolve
+    // into internal Rgba8Unorm followed by our fullscreen Rgba8Unorm -> Bgra8Unorm blit pass!)
+    page.emit_sdf_rect(
+        Affine2D::new(96.0, 0.0, 0.0, 96.0, 16.0, 16.0),
+        scissor,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(220, 40, 30, 255),
+        false,
+        1.0,
+        0.0,
+        false,
+    );
+    let grp = page
+        .emit_group_push(
+            RectF32::new(32.0, 32.0, 112.0, 112.0),
+            scissor,
+            1,
+            0,
+            true,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+    page.emit_sdf_rect(
+        Affine2D::new(64.0, 0.0, 0.0, 64.0, 40.0, 40.0),
+        scissor,
+        PdfBlendMode::Normal,
+        1,
+        PrimitiveInstance::pack_straight_rgba8(30, 120, 230, 210),
+        false,
+        0.85,
+        0.0,
+        false,
+    );
+    page.emit_group_pop(grp, 1, 0, PdfBlendMode::Luminosity, 0.9, false, false);
+
+    let snap = atlas.snapshot();
+    let (rgba_fb, _) = renderer.render_page_rgba(&page, &snap).unwrap();
+
+    let bgra_tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test_bgra_surface"),
+        size: wgpu::Extent3d {
+            width: 128,
+            height: 128,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let st = renderer
+        .render_page_to_surface_texture(&page, &snap, &bgra_tex, wgpu::TextureFormat::Bgra8Unorm)
+        .unwrap();
+    assert!(st.compute_resolve_dispatches >= 1);
+    assert!(!renderer.is_faulted());
+
+    // Read back Bgra8Unorm texture and verify channel-swizzled equality with render_page_rgba
+    let padded_bpr = 128u32 * 4;
+    let staging = renderer.device().create_buffer(&wgpu::BufferDescriptor {
+        label: Some("test_bgra_readback"),
+        size: (padded_bpr * 128) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = renderer
+        .device()
+        .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("test_bgra_copy"),
+        });
+    enc.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &bgra_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &staging,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_bpr),
+                rows_per_image: Some(128),
+            },
+        },
+        wgpu::Extent3d {
+            width: 128,
+            height: 128,
+            depth_or_array_layers: 1,
+        },
+    );
+    renderer.queue().submit([enc.finish()]);
+    let slice = staging.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+    rx.recv().unwrap().unwrap();
+
+    let bgra = slice.get_mapped_range().unwrap();
+    let rgba = rgba_fb.as_slice();
+    let mut max_diff = 0u8;
+    for (b_px, r_px) in bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks::<4>().0.iter())
+    {
+        // BGRA [b, g, r, a] must match RGBA [r, g, b, a]
+        max_diff = max_diff
+            .max(b_px[2].abs_diff(r_px[0]))
+            .max(b_px[1].abs_diff(r_px[1]))
+            .max(b_px[0].abs_diff(r_px[2]))
+            .max(b_px[3].abs_diff(r_px[3]));
+    }
+    drop(bgra);
+    staging.unmap();
+    assert!(
+        max_diff <= 1,
+        "BGRA compute-resolve blit diverged from RGBA reference: max_diff={max_diff}"
+    );
+}

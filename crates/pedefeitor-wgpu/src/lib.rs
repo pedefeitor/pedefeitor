@@ -21,6 +21,7 @@ pub mod shader;
 pub mod metal_zerocopy;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use half::f16;
@@ -33,7 +34,7 @@ use pedefeitor_core::{
 use pedefeitor_glyph::SlugAtlasSnapshot;
 use pedefeitor_transduce::{TransducedImage, TransducedPage};
 
-use crate::shader::{INSTANCED_ANALYTICAL_WGSL, generate_scissored_resolve_wgsl};
+use crate::shader::{BLIT_RGBA_WGSL, INSTANCED_ANALYTICAL_WGSL, generate_scissored_resolve_wgsl};
 
 /// Telemetry returned by each `WgpuAnalyticalRenderer` render call (including native
 /// `wgpu::QuerySet` hardware GPU timestamps when `TIMESTAMP_QUERY` is supported).
@@ -76,6 +77,8 @@ pub struct WgpuAnalyticalRenderer {
     adapter_name: String,
     adapter_backend: wgpu::Backend,
     shader_f16: bool,
+    max_texture_dimension_2d: u32,
+    gpu_faulted: Arc<AtomicBool>,
     timestamp_query: bool,
     timestamp_inside_encoders: bool,
 
@@ -87,6 +90,9 @@ pub struct WgpuAnalyticalRenderer {
 
     resolve_bgl: wgpu::BindGroupLayout,
     resolve_pipeline: wgpu::ComputePipeline,
+
+    blit_bgl: wgpu::BindGroupLayout,
+    blit_bgra_pipeline: wgpu::RenderPipeline,
 
     linear_sampler: wgpu::Sampler,
     white_clip_view: wgpu::TextureView,
@@ -166,7 +172,24 @@ impl WgpuAnalyticalRenderer {
             .await
             .map_err(|e| PdfError::Gpu(format!("request_device failed: {e}")))?;
 
+        let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
+        let gpu_faulted = Arc::new(AtomicBool::new(false));
+        {
+            let fault_err = Arc::clone(&gpu_faulted);
+            device.on_uncaptured_error(Arc::new(move |_err| {
+                fault_err.store(true, Ordering::Release);
+            }));
+            let fault_lost = Arc::clone(&gpu_faulted);
+            device.set_device_lost_callback(move |reason, _msg| {
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    fault_lost.store(true, Ordering::Release);
+                }
+            });
+        }
+
+        #[allow(clippy::arc_with_non_send_sync)]
         let device = Arc::new(device);
+        #[allow(clippy::arc_with_non_send_sync)]
         let queue = Arc::new(queue);
 
         let render_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -378,6 +401,57 @@ impl WgpuAnalyticalRenderer {
             cache: None,
         });
 
+        let blit_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("pedefeitor_blit_rgba_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(BLIT_RGBA_WGSL.into()),
+        });
+        let blit_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("pedefeitor_v2_blit_bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let blit_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("pedefeitor_v2_blit_pl"),
+            bind_group_layouts: &[Some(&blit_bgl)],
+            immediate_size: 0,
+        });
+        let blit_bgra_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pedefeitor_v2_blit_rgba_to_bgra"),
+            layout: Some(&blit_pl),
+            vertex: wgpu::VertexState {
+                module: &blit_sm,
+                entry_point: Some("vs_blit"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_sm,
+                entry_point: Some("fs_blit"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Bgra8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
         let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("pedefeitor_v2_linear_sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -411,6 +485,8 @@ impl WgpuAnalyticalRenderer {
             adapter_name: info.name,
             adapter_backend: info.backend,
             shader_f16,
+            max_texture_dimension_2d,
+            gpu_faulted,
             timestamp_query,
             timestamp_inside_encoders,
             scene_bgl,
@@ -420,6 +496,8 @@ impl WgpuAnalyticalRenderer {
             clip_pipeline,
             resolve_bgl,
             resolve_pipeline,
+            blit_bgl,
+            blit_bgra_pipeline,
             linear_sampler,
             white_clip_view,
             dummy_rgba_view,
@@ -451,6 +529,18 @@ impl WgpuAnalyticalRenderer {
     #[inline]
     pub fn uses_shader_f16(&self) -> bool {
         self.shader_f16
+    }
+
+    #[inline]
+    pub fn max_texture_dimension_2d(&self) -> u32 {
+        self.max_texture_dimension_2d
+    }
+
+    /// Returns `true` if the underlying `wgpu::Device` reported an uncaptured validation/OOM error
+    /// or was unexpectedly lost, signalling callers (e.g. `pedefeitor-wasm`) to fall back to CPU.
+    #[inline]
+    pub fn is_faulted(&self) -> bool {
+        self.gpu_faulted.load(Ordering::Acquire)
     }
 
     /// Encode all hybrid instanced render passes + scissored compute resolves for `page`
@@ -1103,10 +1193,17 @@ impl WgpuAnalyticalRenderer {
         let w = (page.viewport.viewport_size_px[0].round() as u32).max(1);
         let h = (page.viewport.viewport_size_px[1].round() as u32).max(1);
 
-        let needs_rgba_backing = surface_format != wgpu::TextureFormat::Rgba8Unorm
-            || page.has_non_separable_blend
+        let needs_compute_resolve = page.has_non_separable_blend
             || page.max_concurrent_group_depth > 0
-            || page.has_smask;
+            || page.has_smask
+            || page
+                .instances
+                .as_slice()
+                .iter()
+                .any(|inst| !inst.blend_mode().is_wgpu_hw_blend());
+        let needs_rgba_backing = needs_compute_resolve
+            || (surface_format != wgpu::TextureFormat::Rgba8Unorm
+                && surface_format != wgpu::TextureFormat::Bgra8Unorm);
 
         let mut encoder = self
             .device
@@ -1126,7 +1223,7 @@ impl WgpuAnalyticalRenderer {
             )
         } else {
             // Render into an internal `Rgba8Unorm` texture supporting STORAGE_BINDING + COPY_SRC,
-            // then copy directly to `surface_tex` on GPU (0 host/JS readback!).
+            // then copy or fullscreen-blit directly to `surface_tex` on GPU (0 host/JS readback!).
             let internal = self.create_rgba_layer_texture(w, h, "pedefeitor_v2_surface_backing");
             let st = self.encode_page_into_texture(
                 &mut encoder,
@@ -1159,31 +1256,38 @@ impl WgpuAnalyticalRenderer {
                         depth_or_array_layers: 1,
                     },
                 );
+            } else if surface_format == wgpu::TextureFormat::Bgra8Unorm {
+                let internal_view = internal.create_view(&Default::default());
+                let surface_view = surface_tex.create_view(&Default::default());
+                let blit_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("pedefeitor_v2_blit_bg"),
+                    layout: &self.blit_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&internal_view),
+                    }],
+                });
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pedefeitor_v2_blit_rgba_to_bgra_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &surface_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.blit_bgra_pipeline);
+                pass.set_bind_group(0, &blit_bg, &[]);
+                pass.draw(0..3, 0..1);
             } else {
-                // Blit `Rgba8Unorm` -> `Bgra8Unorm` via a 1-instance full-viewport textured quad!
-                let mut blit_page = TransducedPage::new(w, h);
-                let _ = (copy_w, copy_h);
-                blit_page.viewport = page.viewport;
-                let _ = surface_format;
-                // Fallback direct encode into Bgra8Unorm when no compute resolve was needed
-                if st.compute_resolve_dispatches == 0 {
-                    let mut direct_enc =
-                        self.device
-                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                                label: Some("pedefeitor_v2_bgra_direct"),
-                            });
-                    let dst_st = self.encode_page_into_texture(
-                        &mut direct_enc,
-                        page,
-                        atlas,
-                        surface_tex,
-                        surface_format,
-                        w,
-                        h,
-                    );
-                    self.queue.submit([direct_enc.finish()]);
-                    return Ok(dst_st);
-                }
+                return Err(PdfError::Gpu(format!(
+                    "unsupported WebGPU surface format: {surface_format:?}"
+                )));
             }
             st
         };

@@ -838,3 +838,26 @@ fn cs_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {{
 "#
     )
 }
+
+/// Fullscreen 1:1 texel blit shader (`Rgba8Unorm` backing texture -> `Bgra8Unorm` swapchain).
+///
+/// Uses `textureLoad` directly from `@builtin(position)` so channel swizzling executes in hardware
+/// with zero filtering blur and zero host readback.
+pub const BLIT_RGBA_WGSL: &str = r#"
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+
+@vertex
+fn vs_blit(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_blit(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = textureDimensions(src_tex, 0);
+    let max_coord = vec2<i32>(max(i32(dims.x) - 1, 0), max(i32(dims.y) - 1, 0));
+    let coord = clamp(vec2<i32>(pos.xy), vec2<i32>(0, 0), max_coord);
+    return textureLoad(src_tex, coord, 0);
+}
+"#;
