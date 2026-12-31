@@ -139,6 +139,9 @@ mod tests {
         let slab = pedefeitor_core::PageAlignedSlab::<u8>::zeroed(65_536);
         let n =
             prefetch_stream_extents(slab.as_page_aligned_bytes(), &[(100, 2048), (40_000, 512)]);
+        #[cfg(all(unix, not(target_arch = "wasm32")))]
         assert_eq!(n, 1);
+        #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
+        assert_eq!(n, 0);
     }
 }
