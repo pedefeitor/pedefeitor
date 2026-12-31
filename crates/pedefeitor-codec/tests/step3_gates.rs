@@ -17,10 +17,17 @@ use zune_jpeg::JpegScale;
 
 struct CountingAlloc;
 
-/// Thread ID (raw `pthread_self()` on Unix) of the thread currently being audited for zero allocs.
-/// Isolates allocation counting from sibling test threads running concurrently in `cargo test`!
+/// Thread ID (`pthread_self()` on Unix, `GetCurrentThreadId()` on Windows) of the thread
+/// currently being audited for zero allocs. Isolates allocation counting from sibling test
+/// threads running concurrently in `cargo test`!
 static TRACKED_TID: AtomicUsize = AtomicUsize::new(0);
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
 
 #[inline]
 fn current_tid() -> usize {
@@ -28,7 +35,11 @@ fn current_tid() -> usize {
     {
         unsafe { libc::pthread_self() as usize }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        unsafe { GetCurrentThreadId() as usize }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         1
     }
