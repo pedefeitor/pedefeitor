@@ -36,7 +36,7 @@ flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] 
 brotli = "9.1"
 zune-jpeg = "0.5.17"
 half = { version = "2.7.1", features = ["bytemuck", "use-intrinsics"] }
-moxcms = "0.8.2"
+moxcms = "0.9.3"
 skrifa = { version = "0.50.0", features = ["std", "type1", "agl"] }
 read-fonts = { version = "0.47.0", features = ["std", "type1", "agl"] }
 kurbo = "0.13.2"
