@@ -1,4 +1,6 @@
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use pedefeitor_parse::{StructuralIndex, scan_obj_headers_simd};
 
 fn build_synthetic_pdf_stream(target_bytes: usize) -> Vec<u8> {

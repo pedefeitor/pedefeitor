@@ -4,9 +4,10 @@
 //! 3. Scanned JPEG reduced-IDCT decode (`22060_A1_01_Plans.pdf` @ 150 DPI)
 //! 4. 120 Hz live interactive viewport zoom (`100% -> 800%` uniform update, zero re-transduction!)
 
+use std::hint::black_box;
 use std::path::PathBuf;
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use pedefeitor_core::{PdfBuffer, RenderLimits};
 use pedefeitor_glyph::BandCurveAtlas;
 use pedefeitor_parse::PdfDocument;
