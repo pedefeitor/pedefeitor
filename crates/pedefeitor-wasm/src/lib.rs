@@ -766,14 +766,11 @@ pub mod webgpu_canvas {
                 };
             };
 
-            let mut surface_usage =
+            // `render_page_to_surface_texture` uses an internal `Rgba8Unorm` backing texture for
+            // compute resolves, so the swapchain only ever needs `RENDER_ATTACHMENT | COPY_DST`
+            // (avoiding `bgra8unorm-storage` rejections on Apple/WebKit and Chromium).
+            let surface_usage =
                 wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST;
-            if surf_caps
-                .usages
-                .contains(wgpu::TextureUsages::STORAGE_BINDING)
-            {
-                surface_usage |= wgpu::TextureUsages::STORAGE_BINDING;
-            }
             let alpha_mode = surf_caps
                 .alpha_modes
                 .first()

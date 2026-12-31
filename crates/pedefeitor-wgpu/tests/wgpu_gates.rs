@@ -538,3 +538,21 @@ fn bgra_surface_blit_with_compute_resolve_matches_rgba() {
         "BGRA compute-resolve blit diverged from RGBA reference: max_diff={max_diff}"
     );
 }
+
+#[test]
+fn wgsl_shaders_avoid_implicit_derivative_uniformity_hazards() {
+    let shaders = [
+        pedefeitor_wgpu::shader::INSTANCED_ANALYTICAL_WGSL.to_string(),
+        pedefeitor_wgpu::shader::generate_scissored_resolve_wgsl(false),
+        pedefeitor_wgpu::shader::generate_scissored_resolve_wgsl(true),
+        pedefeitor_wgpu::shader::BLIT_RGBA_WGSL.to_string(),
+    ];
+    for (idx, src) in shaders.iter().enumerate() {
+        for forbidden in ["textureSample(", "dpdx(", "dpdy(", "fwidth("] {
+            assert!(
+                !src.contains(forbidden),
+                "WGSL shader #{idx} contains `{forbidden}` which triggers strict browser WebGPU uniformity errors in non-uniform control flow"
+            );
+        }
+    }
+}

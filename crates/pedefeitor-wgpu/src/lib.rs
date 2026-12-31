@@ -192,6 +192,8 @@ impl WgpuAnalyticalRenderer {
         #[allow(clippy::arc_with_non_send_sync)]
         let queue = Arc::new(queue);
 
+        let val_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
         let render_sm = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pedefeitor_instanced_analytical_wgsl"),
             source: wgpu::ShaderSource::Wgsl(INSTANCED_ANALYTICAL_WGSL.into()),
@@ -478,6 +480,12 @@ impl WgpuAnalyticalRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        if let Some(err) = val_scope.pop().await {
+            return Err(PdfError::Gpu(format!(
+                "WebGPU shader/pipeline validation failed: {err}"
+            )));
+        }
 
         Ok(Self {
             device,

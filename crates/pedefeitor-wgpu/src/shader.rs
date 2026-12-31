@@ -586,9 +586,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let u = lx;
         let v = 1.0 - ly;
         let edge_cov = eval_sdf_rect(page_px, vp.zoom_pan.xy, tr, 0.0, false);
-        let uv_clamped = clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0));
-        // Always execute textureSample outside non-uniform control flow for WebGPU uniformity!
-        let rgba_sample = textureSample(img_rgba_tex, img_sampler, uv_clamped);
         if (edge_cov > 0.0) {
             let rec = paints[inst.paint_or_color];
             if ((flags & FLAG_ONE_BPP_BITPLANE) != 0u) {
@@ -636,6 +633,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     src = vec4<f32>(luma * a, luma * a, luma * a, a);
                 }
             } else {
+                // Explicit LOD 0.0: `img_rgba_tex` is single-mip and `textureSampleLevel` is valid
+                // inside non-uniform control flow under strict browser WebGPU (Dawn/Tint & WebKit).
+                let uv_clamped = clamp(vec2<f32>(u, v), vec2<f32>(0.0), vec2<f32>(1.0));
+                let rgba_sample = textureSampleLevel(img_rgba_tex, img_sampler, uv_clamped, 0.0);
                 src = rgba_sample * (opacity * edge_cov);
             }
         }
