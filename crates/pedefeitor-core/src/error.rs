@@ -18,6 +18,8 @@ pub enum PdfError {
     RecursionLimit(&'static str),
     /// Stream decompression or predictor failure.
     Codec { filter: &'static str, msg: String },
+    /// Disallowed filter (such as an image codec) on a syntax container (`/ObjStm` or `/XRef`).
+    InvalidObjectStreamFilter(&'static str),
     /// Encrypted PDF not yet unlocked or unsupported encryption.
     Encrypted(&'static str),
     /// Unsupported PDF feature.
@@ -46,6 +48,9 @@ impl fmt::Display for PdfError {
             }
             Self::RecursionLimit(ctx) => write!(f, "recursion or cycle limit exceeded in {ctx}"),
             Self::Codec { filter, msg } => write!(f, "codec error in {filter}: {msg}"),
+            Self::InvalidObjectStreamFilter(filter) => {
+                write!(f, "disallowed filter on object/xref stream: {filter}")
+            }
             Self::Encrypted(msg) => write!(f, "encrypted PDF: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported PDF feature: {msg}"),
             Self::Font(msg) => write!(f, "font error: {msg}"),

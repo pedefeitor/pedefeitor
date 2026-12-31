@@ -5,9 +5,12 @@
 pub mod ccitt;
 pub mod dag;
 pub mod filters;
+pub mod jbig2;
+pub mod jpx;
 #[cfg(target_os = "macos")]
 pub mod macos_media;
 pub mod media;
+pub(crate) mod mq_coder;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod parallel_deflate;
 pub mod predictor;
@@ -30,7 +33,8 @@ pub use filters::{
 #[cfg(target_os = "macos")]
 pub use macos_media::{
     APPLE_JPEG_IOSURFACE_MIN_PIXELS, AppleIoSurfaceImage, AppleJpegAsyncHandle,
-    decode_jpeg_iosurface_async, decode_jpeg_to_iosurface,
+    decode_jpeg_iosurface_async, decode_jpeg_to_iosurface, decode_jpx_iosurface_async,
+    decode_jpx_to_iosurface,
 };
 pub use media::{
     BilevelBitplane, BilevelSource, DecodedJpegSlab, Jbig2SegmentMeta, convert_cmyk_to_rgba8,

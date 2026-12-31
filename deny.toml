@@ -44,6 +44,15 @@ deny = [
   { crate = "ttf-parser", reason = "Prohibited (RUSTSEC-2026-0192); use skrifa + read-fonts" },
   { crate = "libz-sys", reason = "Zero C/C++ -sys dependency policy; use flate2 with zlib-rs" },
   { crate = "openssl-sys", reason = "Zero C/C++ -sys dependency policy" },
+  { crate = "hayro", reason = "Replaced by native zero-copy pedefeitor pipeline" },
+  { crate = "hayro-syntax", reason = "Replaced by pedefeitor-parse" },
+  { crate = "hayro-interpret", reason = "Replaced by pedefeitor-transduce" },
+  { crate = "hayro-font", reason = "Replaced by skrifa + read-fonts in pedefeitor-glyph" },
+  { crate = "hayro-cmap", reason = "Replaced by native CMap LUTs in pedefeitor-glyph" },
+  { crate = "hayro-postscript", reason = "Replaced by native Type 4 compiler in pedefeitor-transduce" },
+  { crate = "hayro-ccitt", reason = "Replaced by native ccitt decoder in pedefeitor-codec" },
+  { crate = "hayro-jbig2", reason = "Replaced by native DAG-parallel jbig2 decoder in pedefeitor-codec" },
+  { crate = "hayro-jpeg2000", reason = "Replaced by native resolution-aware jpx decoder in pedefeitor-codec" },
 ]
 
 [sources]

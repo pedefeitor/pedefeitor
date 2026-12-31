@@ -12,7 +12,8 @@ use core::ffi::c_void;
 use std::ptr::NonNull;
 
 use objc2_core_foundation::{
-    CFData, CFDictionary, CFNumber, CFRetained, CFString, CGPoint, CGRect, CGSize,
+    CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
+    CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGColorSpace, CGContext, CGImage, CGImageByteOrderInfo,
@@ -123,6 +124,141 @@ pub fn decode_jpeg_to_iosurface(jpeg_bytes: &[u8]) -> Result<AppleIoSurfaceImage
         let base_ptr = surface.base_address();
         let cs = CGColorSpace::new_device_rgb();
         let bitmap_info = CGImageByteOrderInfo::Order32Little.0 | 2u32; // premultipliedFirst -> BGRA
+        if let Some(ctx) = CGBitmapContextCreate(
+            base_ptr.as_ptr(),
+            width as usize,
+            height as usize,
+            8,
+            bytes_per_row,
+            cs.as_deref(),
+            bitmap_info,
+        ) {
+            let rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: width as f64,
+                    height: height as f64,
+                },
+            };
+            CGContext::draw_image(Some(&ctx), rect, Some(&cg_img));
+        }
+        let _ = surface.unlock(
+            objc2_io_surface::IOSurfaceLockOptions::empty(),
+            core::ptr::null_mut(),
+        );
+    }
+
+    Ok(AppleIoSurfaceImage {
+        surface,
+        width,
+        height,
+        bytes_per_row,
+    })
+}
+
+/// Dispatch hardware-assisted macOS `ImageIO` (`CGImageSource` with `public.jpeg-2000` hint and
+/// optional `kCGImageSourceThumbnailMaxPixelSize`) JP2/JPX decode asynchronously on Apple Silicon's
+/// Icestorm E-core pool (`QOS_CLASS_UTILITY`) directly into a zero-copy `IOSurfaceRef`.
+pub fn decode_jpx_iosurface_async(
+    jpx_bytes: Vec<u8>,
+    max_pixel_size: Option<u32>,
+) -> AppleJpegAsyncHandle {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    pedefeitor_core::pools::e_core_pool().spawn(move || {
+        let _ = tx.send(decode_jpx_to_iosurface(&jpx_bytes, max_pixel_size));
+    });
+    AppleJpegAsyncHandle { rx }
+}
+
+/// Synchronously decode JP2/JPX bytes via macOS `ImageIO` (`public.jpeg-2000`) into a page-aligned
+/// `IOSurface` (`BGRA8`) for zero-copy Metal binding, optionally using thumbnail sub-resolution
+/// decoding (`kCGImageSourceThumbnailMaxPixelSize`).
+pub fn decode_jpx_to_iosurface(
+    jpx_bytes: &[u8],
+    max_pixel_size: Option<u32>,
+) -> Result<AppleIoSurfaceImage> {
+    let cf_data = CFData::from_bytes(jpx_bytes);
+    let k_type_hint = CFString::from_static_str("kCGImageSourceTypeIdentifierHint");
+    let v_jp2 = CFString::from_static_str("public.jpeg-2000");
+    let src_keys: [&CFString; 1] = [&k_type_hint];
+    let src_vals: [&CFString; 1] = [&v_jp2];
+    let src_opts = CFDictionary::from_slices(&src_keys, &src_vals);
+
+    let src = unsafe { CGImageSource::with_data(&cf_data, Some(src_opts.as_opaque())) }
+        .ok_or_else(|| PdfError::Codec {
+            filter: "JPXDecode",
+            msg: "CGImageSourceCreateWithData (public.jpeg-2000) failed".to_string(),
+        })?;
+
+    let cg_img: CFRetained<CGImage> = if let Some(max_px) = max_pixel_size
+        && max_px > 0
+    {
+        let k_create_always =
+            CFString::from_static_str("kCGImageSourceCreateThumbnailFromImageAlways");
+        let k_max_px = CFString::from_static_str("kCGImageSourceThumbnailMaxPixelSize");
+        let k_transform = CFString::from_static_str("kCGImageSourceCreateThumbnailWithTransform");
+        let v_true = CFBoolean::new(true);
+        let v_max = CFNumber::new_i32(max_px.min(i32::MAX as u32) as i32);
+        let keys: [&CFString; 3] = [&k_create_always, &k_max_px, &k_transform];
+        let vals: [&CFType; 3] = [v_true.as_ref(), v_max.as_ref(), v_true.as_ref()];
+        let thumb_opts = CFDictionary::from_slices(&keys, &vals);
+        unsafe { src.thumbnail_at_index(0, Some(thumb_opts.as_opaque())) }
+            .or_else(|| unsafe { src.image_at_index(0, None) })
+            .ok_or_else(|| PdfError::Codec {
+                filter: "JPXDecode",
+                msg: "CGImageSourceCreateThumbnailAtIndex (JP2) failed".to_string(),
+            })?
+    } else {
+        unsafe { src.image_at_index(0, None) }.ok_or_else(|| PdfError::Codec {
+            filter: "JPXDecode",
+            msg: "CGImageSourceCreateImageAtIndex (JP2) failed".to_string(),
+        })?
+    };
+
+    let width = CGImage::width(Some(&cg_img)) as u32;
+    let height = CGImage::height(Some(&cg_img)) as u32;
+    if width == 0 || height == 0 {
+        return Err(PdfError::Codec {
+            filter: "JPXDecode",
+            msg: "decoded JP2 image has zero dimension".to_string(),
+        });
+    }
+
+    let bytes_per_row = ((width as usize) * 4).next_multiple_of(64);
+    let alloc_size = (bytes_per_row * (height as usize)).next_multiple_of(DARWIN_VM_PAGE_SIZE);
+
+    let k_width = CFString::from_static_str("IOSurfaceWidth");
+    let k_height = CFString::from_static_str("IOSurfaceHeight");
+    let k_bpe = CFString::from_static_str("IOSurfaceBytesPerElement");
+    let k_bpr = CFString::from_static_str("IOSurfaceBytesPerRow");
+    let k_size = CFString::from_static_str("IOSurfaceAllocSize");
+    let k_fmt = CFString::from_static_str("IOSurfacePixelFormat");
+
+    let v_width = CFNumber::new_i32(width as i32);
+    let v_height = CFNumber::new_i32(height as i32);
+    let v_bpe = CFNumber::new_i32(4);
+    let v_bpr = CFNumber::new_i32(bytes_per_row as i32);
+    let v_size = CFNumber::new_i64(alloc_size as i64);
+    let v_fmt = CFNumber::new_i32(u32::from_be_bytes(*b"BGRA") as i32);
+
+    let keys: [&CFString; 6] = [&k_width, &k_height, &k_bpe, &k_bpr, &k_size, &k_fmt];
+    let vals: [&CFNumber; 6] = [&v_width, &v_height, &v_bpe, &v_bpr, &v_size, &v_fmt];
+    let props = CFDictionary::from_slices(&keys, &vals);
+
+    let surface =
+        unsafe { IOSurfaceRef::new(props.as_opaque()) }.ok_or_else(|| PdfError::Codec {
+            filter: "JPXDecode",
+            msg: "IOSurfaceCreate (JP2) failed".to_string(),
+        })?;
+
+    unsafe {
+        let _ = surface.lock(
+            objc2_io_surface::IOSurfaceLockOptions::empty(),
+            core::ptr::null_mut(),
+        );
+        let base_ptr = surface.base_address();
+        let cs = CGColorSpace::new_device_rgb();
+        let bitmap_info = CGImageByteOrderInfo::Order32Little.0 | 2u32;
         if let Some(ctx) = CGBitmapContextCreate(
             base_ptr.as_ptr(),
             width as usize,

@@ -785,6 +785,7 @@ impl<'a> PdfDocument<'a> {
 
         let (filters, parms) =
             extract_filters_and_parms(self, meta.dict, arena, objstm_cache, decompressor)?;
+        validate_syntax_container_filters(&filters)?;
         let raw = arena.resolve_stream(self.data, meta)?;
         const MAX_SINGLE_OBJSTM_BYTES: usize = 64 * 1024 * 1024;
         let max_stm = self.limits.max_stream_bytes.min(MAX_SINGLE_OBJSTM_BYTES);
@@ -2011,6 +2012,7 @@ fn parse_xref_stream(
         }
     }
 
+    validate_syntax_container_filters(&filters)?;
     let decoded = decompressor.decode_stream(&filters, &parms, raw, limits.max_stream_bytes)?;
 
     // Build /Index subsection pairs; defaults to [0, Size].
@@ -2253,4 +2255,100 @@ pub fn fuzz_parse(data: &[u8]) {
 #[allow(dead_code)]
 fn _check_val_tag_used(t: ValTag) -> u8 {
     t as u8
+}
+
+/// Enforce strict filter allowlist on PDF syntax container streams (`/ObjStm` and `/XRef`).
+///
+/// Permits only lossless byte/encoding filters (`FlateDecode`, `BrotliDecode`, `LZWDecode`,
+/// `ASCII85Decode`, `ASCIIHexDecode`, `RunLengthDecode`, plus standard abbreviations) and
+/// explicitly rejects image codecs (`JBIG2Decode`, `JPXDecode`, `DCTDecode`, `CCITTFaxDecode`)
+/// or unknown filters with [`PdfError::InvalidObjectStreamFilter`].
+pub fn validate_syntax_container_filters(filters: &[Atom]) -> Result<()> {
+    for &f in filters {
+        match f {
+            Atom::FLATE_DECODE
+            | Atom::FL
+            | Atom::BROTLI_DECODE
+            | Atom::LZW_DECODE
+            | Atom::LZW
+            | Atom::ASCII85_DECODE
+            | Atom::A85
+            | Atom::ASCII_HEX_DECODE
+            | Atom::AHX
+            | Atom::RUN_LENGTH_DECODE
+            | Atom::RL => {}
+            Atom::JBIG2_DECODE => return Err(PdfError::InvalidObjectStreamFilter("JBIG2Decode")),
+            Atom::JPX_DECODE => return Err(PdfError::InvalidObjectStreamFilter("JPXDecode")),
+            Atom::DCT_DECODE | Atom::DCT => {
+                return Err(PdfError::InvalidObjectStreamFilter("DCTDecode"));
+            }
+            Atom::CCITT_FAX_DECODE | Atom::CCF => {
+                return Err(PdfError::InvalidObjectStreamFilter("CCITTFaxDecode"));
+            }
+            _ => return Err(PdfError::InvalidObjectStreamFilter("unsupported_filter")),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod objstm_filter_tests {
+    use super::*;
+
+    #[test]
+    fn syntax_container_filter_allowlist_rejects_image_codecs() {
+        assert!(validate_syntax_container_filters(&[]).is_ok());
+        assert!(
+            validate_syntax_container_filters(&[
+                Atom::ASCII85_DECODE,
+                Atom::FLATE_DECODE,
+                Atom::BROTLI_DECODE,
+                Atom::LZW_DECODE,
+                Atom::ASCII_HEX_DECODE,
+                Atom::RUN_LENGTH_DECODE,
+            ])
+            .is_ok()
+        );
+        assert_eq!(
+            validate_syntax_container_filters(&[Atom::JBIG2_DECODE]),
+            Err(PdfError::InvalidObjectStreamFilter("JBIG2Decode"))
+        );
+        assert_eq!(
+            validate_syntax_container_filters(&[Atom::JPX_DECODE]),
+            Err(PdfError::InvalidObjectStreamFilter("JPXDecode"))
+        );
+        assert_eq!(
+            validate_syntax_container_filters(&[Atom::DCT_DECODE]),
+            Err(PdfError::InvalidObjectStreamFilter("DCTDecode"))
+        );
+        assert_eq!(
+            validate_syntax_container_filters(&[Atom::CCITT_FAX_DECODE]),
+            Err(PdfError::InvalidObjectStreamFilter("CCITTFaxDecode"))
+        );
+    }
+
+    #[test]
+    fn objstm_with_jbig2_filter_is_rejected() {
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.7\n");
+        let o1 = pdf.len();
+        pdf.extend_from_slice(
+            b"1 0 obj\n<< /Type /ObjStm /N 1 /First 4 /Filter /JBIG2Decode /Length 4 >>\nstream\n0000\nendstream\nendobj\n",
+        );
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 2\n0000000000 65535 f \n{o1:010} 00000 n \ntrailer\n<< /Size 2 >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let doc = PdfDocument::open(&pdf, RenderLimits::default()).unwrap();
+        let bump = Bump::new();
+        let mut arena = ParseArena::new(&bump);
+        let mut cache = ObjStmCache::new();
+        let err = doc
+            .unpack_obj_stm(1, &mut arena, &mut cache, &BasicFlateDecompressor)
+            .unwrap_err();
+        assert_eq!(err, PdfError::InvalidObjectStreamFilter("JBIG2Decode"));
+    }
 }

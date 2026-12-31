@@ -374,6 +374,12 @@ impl<'a> BitReader<'a> {
         }
     }
 
+    #[inline]
+    fn bytes_consumed(&self) -> usize {
+        self.byte_pos
+            .saturating_sub((self.bits_in_buf / 8) as usize)
+    }
+
     fn read_run(&mut self, is_white: bool) -> Option<usize> {
         let tbl = tables();
         let lut = if is_white { &tbl.white } else { &tbl.black };
@@ -589,6 +595,90 @@ pub fn decode_ccitt(input: &[u8], params: &CcittParams, max_bytes: usize) -> Res
     Ok(out)
 }
 
+/// Decode a JBIG2 MMR (ITU-T T.6 / T.88 Section 6.2.6) bitmap into packed 1-bpp MSB-first rows
+/// with JBIG2 internal polarity (`1 = black, 0 = white`), returning `(rows_data, bytes_consumed)`.
+///
+/// When `rows == 0`, decodes until the 24-bit T.6 `EOFB` (`0x001001`) marker or EOF, returning
+/// however many rows were decoded. Otherwise decodes exactly `rows` lines, optionally consumes a
+/// trailing 24-bit `EOFB` marker if immediately present, and aligns to the next byte boundary.
+pub(crate) fn decode_mmr_jbig2(
+    input: &[u8],
+    cols: usize,
+    rows: usize,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, usize, usize)> {
+    if cols == 0 || cols > 65_536 {
+        return Err(PdfError::Codec {
+            filter: "JBIG2Decode",
+            msg: "invalid MMR width".to_string(),
+        });
+    }
+    let row_bytes = cols.div_ceil(8);
+    let max_rows = if rows > 0 {
+        rows
+    } else {
+        (max_bytes / row_bytes).min(65_536)
+    };
+    let expected_bytes = row_bytes.saturating_mul(rows);
+    if rows > 0 && expected_bytes > max_bytes {
+        return Err(PdfError::LimitExceeded("max_stream_bytes"));
+    }
+
+    let mut out = Vec::with_capacity(
+        if rows > 0 {
+            expected_bytes
+        } else {
+            row_bytes.saturating_mul(64).min(max_bytes)
+        }
+        .min(4 * 1024 * 1024),
+    );
+
+    let mut br = BitReader::new(input);
+    let mut ref_line: Vec<usize> = vec![cols];
+    let mut cur_line: Vec<usize> = Vec::with_capacity(128);
+    let mut row_buf = vec![0u8; row_bytes];
+    let mut decoded_rows = 0usize;
+
+    for _ in 0..max_rows {
+        if rows == 0 && (br.is_eof() || br.peek(24) == 0x001001) {
+            break;
+        }
+        if br.is_eof() {
+            break;
+        }
+        cur_line.clear();
+        let ok = decode_2d_line(&mut br, cols, &ref_line, &mut cur_line);
+        if !ok && cur_line.is_empty() {
+            break;
+        }
+        if out.len().saturating_add(row_bytes) > max_bytes {
+            return Err(PdfError::LimitExceeded("max_stream_bytes"));
+        }
+        // JBIG2 internal polarity: white = 0, black = 1
+        render_changing_elements(&cur_line, cols, false, true, &mut row_buf);
+        out.extend_from_slice(&row_buf);
+        core::mem::swap(&mut ref_line, &mut cur_line);
+        decoded_rows += 1;
+    }
+
+    // Pad any truncated rows to requested height (non-strict PDF resilience)
+    while decoded_rows < rows {
+        if out.len().saturating_add(row_bytes) > max_bytes {
+            return Err(PdfError::LimitExceeded("max_stream_bytes"));
+        }
+        out.resize(out.len() + row_bytes, 0);
+        decoded_rows += 1;
+    }
+
+    // Per ITU-T T.88 6.2.6, consume optional trailing 24-bit EOFB (`0x001001`), then byte-align.
+    if br.peek(24) == 0x001001 {
+        br.consume(24);
+    }
+    br.align_byte();
+    let consumed = br.bytes_consumed().min(input.len());
+    Ok((out, decoded_rows, consumed))
+}
+
 fn decode_1d_line(br: &mut BitReader<'_>, cols: usize, out_changes: &mut Vec<usize>) -> bool {
     let mut x = 0usize;
     let mut is_white = true;
@@ -672,7 +762,9 @@ fn decode_2d_line(
                 return false;
             };
             let a2 = (a1 + r2).min(cols);
-            cur_line.push(a2);
+            if a1 < cols {
+                cur_line.push(a2);
+            }
             a0 = a2 as isize;
         } else if (p & 0b111_1000) == 0b000_1000 {
             // Pass mode: `0001`

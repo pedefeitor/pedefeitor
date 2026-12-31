@@ -16,8 +16,7 @@ fearless_simd_macros.workspace = true
 flate2.workspace = true
 brotli.workspace = true
 zune-jpeg.workspace = true
-hayro-jbig2.workspace = true
-hayro-jpeg2000.workspace = true
+moxcms.workspace = true
 xxhash-rust.workspace = true
 profiling.workspace = true
 tracy-client = { workspace = true, optional = true }

@@ -14,8 +14,7 @@ use zune_jpeg::{JpegDecoder, JpegScale};
 
 use crate::ccitt::{CcittParams, decode_ccitt};
 use crate::filters::{
-    decode_jbig2, decode_jpeg_with_transform, jpeg_has_raw_rgb_component_ids,
-    patch_jpeg_adobe_transform,
+    decode_jpeg_with_transform, jpeg_has_raw_rgb_component_ids, patch_jpeg_adobe_transform,
 };
 
 /// Reduced-IDCT JPEG decoded directly into `16 KiB`-aligned unified-memory `PageAlignedSlab<u8>`.
@@ -715,37 +714,17 @@ pub fn decode_bilevel_bitplane(
             width_hint,
             height_hint,
         } => {
-            // Analyze JBIG2 segment DAG: when independent non-referring symbol/region segments
-            // exist, pre-warm/hash or decode independent regions on `p_core_pool` before final
-            // composited 1-bpp page extraction via `hayro-jbig2`.
-            let _segs = parse_jbig2_segment_dag(data);
-            #[cfg(not(target_arch = "wasm32"))]
-            let _indep_count = if _segs.len() >= 4 {
-                pedefeitor_core::pools::install_p_cores(|| {
-                    use rayon::prelude::*;
-                    _segs
-                        .par_iter()
-                        .filter(|s| s.referred_to.is_empty() && s.data_len > 0)
-                        .map(|s| {
-                            let slice = &data[s.data_offset..s.data_offset + s.data_len];
-                            xxhash_rust::xxh3::xxh3_64(slice)
-                        })
-                        .count()
-                })
-            } else {
-                0
-            };
-
-            let raw = decode_jbig2(data, globals, max_bytes)?;
-            let width = width_hint.max(1);
+            let (dec_w, dec_h, slab) =
+                crate::jbig2::decode_jbig2_to_slab(data, globals, max_bytes)?;
+            let width = if dec_w > 0 { dec_w } else { width_hint.max(1) };
             let row_stride_bytes = width.div_ceil(8);
-            let height = if height_hint > 0 {
+            let height = if dec_h > 0 {
+                dec_h
+            } else if height_hint > 0 {
                 height_hint
             } else {
-                (raw.len() as u32) / row_stride_bytes.max(1)
+                (slab.len() as u32) / row_stride_bytes.max(1)
             };
-            let mut slab = PageAlignedSlab::<u8>::with_capacity(raw.len());
-            slab.extend_from_slice(&raw);
             Ok(BilevelBitplane {
                 width,
                 height,
