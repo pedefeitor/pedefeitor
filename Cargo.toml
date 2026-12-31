@@ -48,7 +48,7 @@ rayon = "1.10"
 bytemuck = { version = "1.20", features = ["derive"] }
 smallvec = "1.13"
 png = "0.18"
-criterion = "0.5"
+criterion = "0.8"
 wgpu = { version = "31.0.1", default-features = false, features = ["wgsl", "std", "metal", "vulkan", "dx12", "webgpu"] }
 wgpu-hal = { version = "31.0.1", default-features = false, features = ["metal"] }
 ash = { version = "0.38.0", default-features = false, features = ["loaded", "std"] }
