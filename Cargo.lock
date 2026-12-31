@@ -1287,7 +1287,7 @@ checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
 
 [[package]]
 name = "pedefeitor-cli"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "bumpalo",
  "criterion",
@@ -1312,7 +1312,7 @@ dependencies = [
 
 [[package]]
 name = "pedefeitor-codec"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "brotli",
  "bumpalo",
@@ -1338,7 +1338,7 @@ dependencies = [
 
 [[package]]
 name = "pedefeitor-core"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "bumpalo",
  "bytemuck",
@@ -1355,7 +1355,7 @@ dependencies = [
 
 [[package]]
 name = "pedefeitor-glyph"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "bumpalo",
  "bytemuck",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "pedefeitor-metal"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "bytemuck",
  "half",
@@ -1394,7 +1394,7 @@ dependencies = [
 
 [[package]]
 name = "pedefeitor-parse"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "bumpalo",
  "bytemuck",
@@ -1411,7 +1411,7 @@ dependencies = [
 
 [[package]]
 name = "pedefeitor-transduce"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "bumpalo",
  "bytemuck",
@@ -1435,7 +1435,7 @@ dependencies = [
 
 [[package]]
 name = "pedefeitor-vulkan"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "ash",
  "ash-window",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "pedefeitor-wasm"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "js-sys",
  "pedefeitor-core",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "pedefeitor-wgpu"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "bytemuck",
  "half",
@@ -2711,7 +2711,7 @@ checksum = "d6bbff5f0aada427a1e5a6da5f1f98158182f26556f345ac9e04d36d0ebed650"
 
 [[package]]
 name = "xtask"
-version = "0.1.0-rc.3"
+version = "0.1.0-rc.4"
 dependencies = [
  "pedefeitor-core",
  "png",

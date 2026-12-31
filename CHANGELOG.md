@@ -2,6 +2,19 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.0-rc.4](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.3...v0.1.0-rc.4) (2026-12-31)
+
+
+### Features
+
+* **codec:** replace hayro-jbig2 and hayro-jpeg2000 with native pure-Rust decoders ([a020401](https://github.com/pedefeitor/pedefeitor/commit/a020401d545e2e4d47c3cfc2d2689e7dee78bb7ed729f21a8a7de23ab7d5df47))
+
+
+### Bug Fixes
+
+* **codec:** isolate Windows thread ID in step3_gates zero-alloc harness ([aadc161](https://github.com/pedefeitor/pedefeitor/commit/aadc161d546091f3a44698ef55ea1d83e71c5671672abac99361524fb012a93b))
+* **engine:** harden codecs, streaming, color/shading, tiling, forms, and fonts ([59cac7a](https://github.com/pedefeitor/pedefeitor/commit/59cac7afdfdbb371c16d27c9424cb8232b7f43018087348d88fbb95a144b3cca))
+
 ## [0.1.0-rc.3](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.2...v0.1.0-rc.3) (2026-12-31)
 
 
