@@ -69,6 +69,163 @@ static CP949_LUT: &[u8; 126 * 190 * 2] = include_bytes!("cjk_tables/cp949_to_u16
 static ADOBE_CMAPS_ZLIB: &[u8] = include_bytes!("cjk_tables/adobe_cmaps.zlib");
 
 static ADOBE_CMAP_STORE: OnceLock<HashMap<String, Arc<Type0CMap>>> = OnceLock::new();
+static CID_TO_UNI_CACHE: [OnceLock<Vec<(u16, char)>>; 4] = [const { OnceLock::new() }; 4];
+
+/// Infer the Adobe CJK character collection from a predefined CMap name (ISO 32000-1 Table 118).
+pub fn infer_cjk_ordering_from_cmap_name(name: &[u8]) -> CjkOrdering {
+    let Ok(s) = core::str::from_utf8(name) else {
+        return CjkOrdering::None;
+    };
+    if s == "H"
+        || s == "V"
+        || s.starts_with("UniJIS")
+        || s.starts_with("78-")
+        || s.starts_with("83pv")
+        || s.starts_with("90ms")
+        || s.starts_with("90pv")
+        || s.starts_with("Add-")
+        || s.starts_with("Ext-")
+        || s.starts_with("NWP-")
+        || s.starts_with("RKSJ-")
+        || s.starts_with("EUC-")
+        || s.contains("RKSJ")
+        || s.contains("SJIS")
+    {
+        CjkOrdering::Japan1
+    } else if s.starts_with("UniGB")
+        || s.starts_with("GB-")
+        || s.starts_with("GBpc-")
+        || s.starts_with("GBK")
+        || s.starts_with("GBKp-")
+    {
+        CjkOrdering::Gb1
+    } else if s.starts_with("UniCNS")
+        || s.starts_with("B5")
+        || s.starts_with("ETen")
+        || s.starts_with("HKscs")
+        || s.starts_with("CNS-")
+    {
+        CjkOrdering::Cns1
+    } else if s.starts_with("UniKS") || s.starts_with("KSC") {
+        CjkOrdering::Korea1
+    } else {
+        CjkOrdering::None
+    }
+}
+
+/// Infer a CJK fallback ordering from a non-embedded CJK `/BaseFont` family name when
+/// `/CIDSystemInfo` reports `/Ordering (Identity)` (common in Windows PDF generators).
+pub fn infer_cjk_ordering_from_font_name(base_font: &str) -> CjkOrdering {
+    let stripped = base_font
+        .split_once('+')
+        .map_or(base_font, |(_, rest)| rest);
+    let low = stripped.to_ascii_lowercase();
+    if low.contains("gothic")
+        || low.contains("mincho")
+        || low.contains("meiryo")
+        || low.contains("hiragino")
+        || low.contains("kochi")
+        || low.contains("ryumin")
+        || low.contains("heisei")
+        || low.contains("kozmin")
+        || low.contains("kozgop")
+        || low.contains("ipag")
+        || low.contains("ipam")
+        || low.contains("osaka")
+    {
+        CjkOrdering::Japan1
+    } else if low.contains("mingliu")
+        || low.contains("dfkai")
+        || low.contains("biaukai")
+        || low.contains("songti")
+        || low.contains("lihei")
+    {
+        CjkOrdering::Cns1
+    } else if low.contains("simsun")
+        || low.contains("simhei")
+        || low.contains("nsimsun")
+        || low.contains("kaiti")
+        || low.contains("fangsong")
+        || low.contains("stsong")
+        || low.contains("stheiti")
+        || low.contains("pingfang")
+        || low.contains("yahei")
+    {
+        CjkOrdering::Gb1
+    } else if low.contains("batang")
+        || low.contains("gulim")
+        || low.contains("dotum")
+        || low.contains("gungsuh")
+        || low.contains("malgun")
+        || low.contains("myungjo")
+        || low.contains("sdgothic")
+    {
+        CjkOrdering::Korea1
+    } else {
+        CjkOrdering::None
+    }
+}
+
+/// Lazily build an exact `Adobe CID -> Unicode` table for `ordering` by inverting the compiled
+/// Adobe `UniJIS/GB/CNS/KS-UTF16-H` CMap in `ADOBE_CMAP_STORE`.
+pub fn adobe_cid_to_unicode(ordering: CjkOrdering) -> Option<&'static [(u16, char)]> {
+    let (idx, cmap_name): (usize, &[u8]) = match ordering {
+        CjkOrdering::Japan1 => (0, b"UniJIS-UTF16-H"),
+        CjkOrdering::Gb1 => (1, b"UniGB-UTF16-H"),
+        CjkOrdering::Cns1 => (2, b"UniCNS-UTF16-H"),
+        CjkOrdering::Korea1 => (3, b"UniKS-UTF16-H"),
+        CjkOrdering::None => return None,
+    };
+    let tbl = CID_TO_UNI_CACHE[idx].get_or_init(|| {
+        let Some(cm) = load_predefined_adobe_cmap(cmap_name) else {
+            return Vec::new();
+        };
+        let mut by_cid: Vec<u32> = Vec::new();
+        let mut cur: Option<&Type0CMap> = Some(&cm);
+        while let Some(c) = cur {
+            for &(bl, lo, hi, cid_start) in &c.cid_ranges {
+                let span = hi.saturating_sub(lo).min(65_535);
+                for off in 0..=span {
+                    let code = lo + off;
+                    let cid = cid_start.wrapping_add(off as u16) as usize;
+                    let ch_opt = if bl == 2 {
+                        char::from_u32(code)
+                    } else if bl == 4 {
+                        let u0 = (code >> 16) & 0xFFFF;
+                        let u1 = code & 0xFFFF;
+                        if (0xD800..=0xDBFF).contains(&u0) && (0xDC00..=0xDFFF).contains(&u1) {
+                            char::from_u32(0x10000 + ((u0 - 0xD800) << 10) + (u1 - 0xDC00))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ch) = ch_opt {
+                        if by_cid.len() <= cid {
+                            by_cid.resize(cid + 1, 0);
+                        }
+                        if by_cid[cid] == 0 {
+                            by_cid[cid] = ch as u32;
+                        }
+                    }
+                }
+            }
+            cur = c.parent.as_deref();
+        }
+        let mut pairs = Vec::new();
+        for (cid, &cp) in by_cid.iter().enumerate() {
+            if cp != 0
+                && cid <= u16::MAX as usize
+                && let Some(ch) = char::from_u32(cp)
+            {
+                pairs.push((cid as u16, ch));
+            }
+        }
+        pairs
+    });
+    (!tbl.is_empty()).then_some(tbl.as_slice())
+}
 
 fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u32> {
     let mut val = 0u32;
@@ -321,7 +478,7 @@ impl PredefinedCMap {
                 proportional,
             };
         }
-        if s == "EUC-H" || s == "EUC-V" || s == "H" || s == "V" {
+        if s == "EUC-H" || s == "EUC-V" {
             return Self::EucJp { vertical };
         }
         if s.starts_with("GBK") || s.starts_with("GB-") || s.starts_with("GBpc-") {

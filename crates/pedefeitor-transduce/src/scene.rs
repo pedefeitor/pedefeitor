@@ -219,7 +219,7 @@ impl TransducedImage {
     }
 }
 
-type MediaCacheMap = HashMap<(u32, u32, u32), (TransducedImage, bool)>;
+type MediaCacheMap = HashMap<(u32, u32, u32, u64), (TransducedImage, bool, bool)>;
 type FormBitmapKey = (u32, u16, u16, u64);
 type DocTilingCacheKey = (u32, [u8; 3], [i64; 6], u32);
 
@@ -248,9 +248,10 @@ pub struct DocumentMediaCache {
     form_bitmaps_bytes: RwLock<usize>,
     form_bitmap_stats: RwLock<HashMap<u32, (u32, u32)>>,
     form_normal_only: RwLock<HashMap<u32, bool>>,
+    form_has_hairline: RwLock<std::collections::HashSet<u32>>,
     pattern_avg_colors: RwLock<HashMap<(u32, u64), [u8; 4]>>,
     tiling_patterns: RwLock<HashMap<DocTilingCacheKey, TilingPatternData>>,
-    predecoded_images: RwLock<HashMap<u32, (u32, u32, TransducedImage)>>,
+    predecoded_images: RwLock<HashMap<u32, (u32, u32, TransducedImage, bool)>>,
     type3_glyphs: RwLock<HashMap<u32, Option<Type3CachedGlyph>>>,
     icc_profiles: RwLock<HashMap<u32, crate::color::ColorSpace>>,
     font_streams: RwLock<HashMap<u32, Arc<Vec<u8>>>>,
@@ -270,27 +271,41 @@ impl DocumentMediaCache {
         obj_id: u32,
         req_w_bucket: u32,
         req_h_bucket: u32,
-    ) -> Option<(TransducedImage, bool)> {
+        default_cs_sig: u64,
+    ) -> Option<(TransducedImage, bool, bool)> {
         self.inner
             .read()
             .unwrap()
-            .get(&(obj_id, req_w_bucket, req_h_bucket))
+            .get(&(obj_id, req_w_bucket, req_h_bucket, default_cs_sig))
             .cloned()
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn insert(
         &self,
         obj_id: u32,
         req_w_bucket: u32,
         req_h_bucket: u32,
+        default_cs_sig: u64,
         img: TransducedImage,
         is_one_bpp: bool,
+        has_own_smask: bool,
     ) {
-        self.inner
-            .write()
-            .unwrap()
-            .insert((obj_id, req_w_bucket, req_h_bucket), (img, is_one_bpp));
+        self.inner.write().unwrap().insert(
+            (obj_id, req_w_bucket, req_h_bucket, default_cs_sig),
+            (img, is_one_bpp, has_own_smask),
+        );
+    }
+
+    #[inline]
+    pub fn form_has_hairline(&self, form_id: u32) -> bool {
+        self.form_has_hairline.read().unwrap().contains(&form_id)
+    }
+
+    #[inline]
+    pub fn mark_form_has_hairline(&self, form_id: u32) {
+        self.form_has_hairline.write().unwrap().insert(form_id);
     }
 
     #[inline]
@@ -406,7 +421,7 @@ impl DocumentMediaCache {
     }
 
     #[inline]
-    pub fn get_predecoded_image(&self, obj_id: u32) -> Option<(u32, u32, TransducedImage)> {
+    pub fn get_predecoded_image(&self, obj_id: u32) -> Option<(u32, u32, TransducedImage, bool)> {
         self.predecoded_images.read().unwrap().get(&obj_id).cloned()
     }
 
@@ -417,10 +432,11 @@ impl DocumentMediaCache {
         coded_w: u32,
         coded_h: u32,
         img: TransducedImage,
+        has_own_smask: bool,
     ) {
         let mut map = self.predecoded_images.write().unwrap();
         if map.len() < 512 {
-            map.insert(obj_id, (coded_w, coded_h, img));
+            map.insert(obj_id, (coded_w, coded_h, img, has_own_smask));
         }
     }
 
@@ -1674,6 +1690,169 @@ impl TransducedPage {
         self.instance_extras
             .insert(inst_idx, InstanceExtra::GroupPush(gm_idx));
         Some((bbox_q12_4, gm_idx))
+    }
+
+    /// Retroactively wrap plain draw primitives starting at `start_idx` into a new transparency
+    /// group, inserting `GroupPush` at `start_idx` and re-assigning their group slot to `slot`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_group_push_before(
+        &mut self,
+        start_idx: usize,
+        dev_box: RectF32,
+        scissor: ScissorRect,
+        slot: u8,
+        parent_slot: u8,
+        isolated: bool,
+        knockout: bool,
+        alpha_is_shape: bool,
+        smask_idx: Option<u16>,
+        smask_luminosity: bool,
+    ) -> Option<([u16; 4], u32, usize)> {
+        let cur_len = self.instances.len();
+        if start_idx >= cur_len {
+            let (gbbox, gm_idx) = self.emit_group_push_with_meta(
+                dev_box,
+                scissor,
+                slot,
+                parent_slot,
+                isolated,
+                knockout,
+                alpha_is_shape,
+                smask_idx,
+                smask_luminosity,
+            )?;
+            return Some((gbbox, gm_idx, cur_len));
+        }
+        // Only retroactively wrap when all prior instances in the text object are plain draw
+        // primitives belonging to `parent_slot` (no nested groups or clip stack mutations).
+        let can_wrap = self.instances.as_slice()[start_idx..].iter().all(|inst| {
+            inst.slot() == parent_slot
+                && !matches!(
+                    inst.kind(),
+                    Some(
+                        PrimKind::ClipPush
+                            | PrimKind::ClipPop
+                            | PrimKind::GroupPush
+                            | PrimKind::GroupPop
+                    )
+                )
+        });
+        if !can_wrap {
+            let (gbbox, gm_idx) = self.emit_group_push_with_meta(
+                dev_box,
+                scissor,
+                slot,
+                parent_slot,
+                isolated,
+                knockout,
+                alpha_is_shape,
+                smask_idx,
+                smask_luminosity,
+            )?;
+            return Some((gbbox, gm_idx, cur_len));
+        }
+
+        let bbox_q12_4 = self.quantize_clipped_bbox(dev_box, scissor)?;
+        let mut flags = 0u8;
+        if isolated {
+            flags |= prim_flags::ISOLATED_GROUP;
+        }
+        if knockout {
+            flags |= prim_flags::KNOCKOUT_GROUP;
+        }
+        if smask_idx.is_some() {
+            flags |= prim_flags::HAS_SMASK;
+            self.has_smask = true;
+        }
+        if smask_luminosity {
+            flags |= prim_flags::SMASK_LUMINOSITY;
+        }
+        self.max_concurrent_group_depth = self.max_concurrent_group_depth.max(slot as u16);
+        let gm_idx = self.group_metas.len() as u32;
+        self.group_metas.push(GroupPushMeta {
+            isolated,
+            knockout,
+            alpha_is_shape,
+            smask_idx,
+        });
+        let push_inst = PrimitiveInstance {
+            bbox_q12_4,
+            kind_blend_meta: PrimitiveInstance::pack_meta(
+                PrimKind::GroupPush,
+                PdfBlendMode::Normal,
+                slot,
+                flags,
+            ),
+            inv_ctm_idx: 0,
+            payload_a: parent_slot as u32,
+            paint_or_color: 0,
+            aux_f16: PrimitiveInstance::pack_aux_f16(0.0, 1.0, 0.0, 0.0),
+        };
+        self.instances.push(push_inst);
+        let slice = self.instances.as_mut_slice();
+        slice[start_idx..].rotate_right(1);
+        for inst in &mut slice[start_idx + 1..] {
+            inst.set_slot(slot);
+        }
+        if !self.instance_smasks.is_empty() && start_idx < self.instance_smasks.len() {
+            self.instance_smasks.insert(start_idx, u16::MAX);
+        }
+        if !self.instance_extras.is_empty() {
+            let shifted: Vec<(u32, InstanceExtra)> = self
+                .instance_extras
+                .drain()
+                .map(|(k, v)| {
+                    if (k as usize) >= start_idx {
+                        (k + 1, v)
+                    } else {
+                        (k, v)
+                    }
+                })
+                .collect();
+            for (k, v) in shifted {
+                self.instance_extras.insert(k, v);
+            }
+        }
+        self.instance_extras
+            .insert(start_idx as u32, InstanceExtra::GroupPush(gm_idx));
+        Some((bbox_q12_4, gm_idx, start_idx))
+    }
+
+    /// Tighten a `GroupPush`'s bounding box to the exact union of its emitted child instances,
+    /// clamped to `max_bbox`, returning the tight `[u16; 4]` bbox for the matching `GroupPop`.
+    pub fn tighten_group_bbox(&mut self, push_inst_idx: usize, max_bbox: [u16; 4]) -> [u16; 4] {
+        let sl = self.instances.as_slice();
+        if push_inst_idx >= sl.len() {
+            return max_bbox;
+        }
+        let mut min_x0 = u16::MAX;
+        let mut min_y0 = u16::MAX;
+        let mut max_x1 = 0u16;
+        let mut max_y1 = 0u16;
+        for inst in &sl[push_inst_idx + 1..] {
+            let b = inst.bbox_q12_4;
+            if b[2] > b[0] && b[3] > b[1] {
+                min_x0 = min_x0.min(b[0]);
+                min_y0 = min_y0.min(b[1]);
+                max_x1 = max_x1.max(b[2]);
+                max_y1 = max_y1.max(b[3]);
+            }
+        }
+        let tight = if min_x0 < max_x1 && min_y0 < max_y1 {
+            let x0 = min_x0.max(max_bbox[0]);
+            let y0 = min_y0.max(max_bbox[1]);
+            let x1 = max_x1.min(max_bbox[2]);
+            let y1 = max_y1.min(max_bbox[3]);
+            if x1 > x0 && y1 > y0 {
+                [x0, y0, x1, y1]
+            } else {
+                [0, 0, 0, 0]
+            }
+        } else {
+            [0, 0, 0, 0]
+        };
+        self.instances.as_mut_slice()[push_inst_idx].bbox_q12_4 = tight;
+        tight
     }
 
     /// Emit `GroupPush` starting a PDF 1.4 isolated/knockout transparency group.

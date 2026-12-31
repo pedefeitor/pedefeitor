@@ -440,10 +440,11 @@ impl ColorSpace {
                 let idx = (comps.first().copied().unwrap_or(0.0).round() as i32)
                     .clamp(0, *hival as i32) as usize;
                 let nc = base.num_components();
+                let nc_clamped = nc.min(32);
                 let off = idx * nc;
                 if off + nc <= lookup.len() {
-                    let mut sub = [0.0f32; 4];
-                    for c in 0..nc.min(4) {
+                    let mut sub = [0.0f32; 32];
+                    for c in 0..nc_clamped {
                         let u = lookup[off + c] as f32 / 255.0;
                         sub[c] = match base.as_ref() {
                             ColorSpace::Lab { range, .. } => match c {
@@ -455,7 +456,7 @@ impl ColorSpace {
                             _ => u,
                         };
                     }
-                    base.to_srgb(&sub[..nc], max_ps_steps)
+                    base.to_srgb(&sub[..nc_clamped], max_ps_steps)
                 } else {
                     [0.0, 0.0, 0.0]
                 }

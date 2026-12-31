@@ -21,7 +21,25 @@ pub struct MeshVertex {
     pub c: [f32; 4],
 }
 
-/// Per-pixel color evaluator for Gouraud and Coons/Tensor-Product meshes (ISO 32000-1 §8.7.4.5.5).
+const MAX_WIDE_COMPS: usize = 32;
+
+/// Wide-component vertex used for multi-colorant (`> 4`, up to 32) `/DeviceN` meshes.
+#[derive(Copy, Clone, Debug)]
+struct WideMeshVertex {
+    x: f32,
+    y: f32,
+    c: [f32; MAX_WIDE_COMPS],
+}
+
+impl Default for WideMeshVertex {
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            c: [0.0; MAX_WIDE_COMPS],
+        }
+    }
+}
 pub enum MeshColorMap<'a> {
     /// Vertices already hold linear sRGB `[r, g, b]` (`DeviceRGB`/`DeviceGray` without `/Function`).
     DirectSrgb,
@@ -85,7 +103,7 @@ impl<'a> MeshColorMap<'a> {
             };
         }
         Self::General {
-            nc: nc.clamp(1, 4),
+            nc: nc.clamp(1, MAX_WIDE_COMPS),
             cs,
             funcs,
             max_ps_steps,
@@ -99,18 +117,24 @@ impl<'a> MeshColorMap<'a> {
 
     #[inline(always)]
     fn map_pixel(&self, comps: [f32; 4]) -> [u8; 3] {
+        self.map_pixel_slice(&comps)
+    }
+
+    #[inline(always)]
+    fn map_pixel_slice(&self, comps: &[f32]) -> [u8; 3] {
         match self {
             Self::DirectSrgb => [
-                (comps[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                (comps[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
-                (comps[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (comps.first().copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (comps.get(1).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
+                (comps.get(2).copied().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
             ],
             Self::Lut1D {
                 cmin,
                 inv_span,
                 lut,
             } => {
-                let u = ((comps[0] - *cmin) * *inv_span).clamp(0.0, 1.0);
+                let u =
+                    ((comps.first().copied().unwrap_or(0.0) - *cmin) * *inv_span).clamp(0.0, 1.0);
                 let idx = (u * (lut.len() - 1) as f32 + 0.5) as usize;
                 lut[idx.min(lut.len() - 1)]
             }
@@ -120,14 +144,15 @@ impl<'a> MeshColorMap<'a> {
                 funcs,
                 max_ps_steps,
             } => {
+                let n = (*nc).min(comps.len());
                 let rgb = if !funcs.is_empty() {
-                    let mut f_out: SmallVec<[f32; 8]> = SmallVec::new();
+                    let mut f_out: SmallVec<[f32; 32]> = SmallVec::new();
                     for f in *funcs {
-                        f_out.extend_from_slice(&f.eval(&comps[..*nc], *max_ps_steps));
+                        f_out.extend_from_slice(&f.eval(&comps[..n], *max_ps_steps));
                     }
                     cs.to_srgb(&f_out, *max_ps_steps)
                 } else {
-                    cs.to_srgb(&comps[..*nc], *max_ps_steps)
+                    cs.to_srgb(&comps[..n], *max_ps_steps)
                 };
                 [
                     (rgb[0].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
@@ -229,6 +254,26 @@ impl<'a> MeshBitReader<'a> {
         }
         Some(comps)
     }
+
+    fn read_vertex_comps_wide(
+        &mut self,
+        bpcomp: u32,
+        comp_max: f64,
+        decode: &[f32],
+        nc: usize,
+    ) -> Option<[f32; MAX_WIDE_COMPS]> {
+        let mut comps = [0.0f32; MAX_WIDE_COMPS];
+        for (c, slot) in comps.iter_mut().enumerate().take(nc) {
+            let ci = self.read_bits(bpcomp)?;
+            let cmin = decode.get(4 + 2 * c).copied().unwrap_or(0.0);
+            let cmax = decode.get(5 + 2 * c).copied().unwrap_or(1.0);
+            *slot = cmin + (ci as f64 / comp_max) as f32 * (cmax - cmin);
+        }
+        for _ in MAX_WIDE_COMPS..nc {
+            let _ = self.read_bits(bpcomp)?;
+        }
+        Some(comps)
+    }
 }
 
 /// Free-Form Gouraud-Shaded Triangle Mesh (ISO 32000-1 §8.7.4.5.5, ShadingType 4).
@@ -258,9 +303,11 @@ pub fn decode_gouraud_type4(
     let mut pending: SmallVec<[MeshVertex; 3]> = SmallVec::new();
 
     while br.bit_pos + (bpflag as usize) <= br.total_bits && tris.len() < 262_144 {
-        let Some(flag) = br.read_bits(bpflag) else {
+        let Some(raw_flag) = br.read_bits(bpflag) else {
             break;
         };
+        // ISO 32000-1 Table 82: only the least significant 2 bits of the edge flag are significant.
+        let flag = raw_flag & 3;
         let Some((dx, dy)) = br.read_point(bpc, coord_max, xmin, xmax, ymin, ymax, ctm) else {
             break;
         };
@@ -377,6 +424,21 @@ pub fn stream_rasterize_patch_mesh_type6_7(
     dest_box: RectF32,
     background_rgb: Option<[u8; 3]>,
 ) -> Option<(PageAlignedSlab<u8>, i32, i32, u32, u32)> {
+    if nc > 4 {
+        return stream_rasterize_wide_patch_mesh_type6_7(
+            raw,
+            is_type7,
+            bpc,
+            bpcomp,
+            bpflag,
+            decode,
+            nc,
+            color_map,
+            ctm,
+            dest_box,
+            background_rgb,
+        );
+    }
     let x0 = dest_box.x0.floor() as i32;
     let y0 = dest_box.y0.floor() as i32;
     let x1 = dest_box.x1.ceil() as i32;
@@ -420,9 +482,11 @@ pub fn stream_rasterize_patch_mesh_type6_7(
     const MAX_PATCHES: usize = 1_000_000;
     let mut patches = 0usize;
     while br.bit_pos + (bpflag as usize) <= br.total_bits && patches < MAX_PATCHES {
-        let Some(flag) = br.read_bits(bpflag) else {
+        let Some(raw_flag) = br.read_bits(bpflag) else {
             break;
         };
+        // ISO 32000-1 Table 84: only the least significant 2 bits of the edge flag are significant.
+        let flag = raw_flag & 3;
         let mut pts = [(0.0f32, 0.0f32); 16];
         let mut cols = [[0.0f32; 4]; 4];
 
@@ -873,6 +937,22 @@ pub fn stream_rasterize_gouraud_type5(
     background_rgb: Option<[u8; 3]>,
     max_stream_bytes: u64,
 ) -> Option<(PageAlignedSlab<u8>, i32, i32, u32, u32)> {
+    if nc > 4 {
+        return stream_rasterize_wide_gouraud_type5(
+            reader,
+            bpc,
+            bpcomp,
+            vertices_per_row,
+            decode,
+            nc,
+            color_map,
+            ctm,
+            dest_box,
+            scissor,
+            background_rgb,
+            max_stream_bytes,
+        );
+    }
     if !(2..=1_048_576).contains(&vertices_per_row) {
         return None;
     }
@@ -1009,6 +1089,697 @@ pub fn stream_rasterize_gouraud_type5(
             }
         }
         std::mem::swap(&mut prev_row, &mut cur_row);
+    }
+    Some((slab, x0, y0, cw, ch))
+}
+
+/// Exact pixel-center Gouraud triangle rasterizer for wide multi-component (`5..=32`) meshes.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn rasterize_wide_gouraud_tri_into(
+    v0: &WideMeshVertex,
+    v1: &WideMeshVertex,
+    v2: &WideMeshVertex,
+    nc: usize,
+    color_map: &MeshColorMap<'_>,
+    ox: f32,
+    oy: f32,
+    cw_i: i32,
+    ch_i: i32,
+    stride: usize,
+    rgba: &mut [u8],
+) {
+    let x0 = v0.x - ox;
+    let y0 = v0.y - oy;
+    let x1 = v1.x - ox;
+    let y1 = v1.y - oy;
+    let x2 = v2.x - ox;
+    let y2 = v2.y - oy;
+
+    let min_x = x0.min(x1).min(x2);
+    let max_x = x0.max(x1).max(x2);
+    let cx0 = (min_x - 0.5).ceil() as i32;
+    let cx1 = (max_x - 0.5).floor() as i32;
+    if cx0 > cx1 || cx1 < 0 || cx0 >= cw_i {
+        return;
+    }
+    let min_y = y0.min(y1).min(y2);
+    let max_y = y0.max(y1).max(y2);
+    let cy0 = (min_y - 0.5).ceil() as i32;
+    let cy1 = (max_y - 0.5).floor() as i32;
+    if cy0 > cy1 || cy1 < 0 || cy0 >= ch_i {
+        return;
+    }
+    let area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
+    if area.abs() < 1e-7 {
+        return;
+    }
+    let inv_area = 1.0 / area;
+    let x_lo = cx0.max(0);
+    let x_hi = cx1.min(cw_i - 1);
+    let y_lo = cy0.max(0);
+    let y_hi = cy1.min(ch_i - 1);
+    let nc_clamped = nc.clamp(1, MAX_WIDE_COMPS);
+    let mut comps = [0.0f32; MAX_WIDE_COMPS];
+
+    for py in y_lo..=y_hi {
+        let pyf = py as f32 + 0.5;
+        let row_off = (py as usize) * stride;
+        for px in x_lo..=x_hi {
+            let pxf = px as f32 + 0.5;
+            let w0 = ((x1 - pxf) * (y2 - pyf) - (x2 - pxf) * (y1 - pyf)) * inv_area;
+            if w0 < -1e-5 {
+                continue;
+            }
+            let w1 = ((x2 - pxf) * (y0 - pyf) - (x0 - pxf) * (y2 - pyf)) * inv_area;
+            if w1 < -1e-5 {
+                continue;
+            }
+            let w2 = 1.0 - w0 - w1;
+            if w2 < -1e-5 {
+                continue;
+            }
+            let bw0 = w0.clamp(0.0, 1.0);
+            let bw1 = w1.clamp(0.0, 1.0);
+            let bw2 = w2.clamp(0.0, 1.0);
+            for c in 0..nc_clamped {
+                comps[c] = bw0 * v0.c[c] + bw1 * v1.c[c] + bw2 * v2.c[c];
+            }
+            let [r8, g8, b8] = color_map.map_pixel_slice(&comps[..nc_clamped]);
+            let off = (row_off + px as usize) * 4;
+            rgba[off] = r8;
+            rgba[off + 1] = g8;
+            rgba[off + 2] = b8;
+            rgba[off + 3] = 255;
+        }
+    }
+}
+
+/// Wide-component (`5..=32`) Free-Form Gouraud-Shaded Triangle Mesh (ShadingType 4) rasterizer.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_wide_gouraud_type4(
+    raw: &[u8],
+    bpc: u32,
+    bpcomp: u32,
+    bpflag: u32,
+    decode: &[f32],
+    nc: usize,
+    color_map: &MeshColorMap<'_>,
+    ctm: Affine2D,
+    dest_box: RectF32,
+    background_rgb: Option<[u8; 3]>,
+) -> Option<(PageAlignedSlab<u8>, i32, i32, u32, u32)> {
+    let x0 = dest_box.x0.floor() as i32;
+    let y0 = dest_box.y0.floor() as i32;
+    let x1 = dest_box.x1.ceil() as i32;
+    let y1 = dest_box.y1.ceil() as i32;
+    let cw = (x1 - x0).max(0) as u32;
+    let ch = (y1 - y0).max(0) as u32;
+    if cw == 0 || ch == 0 || (cw as u64).saturating_mul(ch as u64) > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut slab = PageAlignedSlab::<u8>::zeroed((cw as usize) * (ch as usize) * 4);
+    if let Some([r, g, b]) = background_rgb {
+        for px in slab.as_mut_slice().as_chunks_mut::<4>().0 {
+            *px = [r, g, b, 255];
+        }
+    }
+    let mut br = MeshBitReader::new(raw);
+    let coord_max = ((1u64 << bpc) - 1).max(1) as f64;
+    let comp_max = ((1u64 << bpcomp) - 1).max(1) as f64;
+    let xmin = decode.first().copied().unwrap_or(0.0);
+    let xmax = decode.get(1).copied().unwrap_or(1.0);
+    let ymin = decode.get(2).copied().unwrap_or(0.0);
+    let ymax = decode.get(3).copied().unwrap_or(1.0);
+
+    let ox = x0 as f32;
+    let oy = y0 as f32;
+    let cw_i = cw as i32;
+    let ch_i = ch as i32;
+    let dst = slab.as_mut_slice();
+
+    let mut prev = [WideMeshVertex::default(); 3];
+    let mut have_prev = false;
+    let mut pending: SmallVec<[WideMeshVertex; 3]> = SmallVec::new();
+    let mut tris = 0usize;
+
+    while br.bit_pos + (bpflag as usize) <= br.total_bits && tris < 262_144 {
+        let Some(raw_flag) = br.read_bits(bpflag) else {
+            break;
+        };
+        let flag = raw_flag & 3;
+        let Some((dx, dy)) = br.read_point(bpc, coord_max, xmin, xmax, ymin, ymax, ctm) else {
+            break;
+        };
+        let Some(c) = br.read_vertex_comps_wide(bpcomp, comp_max, decode, nc) else {
+            break;
+        };
+        br.align_byte();
+        let v = WideMeshVertex { x: dx, y: dy, c };
+        match flag {
+            0 => {
+                pending.push(v);
+                if pending.len() == 3 {
+                    prev = [pending[0], pending[1], pending[2]];
+                    have_prev = true;
+                    rasterize_wide_gouraud_tri_into(
+                        &prev[0],
+                        &prev[1],
+                        &prev[2],
+                        nc,
+                        color_map,
+                        ox,
+                        oy,
+                        cw_i,
+                        ch_i,
+                        cw as usize,
+                        dst,
+                    );
+                    tris += 1;
+                    pending.clear();
+                }
+            }
+            1 if have_prev => {
+                pending.clear();
+                prev = [prev[1], prev[2], v];
+                rasterize_wide_gouraud_tri_into(
+                    &prev[0],
+                    &prev[1],
+                    &prev[2],
+                    nc,
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
+                tris += 1;
+            }
+            2 if have_prev => {
+                pending.clear();
+                prev = [prev[0], prev[2], v];
+                rasterize_wide_gouraud_tri_into(
+                    &prev[0],
+                    &prev[1],
+                    &prev[2],
+                    nc,
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
+                tris += 1;
+            }
+            _ => break,
+        }
+    }
+    if tris == 0 && background_rgb.is_none() {
+        return None;
+    }
+    Some((slab, x0, y0, cw, ch))
+}
+
+/// Wide-component (`5..=32`) Lattice-Form Gouraud-Shaded Triangle Mesh (ShadingType 5) rasterizer.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_wide_gouraud_type5(
+    raw: &[u8],
+    bpc: u32,
+    bpcomp: u32,
+    vertices_per_row: usize,
+    decode: &[f32],
+    nc: usize,
+    color_map: &MeshColorMap<'_>,
+    ctm: Affine2DF64,
+    dest_box: RectF32,
+    scissor: ScissorRect,
+    background_rgb: Option<[u8; 3]>,
+) -> Option<(PageAlignedSlab<u8>, i32, i32, u32, u32)> {
+    let mut rd = std::io::Cursor::new(raw);
+    stream_rasterize_wide_gouraud_type5(
+        &mut rd,
+        bpc,
+        bpcomp,
+        vertices_per_row,
+        decode,
+        nc,
+        color_map,
+        ctm,
+        dest_box,
+        scissor,
+        background_rgb,
+        raw.len() as u64,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_rasterize_wide_gouraud_type5(
+    reader: &mut dyn Read,
+    bpc: u32,
+    bpcomp: u32,
+    vertices_per_row: usize,
+    decode: &[f32],
+    nc: usize,
+    color_map: &MeshColorMap<'_>,
+    ctm: Affine2DF64,
+    dest_box: RectF32,
+    scissor: ScissorRect,
+    background_rgb: Option<[u8; 3]>,
+    max_stream_bytes: u64,
+) -> Option<(PageAlignedSlab<u8>, i32, i32, u32, u32)> {
+    if !(2..=65_536).contains(&vertices_per_row) {
+        return None;
+    }
+    let clip_box = dest_box.intersect(RectF32::new(
+        scissor.x0 as f32,
+        scissor.y0 as f32,
+        scissor.x1 as f32,
+        scissor.y1 as f32,
+    ));
+    let x0 = clip_box.x0.floor() as i32;
+    let y0 = clip_box.y0.floor() as i32;
+    let x1 = clip_box.x1.ceil() as i32;
+    let y1 = clip_box.y1.ceil() as i32;
+    let cw = (x1 - x0).max(0) as u32;
+    let ch = (y1 - y0).max(0) as u32;
+    if cw == 0 || ch == 0 || (cw as u64).saturating_mul(ch as u64) > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut slab = PageAlignedSlab::<u8>::zeroed((cw as usize) * (ch as usize) * 4);
+    if let Some([r, g, b]) = background_rgb {
+        for px in slab.as_mut_slice().as_chunks_mut::<4>().0 {
+            *px = [r, g, b, 255];
+        }
+    }
+    let coord_max = ((1u64 << bpc) - 1).max(1) as f64;
+    let comp_max = ((1u64 << bpcomp) - 1).max(1) as f64;
+    let xmin = decode.first().copied().unwrap_or(0.0) as f64;
+    let xmax = decode.get(1).copied().unwrap_or(1.0) as f64;
+    let ymin = decode.get(2).copied().unwrap_or(0.0) as f64;
+    let ymax = decode.get(3).copied().unwrap_or(1.0) as f64;
+    let x_scale = (xmax - xmin) / coord_max;
+    let y_scale = (ymax - ymin) / coord_max;
+
+    let nc_clamped = nc.clamp(1, MAX_WIDE_COMPS);
+    let mut c_mins = [0.0f32; MAX_WIDE_COMPS];
+    let mut c_scales = [1.0f32; MAX_WIDE_COMPS];
+    for c in 0..nc_clamped {
+        let cmin = decode.get(4 + 2 * c).copied().unwrap_or(0.0);
+        let cmax = decode.get(5 + 2 * c).copied().unwrap_or(1.0);
+        c_mins[c] = cmin;
+        c_scales[c] = ((cmax - cmin) as f64 / comp_max) as f32;
+    }
+
+    let mut br = StreamingBitReader::new(reader, max_stream_bytes);
+    let mut prev_row: Vec<WideMeshVertex> = Vec::with_capacity(vertices_per_row);
+    let mut cur_row: Vec<WideMeshVertex> = Vec::with_capacity(vertices_per_row);
+    let cw_i = cw as i32;
+    let ch_i = ch as i32;
+    let ox = x0 as f32;
+    let oy = y0 as f32;
+    let dst = slab.as_mut_slice();
+    let mut drew_any = background_rgb.is_some();
+
+    loop {
+        cur_row.clear();
+        for _ in 0..vertices_per_row {
+            let Some(xi) = br.read_bits(bpc) else {
+                break;
+            };
+            let Some(yi) = br.read_bits(bpc) else {
+                break;
+            };
+            let ux = xmin + (xi as f64) * x_scale;
+            let uy = ymin + (yi as f64) * y_scale;
+            let (dx, dy) = ctm.transform_point(ux, uy);
+
+            let mut comps = [0.0f32; MAX_WIDE_COMPS];
+            let mut ok = true;
+            for c in 0..nc {
+                let Some(ci) = br.read_bits(bpcomp) else {
+                    ok = false;
+                    break;
+                };
+                if c < MAX_WIDE_COMPS {
+                    comps[c] = c_mins[c] + ci as f32 * c_scales[c];
+                }
+            }
+            if !ok {
+                break;
+            }
+            br.align_byte();
+            cur_row.push(WideMeshVertex {
+                x: dx as f32,
+                y: dy as f32,
+                c: comps,
+            });
+        }
+        if cur_row.len() < vertices_per_row {
+            break;
+        }
+        if !prev_row.is_empty() {
+            drew_any = true;
+            for c in 0..(vertices_per_row - 1) {
+                rasterize_wide_gouraud_tri_into(
+                    &prev_row[c],
+                    &prev_row[c + 1],
+                    &cur_row[c],
+                    nc_clamped,
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
+                rasterize_wide_gouraud_tri_into(
+                    &prev_row[c + 1],
+                    &cur_row[c],
+                    &cur_row[c + 1],
+                    nc_clamped,
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
+            }
+        }
+        std::mem::swap(&mut prev_row, &mut cur_row);
+    }
+    if !drew_any {
+        return None;
+    }
+    Some((slab, x0, y0, cw, ch))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_rasterize_wide_patch_mesh_type6_7(
+    raw: &[u8],
+    is_type7: bool,
+    bpc: u32,
+    bpcomp: u32,
+    bpflag: u32,
+    decode: &[f32],
+    nc: usize,
+    color_map: &MeshColorMap<'_>,
+    ctm: Affine2D,
+    dest_box: RectF32,
+    background_rgb: Option<[u8; 3]>,
+) -> Option<(PageAlignedSlab<u8>, i32, i32, u32, u32)> {
+    let x0 = dest_box.x0.floor() as i32;
+    let y0 = dest_box.y0.floor() as i32;
+    let x1 = dest_box.x1.ceil() as i32;
+    let y1 = dest_box.y1.ceil() as i32;
+    let cw = (x1 - x0).max(0) as u32;
+    let ch = (y1 - y0).max(0) as u32;
+    if cw == 0 || ch == 0 || (cw as u64).saturating_mul(ch as u64) > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut slab = PageAlignedSlab::<u8>::zeroed((cw as usize) * (ch as usize) * 4);
+    if let Some([r, g, b]) = background_rgb {
+        for px in slab.as_mut_slice().as_chunks_mut::<4>().0 {
+            *px = [r, g, b, 255];
+        }
+    }
+    let mut br = MeshBitReader::new(raw);
+    let coord_max = ((1u64 << bpc) - 1).max(1) as f64;
+    let comp_max = ((1u64 << bpcomp) - 1).max(1) as f64;
+    let xmin = decode.first().copied().unwrap_or(0.0);
+    let xmax = decode.get(1).copied().unwrap_or(1.0);
+    let ymin = decode.get(2).copied().unwrap_or(0.0);
+    let ymax = decode.get(3).copied().unwrap_or(1.0);
+    let nc_clamped = nc.clamp(1, MAX_WIDE_COMPS);
+
+    let ox = x0 as f32;
+    let oy = y0 as f32;
+    let ox1 = ox + cw as f32;
+    let oy1 = oy + ch as f32;
+    let cw_i = cw as i32;
+    let ch_i = ch as i32;
+    let dst = slab.as_mut_slice();
+
+    let mut prev_pts = [(0.0f32, 0.0f32); 16];
+    let mut prev_cols = [[0.0f32; MAX_WIDE_COMPS]; 4];
+    let mut have_prev = false;
+    let mut drew_any = background_rgb.is_some();
+    let mut grid_v = vec![[WideMeshVertex::default(); 17]; 17];
+
+    const MAX_PATCHES: usize = 1_000_000;
+    let mut patches = 0usize;
+    while br.bit_pos + (bpflag as usize) <= br.total_bits && patches < MAX_PATCHES {
+        let Some(raw_flag) = br.read_bits(bpflag) else {
+            break;
+        };
+        let flag = raw_flag & 3;
+        let mut pts = [(0.0f32, 0.0f32); 16];
+        let mut cols = [[0.0f32; MAX_WIDE_COMPS]; 4];
+
+        let n_read_pts = if flag == 0 {
+            if is_type7 { 16 } else { 12 }
+        } else {
+            if !have_prev {
+                break;
+            }
+            if is_type7 { 12 } else { 8 }
+        };
+
+        if flag == 0 {
+            let mut ok = true;
+            for p in pts.iter_mut().take(n_read_pts) {
+                if let Some(pt) = br.read_point(bpc, coord_max, xmin, xmax, ymin, ymax, ctm) {
+                    *p = pt;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            for col in &mut cols {
+                if let Some(c) = br.read_vertex_comps_wide(bpcomp, comp_max, decode, nc) {
+                    *col = c;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        } else {
+            match flag {
+                1 => {
+                    pts[0] = prev_pts[3];
+                    pts[1] = prev_pts[4];
+                    pts[2] = prev_pts[5];
+                    pts[3] = prev_pts[6];
+                    cols[0] = prev_cols[1];
+                    cols[1] = prev_cols[2];
+                }
+                2 => {
+                    pts[0] = prev_pts[6];
+                    pts[1] = prev_pts[7];
+                    pts[2] = prev_pts[8];
+                    pts[3] = prev_pts[9];
+                    cols[0] = prev_cols[2];
+                    cols[1] = prev_cols[3];
+                }
+                3 => {
+                    pts[0] = prev_pts[9];
+                    pts[1] = prev_pts[10];
+                    pts[2] = prev_pts[11];
+                    pts[3] = prev_pts[0];
+                    cols[0] = prev_cols[3];
+                    cols[1] = prev_cols[0];
+                }
+                _ => break,
+            }
+            let mut ok = true;
+            for p in pts.iter_mut().skip(4).take(n_read_pts) {
+                if let Some(pt) = br.read_point(bpc, coord_max, xmin, xmax, ymin, ymax, ctm) {
+                    *p = pt;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            let Some(c2) = br.read_vertex_comps_wide(bpcomp, comp_max, decode, nc) else {
+                break;
+            };
+            let Some(c3) = br.read_vertex_comps_wide(bpcomp, comp_max, decode, nc) else {
+                break;
+            };
+            cols[2] = c2;
+            cols[3] = c3;
+        }
+        br.align_byte();
+
+        prev_pts = pts;
+        prev_cols = cols;
+        have_prev = true;
+        patches += 1;
+
+        let n_hull = if is_type7 { 16 } else { 12 };
+        let (mut pmin_x, mut pmin_y) = (f32::INFINITY, f32::INFINITY);
+        let (mut pmax_x, mut pmax_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for &(px, py) in &pts[..n_hull] {
+            pmin_x = pmin_x.min(px);
+            pmin_y = pmin_y.min(py);
+            pmax_x = pmax_x.max(px);
+            pmax_y = pmax_y.max(py);
+        }
+        let span_x = pmax_x - pmin_x;
+        let span_y = pmax_y - pmin_y;
+        if (span_x < 1e-4 && span_y < 1e-4)
+            || pmax_x < ox - 1.0
+            || pmin_x > ox1 + 1.0
+            || pmax_y < oy - 1.0
+            || pmin_y > oy1 + 1.0
+        {
+            continue;
+        }
+        drew_any = true;
+
+        let max_span = span_x.max(span_y);
+        let steps: usize = if max_span <= 2.0 {
+            1
+        } else if max_span <= 8.0 {
+            2
+        } else if max_span <= 24.0 {
+            4
+        } else if max_span <= 64.0 {
+            8
+        } else {
+            16
+        };
+
+        let mut g = [[(0.0f32, 0.0f32); 4]; 4];
+        g[0][0] = pts[0];
+        g[0][1] = pts[1];
+        g[0][2] = pts[2];
+        g[0][3] = pts[3];
+        g[1][3] = pts[4];
+        g[2][3] = pts[5];
+        g[3][3] = pts[6];
+        g[3][2] = pts[7];
+        g[3][1] = pts[8];
+        g[3][0] = pts[9];
+        g[2][0] = pts[10];
+        g[1][0] = pts[11];
+
+        if is_type7 {
+            g[1][1] = pts[12];
+            g[1][2] = pts[13];
+            g[2][2] = pts[14];
+            g[2][1] = pts[15];
+        } else {
+            let coons_pt = |a: (f32, f32),
+                            b: (f32, f32),
+                            c: (f32, f32),
+                            d: (f32, f32),
+                            e: (f32, f32),
+                            f: (f32, f32),
+                            h: (f32, f32),
+                            k: (f32, f32)|
+             -> (f32, f32) {
+                let x = (-4.0 * a.0 + 6.0 * (b.0 + c.0) - 2.0 * (d.0 + e.0) + 3.0 * (f.0 + h.0)
+                    - k.0)
+                    / 9.0;
+                let y = (-4.0 * a.1 + 6.0 * (b.1 + c.1) - 2.0 * (d.1 + e.1) + 3.0 * (f.1 + h.1)
+                    - k.1)
+                    / 9.0;
+                (x, y)
+            };
+            g[1][1] = coons_pt(
+                g[0][0], g[0][1], g[1][0], g[0][3], g[3][0], g[3][1], g[1][3], g[3][3],
+            );
+            g[1][2] = coons_pt(
+                g[0][3], g[0][2], g[1][3], g[0][0], g[3][3], g[3][2], g[1][0], g[3][0],
+            );
+            g[2][2] = coons_pt(
+                g[3][3], g[3][2], g[2][3], g[3][0], g[0][3], g[0][2], g[2][0], g[0][0],
+            );
+            g[2][1] = coons_pt(
+                g[3][0], g[3][1], g[2][0], g[3][3], g[0][0], g[0][1], g[2][3], g[0][3],
+            );
+        }
+
+        let bernstein = |t: f32| -> [f32; 4] {
+            let s = 1.0 - t;
+            [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t]
+        };
+        let inv_steps = 1.0 / steps as f32;
+        for (iu, row) in grid_v.iter_mut().enumerate().take(steps + 1) {
+            let u = iu as f32 * inv_steps;
+            let bu = bernstein(u);
+            for (iv, cell) in row.iter_mut().enumerate().take(steps + 1) {
+                let v = iv as f32 * inv_steps;
+                let bv = bernstein(v);
+                let (mut px, mut py) = (0.0f32, 0.0f32);
+                for i in 0..4 {
+                    for j in 0..4 {
+                        let w = bu[i] * bv[j];
+                        px += w * g[i][j].0;
+                        py += w * g[i][j].1;
+                    }
+                }
+                let w00 = (1.0 - u) * (1.0 - v);
+                let w01 = (1.0 - u) * v;
+                let w11 = u * v;
+                let w10 = u * (1.0 - v);
+                let mut c = [0.0f32; MAX_WIDE_COMPS];
+                for k in 0..nc_clamped {
+                    c[k] =
+                        w00 * cols[0][k] + w01 * cols[1][k] + w11 * cols[2][k] + w10 * cols[3][k];
+                }
+                *cell = WideMeshVertex { x: px, y: py, c };
+            }
+        }
+        for iu in 0..steps {
+            for iv in 0..steps {
+                rasterize_wide_gouraud_tri_into(
+                    &grid_v[iu][iv],
+                    &grid_v[iu + 1][iv],
+                    &grid_v[iu][iv + 1],
+                    nc_clamped,
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
+                rasterize_wide_gouraud_tri_into(
+                    &grid_v[iu + 1][iv],
+                    &grid_v[iu + 1][iv + 1],
+                    &grid_v[iu][iv + 1],
+                    nc_clamped,
+                    color_map,
+                    ox,
+                    oy,
+                    cw_i,
+                    ch_i,
+                    cw as usize,
+                    dst,
+                );
+            }
+        }
+    }
+    if !drew_any {
+        return None;
     }
     Some((slab, x0, y0, cw, ch))
 }

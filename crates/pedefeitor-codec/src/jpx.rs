@@ -2427,10 +2427,13 @@ fn emit_progression_packets(
     tc_states: &[TileCompState],
     seen: &mut HashSet<(u16, u8, u16, u32)>,
     out: &mut Vec<(u16, u8, usize, usize)>,
+    max_packets: usize,
+    visit_budget: &mut usize,
 ) {
     let cs = cs.min(tc_states.len());
     let ce = ce.min(tc_states.len());
-    if cs >= ce || rs >= re || ly_start >= ly_end {
+    if cs >= ce || rs >= re || ly_start >= ly_end || out.len() >= max_packets || *visit_budget == 0
+    {
         return;
     }
     let max_res = tc_states[cs..ce]
@@ -2440,10 +2443,18 @@ fn emit_progression_packets(
         .unwrap_or(0)
         .min(re);
 
-    let mut push_pkt = |l: u16, r: u8, c: usize, p: usize| {
+    let mut push_pkt = |l: u16, r: u8, c: usize, p: usize| -> bool {
+        if *visit_budget == 0 || out.len() >= max_packets {
+            return false;
+        }
+        *visit_budget -= 1;
         if seen.insert((l, r, c as u16, p as u32)) {
             out.push((l, r, c, p));
+            if out.len() >= max_packets {
+                return false;
+            }
         }
+        *visit_budget > 0
     };
 
     match order {
@@ -2454,7 +2465,9 @@ fn emit_progression_packets(
                     for (c, tc) in tc_states.iter().enumerate().take(ce).skip(cs) {
                         if let Some(res) = tc.resolutions.get(r as usize) {
                             for p in 0..(res.num_prec_x * res.num_prec_y) {
-                                push_pkt(l, r, c, p);
+                                if !push_pkt(l, r, c, p) {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -2468,7 +2481,9 @@ fn emit_progression_packets(
                     for (c, tc) in tc_states.iter().enumerate().take(ce).skip(cs) {
                         if let Some(res) = tc.resolutions.get(r as usize) {
                             for p in 0..(res.num_prec_x * res.num_prec_y) {
-                                push_pkt(l, r, c, p);
+                                if !push_pkt(l, r, c, p) {
+                                    return;
+                                }
                             }
                         }
                     }
@@ -2524,7 +2539,9 @@ fn emit_progression_packets(
                                 {
                                     let p = (py as usize) * res.num_prec_x + (px as usize);
                                     for l in ly_start..ly_end {
-                                        push_pkt(l, r, c, p);
+                                        if !push_pkt(l, r, c, p) {
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -2587,7 +2604,9 @@ fn emit_progression_packets(
                                 {
                                     let p = (py as usize) * res.num_prec_x + (px as usize);
                                     for l in ly_start..ly_end {
-                                        push_pkt(l, r, c, p);
+                                        if !push_pkt(l, r, c, p) {
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -2646,7 +2665,9 @@ fn emit_progression_packets(
                                 {
                                     let p = (py as usize) * res.num_prec_x + (px as usize);
                                     for l in ly_start..ly_end {
-                                        push_pkt(l, r, c, p);
+                                        if !push_pkt(l, r, c, p) {
+                                            return;
+                                        }
                                     }
                                 }
                             }
@@ -2715,11 +2736,24 @@ fn decode_tile(
         None
     };
 
-    // Build ordered packet list using `POC` (if present) or default `COD` progression order.
+    // Cap packet enumeration by the maximum number of packets that could possibly be
+    // encoded in the available header/tile bitstream (`>= 1` bit per packet, plus overhead).
+    let avail_hdr_bytes = external_hdr.map_or(tile_data.len(), <[u8]>::len);
+    let max_packets = avail_hdr_bytes
+        .saturating_mul(8)
+        .saturating_add(64)
+        .min(1_000_000);
+
+    // Build ordered packet list using `POC` (if present) or default `COD` progression order,
+    // stopping early once `max_packets` or an excessive duplicate scan budget is reached.
     let mut packets = Vec::new();
     let mut seen: HashSet<(u16, u8, u16, u32)> = HashSet::new();
+    let mut visit_budget = max_packets.saturating_mul(4).max(16_384);
     if !tile.params.pocs.is_empty() {
         for poc in &tile.params.pocs {
+            if packets.len() >= max_packets || visit_budget == 0 {
+                break;
+            }
             emit_progression_packets(
                 poc.order,
                 poc.rs,
@@ -2736,6 +2770,8 @@ fn decode_tile(
                 &tc_states,
                 &mut seen,
                 &mut packets,
+                max_packets,
+                &mut visit_budget,
             );
         }
     } else {
@@ -2760,6 +2796,8 @@ fn decode_tile(
             &tc_states,
             &mut seen,
             &mut packets,
+            max_packets,
+            &mut visit_budget,
         );
     }
 
@@ -3492,7 +3530,7 @@ pub fn decode_jpx_with_options(
                     *dst = scale_sample_to_u8(v, csiz.depth, csiz.signed);
                 }
             }
-        } else {
+        } else if cw > 0 && ch > 0 && !plane.is_empty() {
             let xr = csiz.xrsiz as usize;
             let yr = csiz.yrsiz as usize;
             let mx = min_xrsiz as usize;
@@ -3509,7 +3547,7 @@ pub fn decode_jpx_with_options(
                     let sx = ((rx / xr) / (scale_div as usize))
                         .saturating_sub(cx0)
                         .min(cw.saturating_sub(1));
-                    let v = plane[src_row + sx];
+                    let v = plane.get(src_row + sx).copied().unwrap_or(0.0);
                     if need_palette_i32 {
                         i32_buf[dst_row + x] = v.round() as i32;
                     }

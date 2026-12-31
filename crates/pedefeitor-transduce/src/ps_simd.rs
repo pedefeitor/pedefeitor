@@ -1086,30 +1086,42 @@ fn exec_ops_f64x8<S: Simd>(
                     let cmts =
                         &commits[commit_start as usize..(commit_start + commit_len) as usize];
                     let m_arr: [i64; 8] = sub_mask.into();
+                    // Snapshot all source registers before writing any destination so cyclic
+                    // register commitments (e.g. `{ exch } if`) execute as parallel assignments.
+                    let mut f_snap: smallvec::SmallVec<[(u8, f64x8<S>); 16]> =
+                        smallvec::SmallVec::new();
+                    let mut i_snap: smallvec::SmallVec<[(u8, [i32; 8]); 16]> =
+                        smallvec::SmallVec::new();
                     for &c in cmts {
                         match c {
                             RegCommit::F64 { dst, src } => {
-                                let old_v = fregs[dst as usize];
-                                let new_v = sub_mask.select(fregs[src as usize], old_v);
-                                changed_lanes |= sub_mask & !new_v.simd_eq(old_v);
-                                fregs[dst as usize] = new_v;
+                                f_snap.push((dst, fregs[src as usize]));
                             }
                             RegCommit::I32 { dst, src } => {
-                                let mut ic = [0i64; 8];
-                                for i in 0..8 {
-                                    if m_arr[i] != 0 {
-                                        let nv = iregs[src as usize][i];
-                                        if nv != iregs[dst as usize][i] {
-                                            ic[i] = -1;
-                                        }
-                                        iregs[dst as usize][i] = nv;
-                                    }
-                                }
-                                let icm: mask64x8<S> = ic.simd_into(simd);
-                                changed_lanes |= icm;
+                                i_snap.push((dst, iregs[src as usize]));
                             }
                             _ => {}
                         }
+                    }
+                    for (dst, src_v) in f_snap {
+                        let old_v = fregs[dst as usize];
+                        let new_v = sub_mask.select(src_v, old_v);
+                        changed_lanes |= sub_mask & !new_v.simd_eq(old_v);
+                        fregs[dst as usize] = new_v;
+                    }
+                    for (dst, src_v) in i_snap {
+                        let mut ic = [0i64; 8];
+                        for i in 0..8 {
+                            if m_arr[i] != 0 {
+                                let nv = src_v[i];
+                                if nv != iregs[dst as usize][i] {
+                                    ic[i] = -1;
+                                }
+                                iregs[dst as usize][i] = nv;
+                            }
+                        }
+                        let icm: mask64x8<S> = ic.simd_into(simd);
+                        changed_lanes |= icm;
                     }
                 }
             }
@@ -1138,6 +1150,10 @@ fn exec_ops_f64x8<S: Simd>(
                 let cmts = &commits[commit_start as usize..(commit_start + commit_len) as usize];
                 let tm_arr: [i64; 8] = t_mask.into();
                 let em_arr: [i64; 8] = e_mask.into();
+                type F64ElseSnap<S> = smallvec::SmallVec<[(u8, f64x8<S>, f64x8<S>); 16]>;
+                type I32ElseSnap = smallvec::SmallVec<[(u8, [i32; 8], [i32; 8]); 16]>;
+                let mut f_snap: F64ElseSnap<S> = smallvec::SmallVec::new();
+                let mut i_snap: I32ElseSnap = smallvec::SmallVec::new();
                 for &c in cmts {
                     match c {
                         RegCommit::F64Else {
@@ -1145,24 +1161,29 @@ fn exec_ops_f64x8<S: Simd>(
                             src_true,
                             src_false,
                         } => {
-                            let merged =
-                                t_mask.select(fregs[src_true as usize], fregs[src_false as usize]);
-                            fregs[dst as usize] = active.select(merged, fregs[dst as usize]);
+                            f_snap.push((dst, fregs[src_true as usize], fregs[src_false as usize]));
                         }
                         RegCommit::I32Else {
                             dst,
                             src_true,
                             src_false,
                         } => {
-                            for i in 0..8 {
-                                if tm_arr[i] != 0 {
-                                    iregs[dst as usize][i] = iregs[src_true as usize][i];
-                                } else if em_arr[i] != 0 {
-                                    iregs[dst as usize][i] = iregs[src_false as usize][i];
-                                }
-                            }
+                            i_snap.push((dst, iregs[src_true as usize], iregs[src_false as usize]));
                         }
                         _ => {}
+                    }
+                }
+                for (dst, tv, fv) in f_snap {
+                    let merged = t_mask.select(tv, fv);
+                    fregs[dst as usize] = active.select(merged, fregs[dst as usize]);
+                }
+                for (dst, tv, fv) in i_snap {
+                    for i in 0..8 {
+                        if tm_arr[i] != 0 {
+                            iregs[dst as usize][i] = tv[i];
+                        } else if em_arr[i] != 0 {
+                            iregs[dst as usize][i] = fv[i];
+                        }
                     }
                 }
             }

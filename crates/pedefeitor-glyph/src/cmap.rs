@@ -444,52 +444,166 @@ fn zapf_a_name_to_unicode(n: u16) -> Option<char> {
     }
 }
 
+/// Tokenize a PDF `/ToUnicode` CMap stream properly around `<...>`, `[`, `]`, `%comments`, and
+/// whitespace so compact entries like `<0001><0041>` or `[<0041><0042>]` parse reliably.
+fn next_to_unicode_token(bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+    let n = bytes.len();
+    loop {
+        while *pos < n && (bytes[*pos].is_ascii_whitespace() || bytes[*pos] == 0) {
+            *pos += 1;
+        }
+        if *pos >= n {
+            return None;
+        }
+        if bytes[*pos] == b'%' {
+            while *pos < n && bytes[*pos] != b'\n' && bytes[*pos] != b'\r' {
+                *pos += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    let start = *pos;
+    match bytes[start] {
+        b'<' => {
+            *pos += 1;
+            while *pos < n && bytes[*pos] != b'>' {
+                *pos += 1;
+            }
+            if *pos < n {
+                *pos += 1;
+            }
+            Some(bytes[start..*pos].to_vec())
+        }
+        b'[' | b']' => {
+            *pos += 1;
+            Some(vec![bytes[start]])
+        }
+        _ => {
+            while *pos < n
+                && !bytes[*pos].is_ascii_whitespace()
+                && !matches!(bytes[*pos], b'<' | b'>' | b'[' | b']' | b'%' | 0)
+            {
+                *pos += 1;
+            }
+            Some(bytes[start..*pos].to_vec())
+        }
+    }
+}
+
+fn parse_hex_bytes_u32(tok: &[u8]) -> Option<u32> {
+    if tok.first() != Some(&b'<') || tok.last() != Some(&b'>') {
+        return None;
+    }
+    let mut val = 0u32;
+    let mut digits = 0usize;
+    for &b in &tok[1..tok.len() - 1] {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let nib = match b {
+            b'0'..=b'9' => (b - b'0') as u32,
+            b'a'..=b'f' => (b - b'a' + 10) as u32,
+            b'A'..=b'F' => (b - b'A' + 10) as u32,
+            _ => return None,
+        };
+        if digits >= 8 {
+            return None;
+        }
+        val = (val << 4) | nib;
+        digits += 1;
+    }
+    (digits > 0).then_some(val)
+}
+
+/// Decode a UTF-16BE hex string `<XXXX>` (or surrogate pair `<D8XXDCXX>` / ligature) into its
+/// primary Unicode scalar value.
+fn parse_utf16be_hex_char(tok: &[u8]) -> Option<char> {
+    if tok.first() != Some(&b'<') || tok.last() != Some(&b'>') {
+        return None;
+    }
+    let mut hex = Vec::with_capacity(8);
+    for &b in &tok[1..tok.len() - 1] {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        let nib = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        hex.push(nib);
+    }
+    if hex.is_empty() {
+        return None;
+    }
+    if hex.len() <= 4 {
+        let mut v = 0u32;
+        for d in hex {
+            v = (v << 4) | (d as u32);
+        }
+        return char::from_u32(v);
+    }
+    // 2+ UTF-16BE code units: decode surrogate pair or take first BMP scalar.
+    let u0 =
+        ((hex[0] as u32) << 12) | ((hex[1] as u32) << 8) | ((hex[2] as u32) << 4) | (hex[3] as u32);
+    if (0xD800..=0xDBFF).contains(&u0) && hex.len() >= 8 {
+        let u1 = ((hex[4] as u32) << 12)
+            | ((hex[5] as u32) << 8)
+            | ((hex[6] as u32) << 4)
+            | (hex[7] as u32);
+        if (0xDC00..=0xDFFF).contains(&u1) {
+            return char::from_u32(0x10000 + ((u0 - 0xD800) << 10) + (u1 - 0xDC00));
+        }
+    }
+    char::from_u32(u0)
+}
+
 /// Parse a PDF `/ToUnicode` CMap stream (`beginbfchar` / `beginbfrange`) into flat `(code -> char)` entries.
 pub fn parse_to_unicode_cmap(bytes: &[u8]) -> Vec<(u16, char)> {
     let mut out = Vec::new();
-    let text = String::from_utf8_lossy(bytes);
-    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let mut tokens: Vec<Vec<u8>> = Vec::new();
+    let mut pos = 0usize;
+    while let Some(tok) = next_to_unicode_token(bytes, &mut pos) {
+        tokens.push(tok);
+    }
     let mut i = 0usize;
     while i < tokens.len() {
-        if tokens[i] == "beginbfchar" {
+        if tokens[i].as_slice() == b"beginbfchar" {
             i += 1;
-            while i + 1 < tokens.len() && tokens[i] != "endbfchar" {
-                if let (Some(src), Some(dst)) =
-                    (parse_hex_tok(tokens[i]), parse_hex_tok(tokens[i + 1]))
-                    && let Some(ch) = char::from_u32(dst)
-                {
+            while i + 1 < tokens.len() && tokens[i].as_slice() != b"endbfchar" {
+                if let (Some(src), Some(ch)) = (
+                    parse_hex_bytes_u32(&tokens[i]),
+                    parse_utf16be_hex_char(&tokens[i + 1]),
+                ) {
                     out.push((src as u16, ch));
                 }
                 i += 2;
             }
-        } else if tokens[i] == "beginbfrange" {
+        } else if tokens[i].as_slice() == b"beginbfrange" {
             i += 1;
-            while i + 2 < tokens.len() && tokens[i] != "endbfrange" {
-                if let (Some(lo), Some(hi)) =
-                    (parse_hex_tok(tokens[i]), parse_hex_tok(tokens[i + 1]))
-                {
-                    if tokens[i + 2].starts_with('[') {
-                        // Array form: skip until closing ']'
+            while i + 2 < tokens.len() && tokens[i].as_slice() != b"endbfrange" {
+                if let (Some(lo), Some(hi)) = (
+                    parse_hex_bytes_u32(&tokens[i]),
+                    parse_hex_bytes_u32(&tokens[i + 1]),
+                ) {
+                    if tokens[i + 2].as_slice() == b"[" {
                         let mut code = lo;
-                        let mut j = i + 2;
-                        while j < tokens.len() {
-                            let clean = tokens[j].trim_matches(|c| c == '[' || c == ']');
-                            if let Some(dst) = parse_hex_tok(clean)
-                                && let Some(ch) = char::from_u32(dst)
+                        let mut j = i + 3;
+                        while j < tokens.len() && tokens[j].as_slice() != b"]" {
+                            if let Some(ch) = parse_utf16be_hex_char(&tokens[j])
                                 && code <= hi
                             {
                                 out.push((code as u16, ch));
-                                code += 1;
-                            }
-                            if tokens[j].contains(']') {
-                                j += 1;
-                                break;
+                                code = code.saturating_add(1);
                             }
                             j += 1;
                         }
-                        i = j;
+                        i = if j < tokens.len() { j + 1 } else { j };
                         continue;
-                    } else if let Some(dst_start) = parse_hex_tok(tokens[i + 2]) {
+                    } else if let Some(dst_start_ch) = parse_utf16be_hex_char(&tokens[i + 2]) {
+                        let dst_start = dst_start_ch as u32;
                         let span = hi.saturating_sub(lo).min(4096);
                         for off in 0..=span {
                             if let Some(ch) = char::from_u32(dst_start + off) {
@@ -505,14 +619,6 @@ pub fn parse_to_unicode_cmap(bytes: &[u8]) -> Vec<(u16, char)> {
         }
     }
     out
-}
-
-fn parse_hex_tok(tok: &str) -> Option<u32> {
-    let trimmed = tok.trim_matches(|c| c == '<' || c == '>');
-    if trimmed.is_empty() || trimmed.len() > 8 {
-        return None;
-    }
-    u32::from_str_radix(trimmed, 16).ok()
 }
 
 /// Parsed Type 0 `/Encoding` CMap stream (`begincodespacerange`, `begincidchar`, `begincidrange`,

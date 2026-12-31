@@ -6886,10 +6886,9 @@ fn render_page_with_clip_intersect(
                         continue;
                     }
 
-                    // Check if this is an opaque axis-aligned full-coverage `SdfRect` at root group depth
-                    // so tiles with 100%-full active clips can discard obscured earlier fills!
-                    let opaque_rect_box: Option<[f32; 4]> = if cur_group_depth == 0
-                        && kind == PrimKind::SdfRect
+                    // Check if this is an opaque axis-aligned full-coverage `SdfRect` at the
+                    // current group level so tiles with full active clips discard obscured fills.
+                    let opaque_rect_box: Option<[f32; 4]> = if kind == PrimKind::SdfRect
                         && inst.blend_mode() == PdfBlendMode::Normal
                         && (inst.flags()
                             & (prim_flags::STROKED_OR_MASK | prim_flags::PAINT_INDIRECT))
@@ -7378,7 +7377,7 @@ fn run_clip_fill_fast_path(
         scratch.clip_dead_depth = scratch.clip_depth;
     }
     if has_cur_col {
-        let dst = &mut scratch.groups[0];
+        let dst = &mut scratch.groups[scratch.group_depth - 1];
         for ly in 0..tile_h {
             let rb = ly * TILE_SIZE;
             for lx in 0..tile_w {
@@ -10586,8 +10585,8 @@ fn eval_single_tile(
 
                     // Fast exact 8×8 subpixel differential run evaluator for chained
                     // `(CLIP_INTERSECT, opaque clipped-tile SdfRect)` sequences.
-                    if scratch.group_depth == 1
-                        && !scratch.groups[0].knockout
+                    if scratch.group_depth >= 1
+                        && !scratch.groups[scratch.group_depth - 1].knockout
                         && is_fast_clip_intersect(page, atlas, inst_idx_u32)
                     {
                         op_pos -= 1;

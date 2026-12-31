@@ -77,6 +77,21 @@ impl Bitmap {
         if width > MAX_DIM || height > MAX_DIM {
             return Err(PdfError::LimitExceeded("jbig2_bitmap_dimensions"));
         }
+        Self::new_unchecked_width(width, height, default_pixel, max_bytes)
+    }
+
+    /// Allocate a collective bitmap strip (ITU-T T.88 §6.5.9) where total concatenated width
+    /// across symbols in a height class may exceed `MAX_DIM`, guarded by `height <= MAX_DIM`
+    /// and the byte budget `max_bytes`.
+    fn new_unchecked_width(
+        width: u32,
+        height: u32,
+        default_pixel: u8,
+        max_bytes: usize,
+    ) -> Result<Self> {
+        if height > MAX_DIM || width > 16_777_216 {
+            return Err(PdfError::LimitExceeded("jbig2_bitmap_dimensions"));
+        }
         let words_per_row = (width as usize).div_ceil(64);
         let total_words = words_per_row.saturating_mul(height as usize);
         let total_bytes = total_words.saturating_mul(8);
@@ -158,10 +173,24 @@ impl Bitmap {
     }
 
     fn from_packed_bytes(width: u32, height: u32, bytes: &[u8], max_bytes: usize) -> Result<Self> {
-        let mut bm = Self::new(width, height, 0, max_bytes)?;
-        let row_bytes = (width as usize).div_ceil(8);
+        let bm = Self::new(width, height, 0, max_bytes)?;
+        Self::fill_from_packed_bytes(bm, bytes)
+    }
+
+    fn from_packed_bytes_collective(
+        width: u32,
+        height: u32,
+        bytes: &[u8],
+        max_bytes: usize,
+    ) -> Result<Self> {
+        let bm = Self::new_unchecked_width(width, height, 0, max_bytes)?;
+        Self::fill_from_packed_bytes(bm, bytes)
+    }
+
+    fn fill_from_packed_bytes(mut bm: Self, bytes: &[u8]) -> Result<Self> {
+        let row_bytes = (bm.width as usize).div_ceil(8);
         let wpr = bm.words_per_row;
-        for y in 0..height as usize {
+        for y in 0..bm.height as usize {
             let src_off = y * row_bytes;
             if src_off >= bytes.len() {
                 break;
@@ -2325,12 +2354,12 @@ fn decode_symbol_dict(
                 let row_bytes = (totwidth as usize).div_ceil(8);
                 let byte_len = row_bytes.saturating_mul(sh as usize);
                 let raw = hr.advance_bytes(byte_len)?;
-                Bitmap::from_packed_bytes(totwidth, sh, raw, max_bytes)?
+                Bitmap::from_packed_bytes_collective(totwidth, sh, raw, max_bytes)?
             } else {
                 let raw_mmr = hr.advance_bytes(bmsize as usize)?;
                 let (decoded, _, _) =
                     decode_mmr_jbig2(raw_mmr, totwidth as usize, sh as usize, max_bytes)?;
-                Bitmap::from_packed_bytes(totwidth, sh, &decoded, max_bytes)?
+                Bitmap::from_packed_bytes_collective(totwidth, sh, &decoded, max_bytes)?
             };
 
             let mut x_off = 0u32;
@@ -2346,8 +2375,16 @@ fn decode_symbol_dict(
     let mut exported = Vec::with_capacity(sdnumexsyms);
     let mut idx = 0usize;
     let mut cur_flag = false;
+    let max_export_runs = total_syms.saturating_mul(2).saturating_add(16);
+    let mut export_runs = 0usize;
+    let mut zero_runs = 0usize;
     while idx < total_syms {
+        export_runs += 1;
+        if export_runs > max_export_runs {
+            return Err(jbig2_err("symbol export run-length list exceeded bound"));
+        }
         let run = if !sdhuff {
+            mq.check_budget()?;
             iaex.decode(&mut mq)
                 .ok_or_else(|| jbig2_err("unexpected OOB in IAEX"))?
         } else {
@@ -2357,6 +2394,14 @@ fn decode_symbol_dict(
         };
         if run < 0 {
             return Err(jbig2_err("negative EXRUNLENGTH"));
+        }
+        if run == 0 {
+            zero_runs += 1;
+            if zero_runs > 2 {
+                return Err(jbig2_err("non-advancing zero-length symbol export runs"));
+            }
+        } else {
+            zero_runs = 0;
         }
         let end = idx.saturating_add(run as usize).min(total_syms);
         if cur_flag {

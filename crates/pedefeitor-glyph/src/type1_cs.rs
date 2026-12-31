@@ -6,11 +6,12 @@ use std::collections::HashMap;
 
 use crate::outline::GlyphOutline;
 
-/// Decrypted PostScript Type 1 `/Subrs`, `/CharStrings`, and `/FontMatrix` table.
+/// Decrypted PostScript Type 1 `/Subrs`, `/CharStrings`, `/Encoding`, and `/FontMatrix` table.
 pub struct Type1CharStringTable {
     font_matrix: [f64; 6],
     subrs: Vec<Vec<u8>>,
     charstrings: HashMap<String, Vec<u8>>,
+    builtin_encoding: [Option<String>; 256],
 }
 
 impl Type1CharStringTable {
@@ -31,6 +32,7 @@ impl Type1CharStringTable {
 
         let font_matrix =
             parse_font_matrix(&ascii_part).unwrap_or([0.001, 0.0, 0.0, 0.001, 0.0, 0.0]);
+        let builtin_encoding = parse_builtin_encoding(&ascii_part);
         let decrypted = decrypt_eexec(&eexec_raw)?;
         if find_bytes(&decrypted, b"/WeightVector").is_some()
             || find_bytes(&decrypted, b"/Blend").is_some()
@@ -39,8 +41,9 @@ impl Type1CharStringTable {
         }
 
         let len_iv = parse_len_iv(&decrypted).unwrap_or(4);
-        let subrs = parse_subrs(&decrypted, len_iv);
-        let charstrings = parse_charstrings(&decrypted, len_iv);
+        let custom_rd = parse_custom_rd_name(&decrypted);
+        let subrs = parse_subrs(&decrypted, len_iv, custom_rd.as_deref());
+        let charstrings = parse_charstrings(&decrypted, len_iv, custom_rd.as_deref());
         if charstrings.is_empty() {
             return None;
         }
@@ -49,7 +52,45 @@ impl Type1CharStringTable {
             font_matrix,
             subrs,
             charstrings,
+            builtin_encoding,
         })
+    }
+
+    pub fn builtin_encoding(&self) -> &[Option<String>; 256] {
+        &self.builtin_encoding
+    }
+
+    pub fn glyph_names(&self) -> impl Iterator<Item = &str> {
+        self.charstrings.keys().map(String::as_str)
+    }
+
+    pub fn has_glyph(&self, name: &str) -> bool {
+        self.charstrings.contains_key(name)
+    }
+
+    /// Evaluate a glyph's horizontal advance width in 1/1000 em units from its `hsbw`/`sbw` op.
+    pub fn glyph_advance_1000(&self, glyph_name: &str) -> Option<f32> {
+        let cs = self.charstrings.get(glyph_name)?;
+        let mut dummy = GlyphOutline::default();
+        let mut eval = T1Evaluator {
+            table: self,
+            out: &mut dummy,
+            cs_stack: Vec::with_capacity(32),
+            ps_stack: Vec::with_capacity(16),
+            x: 0.0,
+            y: 0.0,
+            sbx: 0.0,
+            wx: None,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            is_open: false,
+            flex_active: false,
+            flex_pts: Vec::with_capacity(8),
+            in_seac: false,
+            steps: 0,
+        };
+        let _ = eval.eval_bytes(cs, 0);
+        eval.wx.map(|w| (w * self.font_matrix[0] * 1000.0) as f32)
     }
 
     /// Evaluate the Type 1 CharString for `glyph_name` into normalized em coordinates in `out`.
@@ -66,6 +107,7 @@ impl Type1CharStringTable {
             x: 0.0,
             y: 0.0,
             sbx: 0.0,
+            wx: None,
             origin_x: 0.0,
             origin_y: 0.0,
             is_open: false,
@@ -332,11 +374,96 @@ fn read_ps_token(data: &[u8], start: usize) -> Option<(&[u8], usize)> {
     Some((&data[i..j], j))
 }
 
-fn is_rd_token(tok: &[u8]) -> bool {
-    tok == b"RD" || tok == b"-|"
+fn is_rd_token(tok: &[u8], custom_rd: Option<&[u8]>) -> bool {
+    tok == b"RD" || tok == b"-|" || custom_rd.is_some_and(|c| tok == c)
 }
 
-fn parse_subrs(plain: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
+/// Detect custom binary-readstring operator aliases defined in Type 1 Private dicts
+/// (e.g. `/RD {string currentfile exch readstring pop} executeonly def`).
+fn parse_custom_rd_name(plain: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    let mut last_name: Option<Vec<u8>> = None;
+    let mut in_proc = false;
+    let mut saw_readstring = false;
+    while let Some((tok, next_pos)) = read_ps_token(plain, pos) {
+        pos = next_pos;
+        if tok == b"/Subrs" || tok == b"/CharStrings" {
+            break;
+        }
+        if tok.starts_with(b"/") && tok.len() > 1 && !in_proc {
+            last_name = Some(tok[1..].to_vec());
+        } else if tok == b"{" {
+            in_proc = true;
+            saw_readstring = false;
+        } else if tok == b"}" {
+            if in_proc
+                && saw_readstring
+                && let Some(ref name) = last_name
+                && name != b"RD"
+                && name != b"-|"
+            {
+                return Some(name.clone());
+            }
+            in_proc = false;
+        } else if in_proc && tok == b"readstring" {
+            saw_readstring = true;
+        }
+    }
+    None
+}
+
+/// Parse the ASCII header `/Encoding` table (`StandardEncoding` or `dup <code> /<name> put`).
+fn parse_builtin_encoding(ascii: &[u8]) -> [Option<String>; 256] {
+    let mut out: [Option<String>; 256] = std::array::from_fn(|_| None);
+    let Some(start) = find_bytes(ascii, b"/Encoding") else {
+        return out;
+    };
+    let slice = &ascii[start + 9..];
+    let mut pos = 0usize;
+    if let Some((first, next)) = read_ps_token(slice, pos) {
+        if first == b"StandardEncoding" {
+            for code in 0..=255u8 {
+                if let Some(name) = crate::cmap::encoding_code_to_name(
+                    crate::cmap::SimpleEncodingKind::Standard,
+                    code,
+                ) {
+                    out[code as usize] = Some(name.to_string());
+                }
+            }
+            return out;
+        }
+        pos = next;
+    }
+    while let Some((tok, next_pos)) = read_ps_token(slice, pos) {
+        pos = next_pos;
+        if tok == b"def" || tok == b"readonly" || tok == b"currentdict" {
+            break;
+        }
+        if tok == b"dup" {
+            let Some((code_tok, p1)) = read_ps_token(slice, pos) else {
+                break;
+            };
+            let Some((name_tok, p2)) = read_ps_token(slice, p1) else {
+                break;
+            };
+            let Some((put_tok, p3)) = read_ps_token(slice, p2) else {
+                break;
+            };
+            if put_tok == b"put"
+                && name_tok.starts_with(b"/")
+                && name_tok.len() > 1
+                && let Ok(code) = std::str::from_utf8(code_tok).unwrap_or("").parse::<usize>()
+                && code < 256
+            {
+                out[code] = Some(String::from_utf8_lossy(&name_tok[1..]).into_owned());
+                pos = p3;
+            }
+        }
+    }
+    out
+}
+
+fn parse_subrs(plain: &[u8], len_iv: usize, custom_rd: Option<&[u8]>) -> Vec<Vec<u8>> {
     let Some(start_pos) = find_bytes(plain, b"/Subrs") else {
         return Vec::new();
     };
@@ -348,6 +475,9 @@ fn parse_subrs(plain: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
     let mut pos = 0usize;
     while let Some((tok, next_pos)) = read_ps_token(slice, pos) {
         pos = next_pos;
+        if tok == b"/Subrs" && !subrs.is_empty() {
+            break;
+        }
         if tok == b"dup" {
             let Some((idx_tok, p1)) = read_ps_token(slice, pos) else {
                 break;
@@ -358,7 +488,7 @@ fn parse_subrs(plain: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
             let Some((rd_tok, p3)) = read_ps_token(slice, p2) else {
                 break;
             };
-            if is_rd_token(rd_tok)
+            if is_rd_token(rd_tok, custom_rd)
                 && let (Ok(idx), Ok(clen)) = (
                     std::str::from_utf8(idx_tok).unwrap_or("").parse::<usize>(),
                     std::str::from_utf8(len_tok).unwrap_or("").parse::<usize>(),
@@ -380,7 +510,11 @@ fn parse_subrs(plain: &[u8], len_iv: usize) -> Vec<Vec<u8>> {
     subrs
 }
 
-fn parse_charstrings(plain: &[u8], len_iv: usize) -> HashMap<String, Vec<u8>> {
+fn parse_charstrings(
+    plain: &[u8],
+    len_iv: usize,
+    custom_rd: Option<&[u8]>,
+) -> HashMap<String, Vec<u8>> {
     let Some(start_pos) = find_bytes(plain, b"/CharStrings") else {
         return HashMap::new();
     };
@@ -389,7 +523,7 @@ fn parse_charstrings(plain: &[u8], len_iv: usize) -> HashMap<String, Vec<u8>> {
     let mut pos = 0usize;
     while let Some((tok, next_pos)) = read_ps_token(slice, pos) {
         pos = next_pos;
-        if tok == b"end" {
+        if tok == b"end" || (tok == b"/CharStrings" && !map.is_empty()) {
             break;
         }
         if tok.starts_with(b"/") && tok.len() > 1 {
@@ -399,7 +533,7 @@ fn parse_charstrings(plain: &[u8], len_iv: usize) -> HashMap<String, Vec<u8>> {
             let Some((rd_tok, p2)) = read_ps_token(slice, p1) else {
                 break;
             };
-            if is_rd_token(rd_tok)
+            if is_rd_token(rd_tok, custom_rd)
                 && let Ok(clen) = std::str::from_utf8(len_tok).unwrap_or("").parse::<usize>()
             {
                 let bin_start = p2 + 1;
@@ -424,6 +558,7 @@ struct T1Evaluator<'a> {
     x: f64,
     y: f64,
     sbx: f64,
+    wx: Option<f64>,
     origin_x: f64,
     origin_y: f64,
     is_open: bool,
@@ -685,9 +820,12 @@ impl T1Evaluator<'_> {
                         7 => {
                             // sbw: sbx sby wx wy
                             let _wy = self.pop_cs()?;
-                            let _wx = self.pop_cs()?;
+                            let wx = self.pop_cs()?;
                             let sby = self.pop_cs()?;
                             let sbx = self.pop_cs()?;
+                            if self.wx.is_none() {
+                                self.wx = Some(wx);
+                            }
                             self.sbx = sbx;
                             self.x = self.origin_x + sbx;
                             self.y = self.origin_y + sby;
@@ -804,8 +942,11 @@ impl T1Evaluator<'_> {
                 }
                 13 => {
                     // hsbw: sbx wx
-                    let _wx = self.pop_cs()?;
+                    let wx = self.pop_cs()?;
                     let sbx = self.pop_cs()?;
+                    if self.wx.is_none() {
+                        self.wx = Some(wx);
+                    }
                     self.sbx = sbx;
                     self.x = self.origin_x + sbx;
                     self.y = self.origin_y;

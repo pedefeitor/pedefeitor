@@ -5,6 +5,8 @@
 use flate2::{Decompress, FlushDecompress, Status};
 use pedefeitor_core::{PdfError, Result};
 
+use crate::filters::{StreamFilterMode, open_stream_reader};
+
 /// Active fill window inside `L1StreamRing` (`64 KiB`, fits inside Apple Firestorm's `128 KiB` L1d).
 pub const L1_RING_WINDOW: usize = 65_536;
 /// Minimum lookahead slack kept before triggering compaction & refill (`256` bytes).
@@ -124,6 +126,23 @@ pub enum RingSource<'a> {
         max_out_bytes: usize,
         total_out: usize,
     },
+    /// Constant-RAM streaming `std::io::Read` source (e.g. `ASCII85Decode + FlateDecode`,
+    /// `ASCIIHexDecode + FlateDecode`, `RunLengthDecode`) decoded incrementally into the L1d ring.
+    Reader {
+        reader: Box<dyn std::io::Read + 'a>,
+        max_out_bytes: usize,
+        total_out: usize,
+    },
+    /// Sequential chain of arbitrarily filtered streaming `/Contents` segments separated by `\n`,
+    /// opening each segment's streaming decoder lazily in O(1) RAM.
+    ChainedModes {
+        segments: Vec<(&'a [u8], StreamFilterMode)>,
+        seg_idx: usize,
+        active: Option<Box<dyn std::io::Read + 'a>>,
+        need_sep: bool,
+        max_out_bytes: usize,
+        total_out: usize,
+    },
 }
 
 /// Streaming content-stream feeder driving a `64 KiB` `L1StreamRing` with **0 heap allocations**
@@ -190,6 +209,58 @@ impl<'a> L1InflateStream<'a> {
                 seg_out: 0,
                 decomp: Decompress::new(true),
                 tried_raw_fallback: false,
+                need_sep: false,
+                max_out_bytes,
+                total_out: 0,
+            },
+        }
+    }
+
+    /// Create an O(1)-RAM streaming reader for any single stream filter chain supported by
+    /// `StreamFilterMode` (`Raw`, `Flate`, `RunLength`, `Ascii85`, `Ascii85Flate`, `AsciiHex`,
+    /// `AsciiHexFlate`).
+    pub fn new_stream_mode(raw: &'a [u8], mode: StreamFilterMode, max_out_bytes: usize) -> Self {
+        match mode {
+            StreamFilterMode::Raw => Self::new_raw(raw),
+            StreamFilterMode::Flate => Self::new_flate(raw, max_out_bytes),
+            other => Self {
+                ring: Box::new(L1StreamRing::new()),
+                source: RingSource::Reader {
+                    reader: open_stream_reader(raw, other),
+                    max_out_bytes,
+                    total_out: 0,
+                },
+            },
+        }
+    }
+
+    /// Create an O(1)-RAM streaming reader over a sequence of `(raw_bytes, StreamFilterMode)`
+    /// content segments, inserting a `\n` delimiter between consecutive segments.
+    pub fn new_chained_modes(
+        segments: Vec<(&'a [u8], StreamFilterMode)>,
+        max_out_bytes: usize,
+    ) -> Self {
+        if segments
+            .iter()
+            .all(|&(_, m)| matches!(m, StreamFilterMode::Raw | StreamFilterMode::Flate))
+        {
+            let simple = segments
+                .into_iter()
+                .map(|(s, m)| (s, matches!(m, StreamFilterMode::Flate)))
+                .collect();
+            return Self::new_chained(simple, max_out_bytes);
+        }
+        let empty = segments.is_empty();
+        let mut ring = Box::new(L1StreamRing::new());
+        if empty {
+            ring.eof = true;
+        }
+        Self {
+            ring,
+            source: RingSource::ChainedModes {
+                segments,
+                seg_idx: 0,
+                active: None,
                 need_sep: false,
                 max_out_bytes,
                 total_out: 0,
@@ -463,6 +534,96 @@ impl<'a> L1InflateStream<'a> {
                                     ring.eof = true;
                                     break;
                                 }
+                            }
+                        }
+                    }
+                }
+                Ok(produced_total)
+            }
+            RingSource::Reader {
+                reader,
+                max_out_bytes,
+                total_out,
+            } => {
+                let mut produced_total = 0usize;
+                while ring.write_pos < L1_RING_WINDOW {
+                    let out_slice = &mut ring.buf[ring.write_pos..L1_RING_WINDOW];
+                    if out_slice.is_empty() {
+                        break;
+                    }
+                    match reader.read(out_slice) {
+                        Ok(0) => {
+                            ring.eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            ring.write_pos += n;
+                            produced_total += n;
+                            *total_out = total_out.saturating_add(n);
+                            if *total_out > *max_out_bytes {
+                                return Err(PdfError::LimitExceeded("max_stream_bytes"));
+                            }
+                        }
+                        Err(_) => {
+                            ring.eof = true;
+                            break;
+                        }
+                    }
+                }
+                Ok(produced_total)
+            }
+            RingSource::ChainedModes {
+                segments,
+                seg_idx,
+                active,
+                need_sep,
+                max_out_bytes,
+                total_out,
+            } => {
+                let mut produced_total = 0usize;
+                while ring.write_pos < L1_RING_WINDOW {
+                    if *seg_idx >= segments.len() {
+                        ring.eof = true;
+                        break;
+                    }
+                    if *need_sep {
+                        ring.buf[ring.write_pos] = b'\n';
+                        ring.write_pos += 1;
+                        produced_total += 1;
+                        *total_out = total_out.saturating_add(1);
+                        *need_sep = false;
+                        if *total_out > *max_out_bytes {
+                            return Err(PdfError::LimitExceeded("max_stream_bytes"));
+                        }
+                        if ring.write_pos >= L1_RING_WINDOW {
+                            break;
+                        }
+                    }
+                    let reader = active.get_or_insert_with(|| {
+                        let (bytes, mode) = segments[*seg_idx];
+                        open_stream_reader(bytes, mode)
+                    });
+                    let out_slice = &mut ring.buf[ring.write_pos..L1_RING_WINDOW];
+                    if out_slice.is_empty() {
+                        break;
+                    }
+                    match reader.read(out_slice) {
+                        Ok(0) | Err(_) => {
+                            *active = None;
+                            *seg_idx += 1;
+                            if *seg_idx < segments.len() {
+                                *need_sep = true;
+                            } else {
+                                ring.eof = true;
+                                break;
+                            }
+                        }
+                        Ok(n) => {
+                            ring.write_pos += n;
+                            produced_total += n;
+                            *total_out = total_out.saturating_add(n);
+                            if *total_out > *max_out_bytes {
+                                return Err(PdfError::LimitExceeded("max_stream_bytes"));
                             }
                         }
                     }

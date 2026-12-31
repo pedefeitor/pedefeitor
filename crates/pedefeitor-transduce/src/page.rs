@@ -17,8 +17,9 @@ use std::sync::Arc;
 use bumpalo::Bump;
 use pedefeitor_codec::{
     BilevelSource, CcittParams, FilterKind, FilterSpec, L1InflateStream, PredictorConfig,
-    StreamFilterMode, StreamingImageRowReader, decode_bilevel_bitplane, decode_filter_chain,
-    decode_jpeg_scaled_with_transform, decode_jpx_with_options,
+    StreamFilterMode, StreamingImageRowReader, decode_ascii_hex, decode_ascii85,
+    decode_bilevel_bitplane, decode_filter_chain, decode_jpeg_scaled_with_transform,
+    decode_jpx_with_options,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use pedefeitor_codec::{
@@ -40,7 +41,10 @@ use pedefeitor_parse::{
 };
 use smallvec::SmallVec;
 
-use crate::cjk_cmap::{CjkOrdering, PredefinedCMap, load_predefined_adobe_cmap};
+use crate::cjk_cmap::{
+    CjkOrdering, PredefinedCMap, adobe_cid_to_unicode, infer_cjk_ordering_from_cmap_name,
+    infer_cjk_ordering_from_font_name, load_predefined_adobe_cmap,
+};
 use crate::color::{
     ColorSpace, cmyk_to_srgb, cmyk_to_srgb_u8, cmyk8_slice_to_rgba8, srgb_f32_to_u8,
 };
@@ -48,7 +52,8 @@ use crate::cpu_render::render_transduced_page_cpu;
 use crate::function::{PdfFunction, PsProgram, unpack_sampled_table};
 use crate::mesh::{
     MeshColorMap, decode_gouraud_type4, decode_gouraud_type5, rasterize_mesh_triangles,
-    stream_rasterize_gouraud_type5, stream_rasterize_patch_mesh_type6_7,
+    rasterize_wide_gouraud_type4, rasterize_wide_gouraud_type5, stream_rasterize_gouraud_type5,
+    stream_rasterize_patch_mesh_type6_7,
 };
 use crate::path_emit::{pack_fill_color, pack_stroke_color};
 use crate::scene::{
@@ -99,6 +104,18 @@ pub fn page_pixel_dimensions(doc: &PdfDocument<'_>, page: &PageEntry, dpi: f32) 
         (raw_w * zoom).ceil().max(1.0) as u32,
         (raw_h * zoom).ceil().max(1.0) as u32,
     )
+}
+
+enum AxialRadialPaint {
+    Analytical {
+        paint_idx: u32,
+        sh_bbox: Option<[f32; 4]>,
+    },
+    ExactImage {
+        paint_idx: u32,
+        fwd_img: Affine2D,
+        dev_box: RectF32,
+    },
 }
 
 /// Build the initial PDF user-space -> top-down device-pixel CTM honoring `/CropBox` & `/Rotate`.
@@ -375,21 +392,25 @@ fn transduce_page_entry_inner(
             &mut out_page,
         )?;
     } else if content_metas.len() > 1 {
-        // O(1)-RAM chained L1d streaming path for large multi-stream `/Contents [...]` arrays.
-        let mut chain_segs: Vec<(&[u8], bool)> = Vec::with_capacity(content_metas.len());
+        // O(1)-RAM chained L1d streaming path for multi-stream `/Contents [...]` arrays,
+        // supporting Raw, Flate, RunLength, ASCII85(+Flate), and ASCIIHex(+Flate) segments,
+        // while dispatching individual `>= PARALLEL_DEFLATE_THRESHOLD` segments through the
+        // multi-core parallel content transducer whenever the state boundary is clean.
+        let mut chain_segs: Vec<(&[u8], StreamFilterMode, usize)> =
+            Vec::with_capacity(content_metas.len());
         let mut total_raw_bytes = 0usize;
         let mut can_chain = true;
         {
             let mut arena = ctx.arena.borrow_mut();
             let mut cache = ctx.cache.borrow_mut();
             let dec = CodecStreamDecompressor;
-            let mut filter_cache: HashMap<u32, Option<bool>> = HashMap::new();
-            for &(meta, oid) in &content_metas {
+            let mut filter_cache: HashMap<u32, Option<StreamFilterMode>> = HashMap::new();
+            for (seg_idx, &(meta, oid)) in content_metas.iter().enumerate() {
                 if meta.buf_id != 0 {
                     can_chain = false;
                     break;
                 }
-                let is_flate_opt = if let Some(id) = oid
+                let mode_opt = if let Some(id) = oid
                     && let Some(&cached) = filter_cache.get(&id.0)
                 {
                     cached
@@ -398,23 +419,14 @@ fn transduce_page_entry_inner(
                         extract_filters_and_parms(doc, meta.dict, &mut arena, &mut cache, &dec)
                             .ok()
                             .and_then(|(filters, parms)| {
-                                if filters.is_empty() {
-                                    Some(false)
-                                } else if filters.len() == 1
-                                    && matches!(filters[0], Atom::FLATE_DECODE | Atom::FL)
-                                    && parms.predictor <= 1
-                                {
-                                    Some(true)
-                                } else {
-                                    None
-                                }
+                                classify_stream_filter_mode(&filters, &parms)
                             });
                     if let Some(id) = oid {
                         filter_cache.insert(id.0, res);
                     }
                     res
                 };
-                let Some(is_flate) = is_flate_opt else {
+                let Some(mode) = mode_opt else {
                     can_chain = false;
                     break;
                 };
@@ -428,20 +440,112 @@ fn transduce_page_entry_inner(
                     break;
                 };
                 total_raw_bytes = total_raw_bytes.saturating_add(slice.len());
-                chain_segs.push((slice, is_flate));
+                chain_segs.push((slice, mode, seg_idx));
             }
         }
-        if can_chain && (total_raw_bytes >= 65_536 || content_metas.len() >= 16) {
-            // Streaming L1d ring uses O(1) RAM (64 KiB): allow up to 4 GiB on 64-bit targets
-            // (512 MiB on 32-bit targets like wasm32), guarded by 256× ratio cap against zip bombs.
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_giant_seg = can_chain
+            && chain_segs.iter().any(|&(slice, mode, _)| {
+                slice.len() >= PARALLEL_DEFLATE_THRESHOLD
+                    && matches!(
+                        mode,
+                        StreamFilterMode::Flate
+                            | StreamFilterMode::Ascii85Flate
+                            | StreamFilterMode::AsciiHexFlate
+                    )
+            });
+        #[cfg(target_arch = "wasm32")]
+        let has_giant_seg = false;
+
+        if has_giant_seg {
             #[cfg(target_pointer_width = "64")]
             const MAX_STREAMING_RING_BYTES: usize = 4 * 1024 * 1024 * 1024;
             #[cfg(not(target_pointer_width = "64"))]
             const MAX_STREAMING_RING_BYTES: usize = 512 * 1024 * 1024;
-            let stream_cap = (total_raw_bytes.saturating_mul(256))
+            let mut batch_start = 0usize;
+            for i in 0..chain_segs.len() {
+                let (slice, mode, orig_idx) = chain_segs[i];
+                #[cfg(not(target_arch = "wasm32"))]
+                let is_giant = slice.len() >= PARALLEL_DEFLATE_THRESHOLD
+                    && matches!(
+                        mode,
+                        StreamFilterMode::Flate
+                            | StreamFilterMode::Ascii85Flate
+                            | StreamFilterMode::AsciiHexFlate
+                    );
+                #[cfg(target_arch = "wasm32")]
+                let is_giant = false;
+
+                if is_giant {
+                    if batch_start < i {
+                        let sub: Vec<(&[u8], StreamFilterMode)> = chain_segs[batch_start..i]
+                            .iter()
+                            .map(|&(s, m, _)| (s, m))
+                            .collect();
+                        let sub_raw: usize = sub.iter().map(|(s, _)| s.len()).sum();
+                        let cap = (sub_raw.saturating_mul(1032))
+                            .max(doc.limits.max_stream_bytes)
+                            .min(MAX_STREAMING_RING_BYTES);
+                        let mut ring = L1InflateStream::new_chained_modes(sub, cap);
+                        match transduce_l1_stream(
+                            &mut ring,
+                            &mut stream_state,
+                            &ctx,
+                            atlas,
+                            &mut out_page,
+                            &doc.limits,
+                        ) {
+                            Ok(()) | Err(PdfError::Codec { .. }) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    let (meta, obj_id) = content_metas[orig_idx];
+                    stream_content_meta_into_page(
+                        doc,
+                        meta,
+                        obj_id,
+                        &mut stream_state,
+                        &ctx,
+                        atlas,
+                        &mut out_page,
+                    )?;
+                    batch_start = i + 1;
+                }
+            }
+            if batch_start < chain_segs.len() {
+                let sub: Vec<(&[u8], StreamFilterMode)> = chain_segs[batch_start..]
+                    .iter()
+                    .map(|&(s, m, _)| (s, m))
+                    .collect();
+                let sub_raw: usize = sub.iter().map(|(s, _)| s.len()).sum();
+                let cap = (sub_raw.saturating_mul(1032))
+                    .max(doc.limits.max_stream_bytes)
+                    .min(MAX_STREAMING_RING_BYTES);
+                let mut ring = L1InflateStream::new_chained_modes(sub, cap);
+                match transduce_l1_stream(
+                    &mut ring,
+                    &mut stream_state,
+                    &ctx,
+                    atlas,
+                    &mut out_page,
+                    &doc.limits,
+                ) {
+                    Ok(()) | Err(PdfError::Codec { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        } else if can_chain && (total_raw_bytes >= 65_536 || content_metas.len() >= 16) {
+            // Streaming L1d ring uses O(1) RAM (64 KiB): allow up to 4 GiB on 64-bit targets
+            // (512 MiB on 32-bit targets like wasm32), bounded by DEFLATE's 1032× max ratio.
+            #[cfg(target_pointer_width = "64")]
+            const MAX_STREAMING_RING_BYTES: usize = 4 * 1024 * 1024 * 1024;
+            #[cfg(not(target_pointer_width = "64"))]
+            const MAX_STREAMING_RING_BYTES: usize = 512 * 1024 * 1024;
+            let stream_cap = (total_raw_bytes.saturating_mul(1032))
                 .max(doc.limits.max_stream_bytes)
                 .min(MAX_STREAMING_RING_BYTES);
-            let mut ring = L1InflateStream::new_chained(chain_segs, stream_cap);
+            let segs = chain_segs.into_iter().map(|(s, m, _)| (s, m)).collect();
+            let mut ring = L1InflateStream::new_chained_modes(segs, stream_cap);
             match transduce_l1_stream(
                 &mut ring,
                 &mut stream_state,
@@ -507,6 +611,32 @@ fn transduce_page_entry_inner(
     Ok(out_page)
 }
 
+/// True when `state` is at a clean statement boundary compatible with multi-core parallel
+/// giant-stream transduction (including inside outer `q` / clip frames without active groups,
+/// soft masks, or patterns).
+#[cfg(not(target_arch = "wasm32"))]
+fn can_run_parallel_giant(state: &StreamTransduceState) -> bool {
+    state.operands.is_empty()
+        && state.path.is_empty()
+        && state.pending_clip.is_none()
+        && state.oc_hidden_depth == 0
+        && !state.text_clip.active
+        && state.gs.group_slot == 0
+        && !state.gs.in_knockout_group
+        && state.gs.smask_idx.is_none()
+        && state.gs.soft_mask.is_none()
+        && state.gs.fill_pattern.is_none()
+        && state.gs.stroke_pattern.is_none()
+        && state.stack.iter().all(|f| {
+            f.group_slot == 0
+                && !f.in_knockout_group
+                && f.smask_idx.is_none()
+                && f.soft_mask.is_none()
+                && f.fill_pattern.is_none()
+                && f.stroke_pattern.is_none()
+        })
+}
+
 /// Stream one PDF content stream object directly through `L1InflateStream` (`64 KiB` L1d ring)
 /// into `out_page` without allocating a full decompressed `Vec<u8>`!
 #[profiling::function]
@@ -551,95 +681,177 @@ fn stream_content_meta_into_page(
     // inside `load_object`, so `raw_slice` is already plaintext — never double-decrypt!
     let effective_raw: &[u8] = raw_slice;
 
-    let res = if filters.is_empty() {
-        let mut ring = L1InflateStream::new_raw(effective_raw);
-        transduce_l1_stream(&mut ring, state, ctx, atlas, page, &doc.limits)
-    } else if filters.len() == 1
-        && matches!(filters[0], Atom::FLATE_DECODE | Atom::FL)
-        && parms.predictor <= 1
-    {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            const PARALLEL_PREFIX_SUM_COMPRESSED_MIN: usize = 65_536;
-            if effective_raw.len() >= PARALLEL_DEFLATE_THRESHOLD
-                && state.stack.is_empty()
-                && state.path.is_empty()
-                && state.pending_clip.is_none()
-                && state.oc_hidden_depth == 0
-            {
-                let par_cap = (effective_raw.len().saturating_mul(16))
-                    .max(doc.limits.max_stream_bytes)
-                    .min(1024 * 1024 * 1024);
-                if let Ok(Some(mut inflated)) =
-                    decompress_zlib_parallel_chunks(effective_raw, par_cap)
+    let stream_mode = classify_stream_filter_mode(&filters, &parms);
+    #[cfg(target_pointer_width = "64")]
+    const MAX_STREAMING_RING_BYTES: usize = 4 * 1024 * 1024 * 1024;
+    #[cfg(not(target_pointer_width = "64"))]
+    const MAX_STREAMING_RING_BYTES: usize = 512 * 1024 * 1024;
+
+    let res = match stream_mode {
+        Some(StreamFilterMode::Raw) => {
+            let mut ring = L1InflateStream::new_raw(effective_raw);
+            transduce_l1_stream(&mut ring, state, ctx, atlas, page, &doc.limits)
+        }
+        Some(
+            mode @ (StreamFilterMode::Flate
+            | StreamFilterMode::Ascii85Flate
+            | StreamFilterMode::AsciiHexFlate),
+        ) => {
+            // For `[/ASCII85Decode /FlateDecode]` or `[/ASCIIHexDecode /FlateDecode]` streams
+            // large enough for parallel DEFLATE, peel the outer ASCII layer into compact
+            // compressed zlib bytes so the multi-core parallel transducer can run directly.
+            #[cfg(not(target_arch = "wasm32"))]
+            let decoded_outer_flate: Option<Vec<u8>> = match mode {
+                StreamFilterMode::Ascii85Flate
+                    if effective_raw.len() >= PARALLEL_DEFLATE_THRESHOLD
+                        && can_run_parallel_giant(state) =>
                 {
-                    let res = crate::parallel_giant::transduce_parallel_giant_chunks(
-                        &mut inflated.chunks,
-                        state.gs.clone(),
-                        ctx,
-                        atlas,
-                        page,
-                        &doc.limits,
-                    );
-                    // Single-syscall `munmap()` of the contiguous `MADV_HUGEPAGE` slab (`~2-3 ms`!).
-                    drop(inflated);
-                    match res {
-                        Ok(true) => return Ok(()),
-                        Ok(false) => {}
-                        Err(e) => return Err(e),
-                    }
+                    decode_ascii85(effective_raw, doc.limits.max_stream_bytes).ok()
                 }
-            }
-            if effective_raw.len() >= PARALLEL_PREFIX_SUM_COMPRESSED_MIN
-                && effective_raw.len() < PARALLEL_DEFLATE_THRESHOLD
-                && state.stack.is_empty()
-                && state.path.is_empty()
-                && state.pending_clip.is_none()
-                && state.oc_hidden_depth == 0
-            {
-                let specs = build_filter_specs_simple(&filters, &parms);
-                match decode_filter_chain(effective_raw, &specs, None, doc.limits.max_stream_bytes)
+                StreamFilterMode::AsciiHexFlate
+                    if effective_raw.len() >= PARALLEL_DEFLATE_THRESHOLD
+                        && can_run_parallel_giant(state) =>
                 {
-                    Ok(u) => {
-                        return transduce_content_slice(
-                            &u,
-                            state.gs.clone(),
+                    decode_ascii_hex(effective_raw, doc.limits.max_stream_bytes).ok()
+                }
+                _ => None,
+            };
+            #[cfg(target_arch = "wasm32")]
+            let decoded_outer_flate: Option<Vec<u8>> = None;
+
+            let flate_slice_opt: Option<&[u8]> = if matches!(mode, StreamFilterMode::Flate) {
+                Some(effective_raw)
+            } else {
+                decoded_outer_flate.as_deref()
+            };
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(flate_raw) = flate_slice_opt {
+                const PARALLEL_PREFIX_SUM_COMPRESSED_MIN: usize = 65_536;
+                if flate_raw.len() >= PARALLEL_DEFLATE_THRESHOLD && can_run_parallel_giant(state) {
+                    let par_cap = (flate_raw.len().saturating_mul(16))
+                        .max(doc.limits.max_stream_bytes)
+                        .min(1024 * 1024 * 1024);
+                    if let Ok(Some(mut inflated)) =
+                        decompress_zlib_parallel_chunks(flate_raw, par_cap)
+                    {
+                        let res = crate::parallel_giant::transduce_parallel_giant_chunks(
+                            &mut inflated.chunks,
+                            state,
                             ctx,
                             atlas,
                             page,
                             &doc.limits,
                         );
+                        // Single-syscall `munmap()` of the contiguous `MADV_HUGEPAGE` slab.
+                        drop(inflated);
+                        match res {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(e) => return Err(e),
+                        }
                     }
-                    Err(PdfError::Codec { .. }) => return Ok(()),
-                    Err(PdfError::LimitExceeded("max_stream_bytes")) => {}
-                    Err(e) => return Err(e),
+                }
+                if matches!(mode, StreamFilterMode::Flate)
+                    && flate_raw.len() >= PARALLEL_PREFIX_SUM_COMPRESSED_MIN
+                    && flate_raw.len() < PARALLEL_DEFLATE_THRESHOLD
+                    && state.operands.is_empty()
+                    && state.stack.is_empty()
+                    && state.path.is_empty()
+                    && state.pending_clip.is_none()
+                    && state.oc_hidden_depth == 0
+                {
+                    // Cap eager parallel-prefix inflate at 64 MiB so very high-ratio streams
+                    // flow directly through the O(1)-RAM L1d streaming ring without wasting RAM.
+                    let eager_cap = doc.limits.max_stream_bytes.min(64 * 1024 * 1024);
+                    let specs = build_filter_specs_simple(&filters, &parms);
+                    match decode_filter_chain(flate_raw, &specs, None, eager_cap) {
+                        Ok(u) => {
+                            return transduce_content_slice(
+                                &u,
+                                state.gs.clone(),
+                                ctx,
+                                atlas,
+                                page,
+                                &doc.limits,
+                            );
+                        }
+                        Err(PdfError::Codec { .. }) => return Ok(()),
+                        Err(PdfError::LimitExceeded("max_stream_bytes")) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
-        }
-        #[cfg(target_pointer_width = "64")]
-        const MAX_STREAMING_RING_BYTES: usize = 4 * 1024 * 1024 * 1024;
-        #[cfg(not(target_pointer_width = "64"))]
-        const MAX_STREAMING_RING_BYTES: usize = 512 * 1024 * 1024;
-        let stream_cap = (effective_raw.len().saturating_mul(256))
-            .max(doc.limits.max_stream_bytes)
-            .min(MAX_STREAMING_RING_BYTES);
-        let mut ring = L1InflateStream::new_flate(effective_raw, stream_cap);
-        transduce_l1_stream(&mut ring, state, ctx, atlas, page, &doc.limits)
-    } else {
-        let specs = build_filter_specs_simple(&filters, &parms);
-        match decode_filter_chain(effective_raw, &specs, None, doc.limits.max_stream_bytes) {
-            Ok(decoded) => {
-                let mut ring = L1InflateStream::new_raw(&decoded);
+            let stream_cap = (effective_raw.len().saturating_mul(1032))
+                .max(doc.limits.max_stream_bytes)
+                .min(MAX_STREAMING_RING_BYTES);
+            if let Some(flate_raw) = flate_slice_opt {
+                let mut ring = L1InflateStream::new_flate(flate_raw, stream_cap);
+                transduce_l1_stream(&mut ring, state, ctx, atlas, page, &doc.limits)
+            } else {
+                let mut ring = L1InflateStream::new_stream_mode(effective_raw, mode, stream_cap);
                 transduce_l1_stream(&mut ring, state, ctx, atlas, page, &doc.limits)
             }
-            Err(PdfError::Codec { .. }) => Ok(()),
-            Err(e) => Err(e),
+        }
+        Some(
+            mode @ (StreamFilterMode::RunLength
+            | StreamFilterMode::Ascii85
+            | StreamFilterMode::AsciiHex),
+        ) => {
+            let stream_cap = (effective_raw.len().saturating_mul(128))
+                .max(doc.limits.max_stream_bytes)
+                .min(MAX_STREAMING_RING_BYTES);
+            let mut ring = L1InflateStream::new_stream_mode(effective_raw, mode, stream_cap);
+            transduce_l1_stream(&mut ring, state, ctx, atlas, page, &doc.limits)
+        }
+        None => {
+            let specs = build_filter_specs_simple(&filters, &parms);
+            match decode_filter_chain(effective_raw, &specs, None, doc.limits.max_stream_bytes) {
+                Ok(decoded) => {
+                    let mut ring = L1InflateStream::new_raw(&decoded);
+                    transduce_l1_stream(&mut ring, state, ctx, atlas, page, &doc.limits)
+                }
+                Err(PdfError::Codec { .. }) => Ok(()),
+                Err(e) => Err(e),
+            }
         }
     };
     // Tolerate undecodable/corrupt page content streams while propagating `LimitExceeded` guards.
     match res {
         Ok(()) | Err(PdfError::Codec { .. }) => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+fn classify_stream_filter_mode(
+    filters: &[Atom],
+    parms: &pedefeitor_parse::PredictorParams,
+) -> Option<StreamFilterMode> {
+    match filters {
+        [] => Some(StreamFilterMode::Raw),
+        [a] if matches!(*a, Atom::FLATE_DECODE | Atom::FL) && parms.predictor <= 1 => {
+            Some(StreamFilterMode::Flate)
+        }
+        [a] if matches!(*a, Atom::RUN_LENGTH_DECODE | Atom::RL) => {
+            Some(StreamFilterMode::RunLength)
+        }
+        [a] if matches!(*a, Atom::ASCII85_DECODE | Atom::A85) => Some(StreamFilterMode::Ascii85),
+        [a] if matches!(*a, Atom::ASCII_HEX_DECODE | Atom::AHX) => Some(StreamFilterMode::AsciiHex),
+        [a, b]
+            if matches!(*a, Atom::ASCII85_DECODE | Atom::A85)
+                && matches!(*b, Atom::FLATE_DECODE | Atom::FL)
+                && parms.predictor <= 1 =>
+        {
+            Some(StreamFilterMode::Ascii85Flate)
+        }
+        [a, b]
+            if matches!(*a, Atom::ASCII_HEX_DECODE | Atom::AHX)
+                && matches!(*b, Atom::FLATE_DECODE | Atom::FL)
+                && parms.predictor <= 1 =>
+        {
+            Some(StreamFilterMode::AsciiHexFlate)
+        }
+        _ => None,
     }
 }
 
@@ -768,9 +980,9 @@ impl ResolvedFont {
     }
 }
 
-type ImageCacheMap = HashMap<(u32, u32, u32), (u32, u32, bool)>;
+type ImageCacheMap = HashMap<(u32, u32, u32, u64), (u32, u32, bool, bool)>;
 /// Key for `/Form` template instancing guarding inherited color/stroke/font state and CTM scale.
-type FormTemplateKey = (u32, u32, u32, u32, u32, u32, u32, u32, i32, i32);
+type FormTemplateKey = (u32, u32, u32, u32, u32, u32, u32, u32, i32, i32, u64);
 /// Key for cached `/ExtGState /SMask` rasterizations:
 /// `(g_oid, is_lum, bc_rgb_u8, tr_hash, ctm_q_bits)`.
 type SmaskCacheKey = (u32, bool, [u8; 3], u64, [i64; 6]);
@@ -1018,17 +1230,13 @@ struct PageTransducerCtx<'doc, 'bump> {
     image_cache: RefCell<ImageCacheMap>,
     doc_media_cache: Option<&'doc DocumentMediaCache>,
     cs_cache: RefCell<HashMap<Vec<u8>, ColorSpace>>,
-    default_device_cs: RefCell<Option<[Option<ColorSpace>; 3]>>,
+    default_device_cs: RefCell<Option<([Option<ColorSpace>; 3], u64)>>,
     xobject_kind_cache: RefCell<HashMap<Vec<u8>, CachedXObjKind>>,
     smask_cache: std::rc::Rc<RefCell<HashMap<SmaskCacheKey, Arc<SoftMaskBuffer>>>>,
     tiling_cache: std::rc::Rc<RefCell<HashMap<TilingCacheKey, TilingPatternData>>>,
     form_calls: std::rc::Rc<Cell<usize>>,
     inline_tiling_visits: std::rc::Rc<RefCell<HashMap<u32, u32>>>,
 }
-
-// SAFETY: `PageTransducerCtx` is accessed synchronously during L1d ring streaming (parallel
-// pure-vector prefix-sum chunks bypass resource callbacks completely when `has_barrier` is false).
-unsafe impl Sync for PageTransducerCtx<'_, '_> {}
 
 impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
     fn resolve_stream_meta(&self, val: RawVal) -> Option<StreamMeta> {
@@ -1110,15 +1318,92 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         Some((resolved, obj_id))
     }
 
+    fn ensure_default_device_cs(&self) {
+        if self.default_device_cs.borrow().is_some() {
+            return;
+        }
+        let names: [&[u8]; 3] = [b"DefaultGray", b"DefaultRGB", b"DefaultCMYK"];
+        let mut defaults: [Option<ColorSpace>; 3] = [None, None, None];
+        let mut has_any = false;
+        let mut sig: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_u64 = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        let mix_bytes = |h: &mut u64, bs: &[u8]| {
+            for &b in bs {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for (slot, name) in names.iter().enumerate() {
+            if let Some((val, oid)) = self.lookup_resource(Atom::COLOR_SPACE, name) {
+                has_any = true;
+                mix_u64(&mut sig, (slot as u64) + 1);
+                if let Some(o) = oid {
+                    mix_u64(&mut sig, o.0 as u64);
+                }
+                if let Some(arr_ref) = val.as_array() {
+                    let arena = self.arena.borrow();
+                    for &el in arena.array_slice(arr_ref) {
+                        if let Some(r) = el.as_ref() {
+                            mix_u64(&mut sig, r.obj_id().0 as u64);
+                        } else if let Some(a) = el.as_atom() {
+                            mix_u64(&mut sig, a.0 as u64);
+                        } else if let Some(f) = el.as_f32() {
+                            mix_u64(&mut sig, f.to_bits() as u64);
+                        }
+                    }
+                } else if let Some(a) = val.as_atom() {
+                    mix_u64(&mut sig, a.0 as u64);
+                }
+                let cs = self.parse_color_space_val_inner(val, 0, false);
+                let dbg = format!("{cs:?}");
+                mix_bytes(&mut sig, dbg.as_bytes());
+                defaults[slot] = Some(cs);
+            }
+        }
+        let final_sig = if has_any {
+            if sig == 0 { 1 } else { sig }
+        } else {
+            0
+        };
+        *self.default_device_cs.borrow_mut() = Some((defaults, final_sig));
+    }
+
+    fn default_cs_sig(&self) -> u64 {
+        self.ensure_default_device_cs();
+        self.default_device_cs
+            .borrow()
+            .as_ref()
+            .map_or(0, |&(_, sig)| sig)
+    }
+
     fn parse_color_space_val(&self, val: RawVal, depth: u32) -> ColorSpace {
+        self.parse_color_space_val_inner(val, depth, true)
+    }
+
+    fn parse_color_space_val_inner(
+        &self,
+        val: RawVal,
+        depth: u32,
+        remap_defaults: bool,
+    ) -> ColorSpace {
         if depth > 6 {
             return ColorSpace::DeviceRGB;
         }
+        let resolve_device = |slot: u8, fallback: ColorSpace| -> ColorSpace {
+            if remap_defaults {
+                self.resolve_default_device_cs(slot).unwrap_or(fallback)
+            } else {
+                fallback
+            }
+        };
         if let Some(a) = val.as_atom() {
             return match a {
-                Atom::DEVICE_GRAY | Atom::G => ColorSpace::DeviceGray,
-                Atom::DEVICE_RGB | Atom::RGB => ColorSpace::DeviceRGB,
-                Atom::DEVICE_CMYK | Atom::CMYK => ColorSpace::DeviceCMYK,
+                Atom::DEVICE_GRAY | Atom::G => resolve_device(0, ColorSpace::DeviceGray),
+                Atom::DEVICE_RGB | Atom::RGB => resolve_device(1, ColorSpace::DeviceRGB),
+                Atom::DEVICE_CMYK | Atom::CMYK => resolve_device(2, ColorSpace::DeviceCMYK),
                 Atom::PATTERN => ColorSpace::Pattern(None),
                 _ => ColorSpace::DeviceRGB,
             };
@@ -1139,9 +1424,9 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             return ColorSpace::DeviceRGB;
         };
         match cs_kind {
-            Atom::DEVICE_GRAY | Atom::G => ColorSpace::DeviceGray,
-            Atom::DEVICE_RGB | Atom::RGB => ColorSpace::DeviceRGB,
-            Atom::DEVICE_CMYK | Atom::CMYK => ColorSpace::DeviceCMYK,
+            Atom::DEVICE_GRAY | Atom::G => resolve_device(0, ColorSpace::DeviceGray),
+            Atom::DEVICE_RGB | Atom::RGB => resolve_device(1, ColorSpace::DeviceRGB),
+            Atom::DEVICE_CMYK | Atom::CMYK => resolve_device(2, ColorSpace::DeviceCMYK),
             Atom::CAL_GRAY => {
                 let mut gamma = 1.0f32;
                 if let Some(&v1) = items.get(1) {
@@ -1268,8 +1553,8 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                         .ok()
                 };
                 let base = base_val
-                    .map(|v| self.parse_color_space_val(v, depth + 1))
-                    .unwrap_or(ColorSpace::DeviceRGB);
+                    .map(|v| self.parse_color_space_val_inner(v, depth + 1, remap_defaults))
+                    .unwrap_or_else(|| resolve_device(1, ColorSpace::DeviceRGB));
                 let hival = items[2].as_i64().unwrap_or(255).clamp(0, 255) as u8;
                 let lut_val = {
                     let mut arena = self.arena.borrow_mut();
@@ -1305,9 +1590,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                         .resolve(items[2], &mut arena, &mut cache, &dec)
                         .ok()
                 };
+                // ISO 32000-1 §8.6.5.6: Default colour spaces remap device alternate spaces of
+                // `Separation`/`DeviceN` unless the space is itself being parsed as a `/Default*`
+                // definition (`remap_defaults == false`).
                 let alt = alt_val
-                    .map(|v| self.parse_color_space_val(v, depth + 1))
-                    .unwrap_or(ColorSpace::DeviceRGB);
+                    .map(|v| self.parse_color_space_val_inner(v, depth + 1, remap_defaults))
+                    .unwrap_or_else(|| resolve_device(1, ColorSpace::DeviceRGB));
                 let func_val = {
                     let mut arena = self.arena.borrow_mut();
                     let mut cache = self.cache.borrow_mut();
@@ -1375,7 +1663,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                     };
                     if let Some(rv) = resolved {
                         return ColorSpace::Pattern(Some(Box::new(
-                            self.parse_color_space_val(rv, depth + 1),
+                            self.parse_color_space_val_inner(rv, depth + 1, remap_defaults),
                         )));
                     }
                 }
@@ -2020,6 +2308,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 flags: 0,
                 cid_is_unicode: false,
                 cjk_ordering: CjkFallbackOrdering::None,
+                cid_to_unicode: None,
             });
             let diff_names: HashMap<u8, String> = differences.iter().cloned().collect();
             let rf = Arc::new(ResolvedFont {
@@ -2068,6 +2357,8 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         let mut cid_w2: Vec<(u16, u16, f32, f32, f32)> = Vec::new();
         let mut cid_to_gid_map: Option<Arc<Vec<u8>>> = None;
         let mut cjk_ordering = CjkFallbackOrdering::None;
+        let mut adobe_cjk_ordering = CjkOrdering::None;
+        let mut cmap_name_ordering = CjkOrdering::None;
 
         let mut target_dict = font_dict;
         let mut predefined_adobe_cmap: Option<Arc<Type0CMap>> = None;
@@ -2096,6 +2387,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                         if s.ends_with("-V") || s == "V" {
                             is_vertical = true;
                         }
+                        cmap_name_ordering = infer_cjk_ordering_from_cmap_name(s.as_bytes());
                         predefined_cmap = PredefinedCMap::from_name(s.as_bytes());
                         predefined_adobe_cmap = load_predefined_adobe_cmap(s.as_bytes());
                         if let Some(ref acm) = predefined_adobe_cmap
@@ -2163,7 +2455,9 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                         )
                         && let Ok(ob) = arena.decode_string(self.doc.data, ord)
                     {
-                        cjk_ordering = match CjkOrdering::from_ordering_bytes(&ob) {
+                        let ord_enum = CjkOrdering::from_ordering_bytes(&ob);
+                        adobe_cjk_ordering = ord_enum;
+                        cjk_ordering = match ord_enum {
                             CjkOrdering::Japan1 => CjkFallbackOrdering::Japan1,
                             CjkOrdering::Gb1 => CjkFallbackOrdering::Gb1,
                             CjkOrdering::Cns1 => CjkFallbackOrdering::Cns1,
@@ -2452,6 +2746,39 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             decode_to_unicode()
         };
 
+        // For non-embedded CJK CID fonts, resolve CJK fallback ordering from CIDSystemInfo,
+        // predefined CMap name, or `/BaseFont` name, and attach the Adobe CID -> Unicode table
+        // whenever CIDs belong to an Adobe CJK character collection.
+        if is_cid {
+            if adobe_cjk_ordering == CjkOrdering::None && cmap_name_ordering != CjkOrdering::None {
+                adobe_cjk_ordering = cmap_name_ordering;
+            }
+            if cjk_ordering == CjkFallbackOrdering::None {
+                let inferred = if adobe_cjk_ordering != CjkOrdering::None {
+                    adobe_cjk_ordering
+                } else {
+                    infer_cjk_ordering_from_font_name(&base_font)
+                };
+                cjk_ordering = match inferred {
+                    CjkOrdering::Japan1 => CjkFallbackOrdering::Japan1,
+                    CjkOrdering::Gb1 => CjkFallbackOrdering::Gb1,
+                    CjkOrdering::Cns1 => CjkFallbackOrdering::Cns1,
+                    CjkOrdering::Korea1 => CjkFallbackOrdering::Korea1,
+                    CjkOrdering::None => CjkFallbackOrdering::None,
+                };
+            }
+        }
+        let use_adobe_cmap_fallback = is_cid
+            && custom_cmap.is_none()
+            && !predefined_cmap.is_active()
+            && predefined_adobe_cmap.is_some();
+        let adobe_c2u =
+            if is_cid && adobe_cjk_ordering != CjkOrdering::None && !predefined_cmap.is_active() {
+                adobe_cid_to_unicode(adobe_cjk_ordering)
+            } else {
+                None
+            };
+
         // Embedded CID fonts using predefined Adobe CJK CMaps map character codes directly to
         // Adobe CIDs (for CFF CID charsets and TrueType `/CIDToGIDMap`), NOT Unicode BMP.
         // Only non-embedded system CJK fallback fonts decode predefined CMaps to Unicode!
@@ -2470,12 +2797,13 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 flags,
                 cid_is_unicode: cid_is_unicode_initial,
                 cjk_ordering,
+                cid_to_unicode: adobe_c2u,
             },
             font_data.clone(),
         );
         if skip_cid_tu && loaded.is_fallback() {
             let tu_fb = decode_to_unicode();
-            if tu_fb.is_some() || !cid_is_unicode_initial {
+            if tu_fb.is_some() || !cid_is_unicode_initial || adobe_c2u.is_some() {
                 loaded = LoadedFont::load_cached_arc(
                     &FontLoadSpec {
                         base_font: &base_font,
@@ -2489,12 +2817,13 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                         flags,
                         cid_is_unicode: predefined_cmap.is_active(),
                         cjk_ordering,
+                        cid_to_unicode: adobe_c2u,
                     },
                     font_data.clone(),
                 );
             }
         }
-        if !loaded.is_fallback()
+        if (!loaded.is_fallback() || use_adobe_cmap_fallback)
             && custom_cmap.is_none()
             && let Some(acm) = predefined_adobe_cmap
         {
@@ -2873,6 +3202,8 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             && gs.smask_idx.is_none()
             && gs.blend_mode == PdfBlendMode::Normal
             && (gs.fill_alpha - 1.0).abs() < 1e-4
+            && gs.fill_pattern.is_none()
+            && gs.stroke_pattern.is_none()
             && eff_ctm.is_axis_aligned();
         let sx_q = (eff_ctm.0[0].hypot(eff_ctm.0[1]) * 1024.0)
             .round()
@@ -2880,6 +3211,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         let sy_q = (eff_ctm.0[2].hypot(eff_ctm.0[3]) * 1024.0)
             .round()
             .clamp(0.0, i32::MAX as f64) as i32;
+        let stroke_style_sig = hash_form_stroke_style(gs);
         let tmpl_key: FormTemplateKey = (
             form_id.0,
             pack_fill_color(gs),
@@ -2891,6 +3223,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             gs.text.font_size.to_bits(),
             sx_q,
             sy_q,
+            stroke_style_sig,
         );
 
         // Template instancing fast path for repeated `/FmX Do` calls with matching inherited state!
@@ -2906,7 +3239,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         let fh = bbox.height() as f64;
         let px_w = (eff_ctm.0[0] * fw).hypot(eff_ctm.0[1] * fw);
         let px_h = (eff_ctm.0[2] * fh).hypot(eff_ctm.0[3] * fh);
-        if px_w < 0.2 && px_h < 0.2 {
+        if px_w < 1e-4 && px_h < 1e-4 {
             return Ok(());
         }
 
@@ -2977,6 +3310,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 && dmc.get_form_normal_only(form_id.0) != Some(false);
 
             if (can_cache_isolated || can_cache_non_isolated)
+                && !dmc.form_has_hairline(form_id.0)
                 && (is_root_blend_dag || dmc.should_cache_form_bitmap(form_id.0))
             {
                 let state_sig = hash_form_state(gs);
@@ -3168,7 +3502,19 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             Err(_) => None,
                             Ok(()) => {
                                 sub_state.finish(&mut sub_page);
-                                let ok_to_cache = if can_cache_isolated {
+                                // Device-resolution hairlines (`0 w`, ISO 32000-1 §8.4.3.2) are
+                                // invariant to CTM scale and must not be cached in supersampled
+                                // mipmap bitmaps where downsampling shrinks them below 1 device px.
+                                let resampled_hairline = sub_state.used_hairline_stroke
+                                    && !page_aligned_root
+                                    && ((tw_u32 as f64 - px_w).abs() > 0.5
+                                        || (th_u32 as f64 - px_h).abs() > 0.5);
+                                if resampled_hairline {
+                                    dmc.mark_form_has_hairline(form_id.0);
+                                }
+                                let ok_to_cache = if resampled_hairline {
+                                    false
+                                } else if can_cache_isolated {
                                     true
                                 } else {
                                     let normal_only =
@@ -3471,6 +3817,14 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         } else if is_plain_reusable
             && form_end_idx >= form_start_idx
             && form_end_idx - form_start_idx <= 4096
+            && dev_bbox.x0 >= gs.scissor.x0 as f32 - 1e-3
+            && dev_bbox.y0 >= gs.scissor.y0 as f32 - 1e-3
+            && dev_bbox.x1 <= gs.scissor.x1 as f32 + 1e-3
+            && dev_bbox.y1 <= gs.scissor.y1 as f32 + 1e-3
+            && dev_bbox.x0 >= -1e-3
+            && dev_bbox.y0 >= -1e-3
+            && dev_bbox.x1 <= page.page_width_px() as f32 + 1e-3
+            && dev_bbox.y1 <= page.page_height_px() as f32 + 1e-3
         {
             self.form_templates.borrow_mut().insert(
                 tmpl_key,
@@ -3864,7 +4218,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         // On pages cropped to a strict sub-region of a wider MediaBox (e.g. 2-page spreads where
         // many XObjects lie on the cropped-out facing page), skip speculative prefetch so
         // `render_image_obj` decodes only the non-culled visible images.
-        if xobj_refs.len() < 2 || is_strict_cropped {
+        if xobj_refs.len() < 2 || is_strict_cropped || self.default_cs_sig() != 0 {
             return;
         }
 
@@ -4202,8 +4556,9 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         };
 
         use rayon::prelude::*;
-        let results: Vec<Option<(u32, u32, u32, TransducedImage)>> =
-            pedefeitor_core::EnginePools::global().install_primary(|| {
+        type PredecodedImgEntry = (u32, u32, u32, TransducedImage, bool);
+        let results: Vec<Option<PredecodedImgEntry>> = pedefeitor_core::EnginePools::global()
+            .install_primary(|| {
                 jobs.par_iter()
                     .map(|job| {
                         let is_jpx = job.filters.as_slice() == [Atom::JPX_DECODE];
@@ -4477,13 +4832,14 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             job.w,
                             job.h,
                             TransducedImage::rgba8(out_w, out_h, slab),
+                            job.smask.is_some(),
                         ))
                     })
                     .collect()
             });
 
         for item in results.into_iter().flatten() {
-            dmc.insert_predecoded_image(item.0, item.1, item.2, item.3);
+            dmc.insert_predecoded_image(item.0, item.1, item.2, item.3, item.4);
         }
     }
 
@@ -4508,13 +4864,18 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
 
         let req_w_bucket = req_w.next_power_of_two();
         let req_h_bucket = req_h.next_power_of_two();
+        let default_cs_sig = self.default_cs_sig();
 
         if let Some(oid) = obj_id
-            && let Some(&(img_idx, paint_idx, one_bpp)) =
-                self.image_cache
-                    .borrow()
-                    .get(&(oid.0, req_w_bucket, req_h_bucket))
+            && let Some(&(img_idx, paint_idx, one_bpp, has_own_smask)) = self
+                .image_cache
+                .borrow()
+                .get(&(oid.0, req_w_bucket, req_h_bucket, default_cs_sig))
         {
+            let prev_sm = page.active_smask_idx;
+            if has_own_smask {
+                page.active_smask_idx = None;
+            }
             page.emit_image_quad(
                 img_idx,
                 paint_idx,
@@ -4526,6 +4887,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 false,
                 gs.fill_alpha,
             );
+            page.active_smask_idx = prev_sm;
             return Ok(());
         }
 
@@ -4533,9 +4895,13 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         // across pages of the same document with zero pixel copies via `Arc<PageAlignedSlab<u8>>`!)
         if let Some(oid) = obj_id
             && let Some(dmc) = self.doc_media_cache
-            && let Some((cached_img, is_one_bpp)) =
-                dmc.get(oid.0, req_w_bucket, req_h_bucket).or_else(|| {
-                    let (cw, ch, img) = dmc.get_predecoded_image(oid.0)?;
+            && let Some((cached_img, is_one_bpp, has_own_smask)) = dmc
+                .get(oid.0, req_w_bucket, req_h_bucket, default_cs_sig)
+                .or_else(|| {
+                    if default_cs_sig != 0 {
+                        return None;
+                    }
+                    let (cw, ch, img, own_sm) = dmc.get_predecoded_image(oid.0)?;
                     let (iw, ih) = img.dimensions();
                     // Accept reduced-IDCT predecoded images within `select_jpeg_scale`'s
                     // `0.50 / 0.58 = 0.862` tolerance to avoid redundant double-decoding.
@@ -4545,7 +4911,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             || (iw <= req_w.saturating_mul(2).max(256)
                                 && ih <= req_h.saturating_mul(2).max(256)))
                     {
-                        Some((img, false))
+                        Some((img, false, own_sm))
                     } else {
                         None
                     }
@@ -4578,9 +4944,13 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 params2: tint_rgba,
             });
             self.image_cache.borrow_mut().insert(
-                (oid.0, req_w_bucket, req_h_bucket),
-                (img_idx, paint_idx, is_one_bpp),
+                (oid.0, req_w_bucket, req_h_bucket, default_cs_sig),
+                (img_idx, paint_idx, is_one_bpp, has_own_smask),
             );
+            let prev_sm = page.active_smask_idx;
+            if has_own_smask {
+                page.active_smask_idx = None;
+            }
             page.emit_image_quad(
                 img_idx,
                 paint_idx,
@@ -4592,6 +4962,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 false,
                 gs.fill_alpha,
             );
+            page.active_smask_idx = prev_sm;
             return Ok(());
         }
 
@@ -4603,6 +4974,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             cs_val,
             decode_arr,
             smask_ref,
+            smask_in_data,
             mask_stream_ref,
             color_key_mask,
         ) = {
@@ -4647,6 +5019,15 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 .dict_get(d, Atom::SMASK)
                 .and_then(RawVal::as_ref)
                 .map(|r| r.obj_id());
+            let smask_in_data = {
+                let smid_atom = arena.intern(b"SMaskInData");
+                self.doc
+                    .dict_get_resolved(d, smid_atom, &mut arena, &mut cache, &dec)
+                    .ok()
+                    .flatten()
+                    .and_then(RawVal::as_i64)
+                    .unwrap_or(0)
+            };
             let mut mask_stream_ref: Option<ObjId> = None;
             let mut color_key_mask: Option<Vec<u32>> = None;
             if smask_ref.is_none()
@@ -4670,7 +5051,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             }
             drop(arena);
             drop(cache);
-            let decode_arr = self.read_f32_vec_capped(d, Atom::DECODE, 32);
+            let decode_arr = self.read_f32_vec_capped(d, Atom::DECODE, 64);
             (
                 w_i64,
                 h_i64,
@@ -4679,6 +5060,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 cs_val,
                 decode_arr,
                 smask_ref,
+                smask_in_data,
                 mask_stream_ref,
                 color_key_mask,
             )
@@ -4690,7 +5072,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         let h = h_i64 as u32;
         let raw_pixels_u64 = (w as u64).saturating_mul(h as u64);
         let max_raw_pixels: u64 = if bpc == 1 {
-            300_000_000
+            1_000_000_000
         } else {
             128 * 1024 * 1024
         };
@@ -4701,9 +5083,19 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             && raw_pixels_u64 > 4 * 1024 * 1024
             && raw_pixels_u64 <= 10_000_000_000
             && color_key_mask.is_none();
-        if !can_stream_giant_8bit && raw_pixels_u64 > max_raw_pixels {
+        let can_stream_giant_1bit_mask = is_mask
+            && bpc == 1
+            && w <= 100_000
+            && h <= 100_000
+            && raw_pixels_u64 > 4 * 1024 * 1024
+            && raw_pixels_u64 <= 4_000_000_000;
+        if !can_stream_giant_8bit && !can_stream_giant_1bit_mask && raw_pixels_u64 > max_raw_pixels
+        {
             return Ok(());
         }
+        // ISO 32000-1 §11.6.5.3 / Table 89: An image's own `/SMask` (or JPX `/SMaskInData > 0`)
+        // supersedes any soft mask active in the graphics state.
+        let has_own_smask = smask_ref.is_some() || smask_in_data > 0;
 
         let cs = if is_mask {
             ColorSpace::DeviceGray
@@ -5364,6 +5756,33 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 (rgba, out_w, out_h)
             };
             (TransducedImage::rgba8(fw, fh, rgba), false)
+        } else if can_stream_giant_1bit_mask
+            && let Some(mode) = classify_stream_filter_mode(&filters, &parms)
+        {
+            // Fast Path D2: O(1)-RAM Streaming Giant 1-bpc Stencil `ImageMask` POPCNT Downsampler.
+            let est_uncompressed = (w as u64).div_ceil(8).saturating_mul(h as u64);
+            let ratio_cap = (effective_raw.len() as u64)
+                .saturating_mul(1032)
+                .max(self.doc.limits.max_stream_bytes as u64);
+            if est_uncompressed > ratio_cap {
+                return Ok(());
+            }
+            let out_w = req_w.clamp(1, w).min(4096);
+            let out_h = req_h.clamp(1, h).min(4096);
+            let invert = decode_arr.len() >= 2 && decode_arr[0] > decode_arr[1];
+            let mut reader = pedefeitor_codec::open_stream_reader(effective_raw, mode);
+            let Some(rgba) = stream_downsample_giant_1bit_mask(
+                &mut *reader,
+                w,
+                h,
+                out_w,
+                out_h,
+                invert,
+                gs.fill_rgb,
+            ) else {
+                return Ok(());
+            };
+            (TransducedImage::rgba8(out_w, out_h, rgba), false)
         } else {
             let specs =
                 self.build_full_filter_specs(meta.dict, &filters, &parms, w as usize, h as usize);
@@ -5377,7 +5796,22 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 Err(PdfError::Codec { .. }) => return Ok(()),
                 Err(e) => return Err(e),
             };
-            let (rgba, base_w, base_h) = if (w as u64).saturating_mul(h as u64) > 4 * 1024 * 1024
+            let (rgba, base_w, base_h) = if is_mask
+                && bpc == 1
+                && raw_pixels_u64 > 4 * 1024 * 1024
+                && (req_w < w || req_h < h)
+            {
+                let ow = req_w.clamp(1, w).min(4096);
+                let oh = req_h.clamp(1, h).min(4096);
+                let invert = decode_arr.len() >= 2 && decode_arr[0] > decode_arr[1];
+                let mut cur = std::io::Cursor::new(decoded.as_slice());
+                let Some(slab) =
+                    stream_downsample_giant_1bit_mask(&mut cur, w, h, ow, oh, invert, gs.fill_rgb)
+                else {
+                    return Ok(());
+                };
+                (slab, ow, oh)
+            } else if (w as u64).saturating_mul(h as u64) > 4 * 1024 * 1024
                 && (req_w < w || req_h < h)
                 && !is_mask
                 && color_key_mask.is_none()
@@ -5444,7 +5878,18 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             && !is_mask
             && let Some(dmc) = self.doc_media_cache
         {
-            dmc.insert(oid.0, req_w_bucket, req_h_bucket, img.clone(), is_one_bpp);
+            dmc.insert(
+                oid.0,
+                req_w_bucket,
+                req_h_bucket,
+                default_cs_sig,
+                img.clone(),
+                is_one_bpp,
+                has_own_smask,
+            );
+        }
+        if is_mask && matches!(gs.fill_pattern, Some(ActivePattern::Empty)) {
+            return Ok(());
         }
         // ISO 32000-1 §8.9.6.2: A stencil `/ImageMask true` painted with an active Pattern
         // (`Shading` or `Tiling`) stencils the pattern through the 1-bit mask via a tight-bbox
@@ -5527,8 +5972,10 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 let mut unit_pb = crate::path_emit::TransducePathBuilder::default();
                 unit_pb.rect(0.0, 0.0, 1.0, 1.0);
                 match gs.fill_pattern {
-                    Some(ActivePattern::Tiling { obj_id }) => {
-                        let _ = self.paint_tiling_pattern(obj_id, &unit_pb, false, gs, atlas, page);
+                    Some(ActivePattern::Tiling { obj_id, base_ctm }) => {
+                        let _ = self.paint_tiling_pattern(
+                            obj_id, base_ctm, &unit_pb, false, gs, atlas, page,
+                        );
                     }
                     Some(ActivePattern::Shading { .. }) => {
                         crate::path_emit::transduce_fill_path(&unit_pb, false, gs, atlas, page);
@@ -5563,11 +6010,20 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             && !is_mask
         {
             self.image_cache.borrow_mut().insert(
-                (oid.0, req_w.next_power_of_two(), req_h.next_power_of_two()),
-                (img_idx, paint_idx, is_one_bpp),
+                (
+                    oid.0,
+                    req_w.next_power_of_two(),
+                    req_h.next_power_of_two(),
+                    default_cs_sig,
+                ),
+                (img_idx, paint_idx, is_one_bpp, has_own_smask),
             );
         }
 
+        let prev_sm = page.active_smask_idx;
+        if has_own_smask {
+            page.active_smask_idx = None;
+        }
         page.emit_image_quad(
             img_idx,
             paint_idx,
@@ -5579,6 +6035,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             is_mask,
             gs.fill_alpha,
         );
+        page.active_smask_idx = prev_sm;
         Ok(())
     }
 
@@ -5656,7 +6113,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             (sw, sh, sbpc, sm_im, sm_decode, sm_matte_raw)
         };
         let max_sm_pixels: u64 = if sbpc == 1 {
-            300_000_000
+            1_000_000_000
         } else {
             128 * 1024 * 1024
         };
@@ -6187,9 +6644,17 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         }
     }
 
-    /// Parse a PDF `/Shading` dictionary (`ShadingType 2` Axial / `3` Radial) into a
-    /// `PaintShadingRecord` + 64-entry LUT in `page`, strictly enforcing ISO 32000-1 function arity.
-    fn build_shading_record(&self, sh_dict: DictRef, page: &mut TransducedPage) -> Option<u32> {
+    /// Build a PDF `ShadingType 2` (Axial) or `ShadingType 3` (Radial) paint, selecting either the
+    /// analytical GPU/CPU record when mathematically exact (single linear RGB/Gray exponential
+    /// function with axis-aligned bounds) or exact `f64` per-pixel evaluation otherwise.
+    fn build_axial_or_radial_shading(
+        &self,
+        sh_dict: DictRef,
+        ctm: Affine2DF64,
+        scissor: ScissorRect,
+        allow_background: bool,
+        page: &mut TransducedPage,
+    ) -> Option<AxialRadialPaint> {
         let dec = CodecStreamDecompressor;
         let (sh_type, cs_val, func_val, func_oid, extend) = {
             let mut arena = self.arena.borrow_mut();
@@ -6237,31 +6702,43 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         let cs = cs_val
             .map(|v| self.parse_color_space_val(v, 0))
             .unwrap_or(ColorSpace::DeviceRGB);
-        let coords = self.read_f32_vec(sh_dict, Atom::COORDS);
+        if is_none_color_space(&cs) {
+            return None;
+        }
+        let coords = self.read_f64_vec(sh_dict, Atom::COORDS, 8);
+        if (sh_type == 2 && coords.len() < 4) || (sh_type == 3 && coords.len() < 6) {
+            return None;
+        }
         let domain = {
-            let d = self.read_f32_vec(sh_dict, Atom::DOMAIN);
+            let d = self.read_f64_vec(sh_dict, Atom::DOMAIN, 4);
             if d.len() >= 2 {
                 [d[0], d[1]]
             } else {
                 [0.0, 1.0]
             }
         };
-        let bg = {
-            let b = self.read_f32_vec(sh_dict, Atom::BACKGROUND);
+        let max_steps = self.doc.limits.max_ps_steps;
+        let bg_f32: Option<[f32; 3]> = if allow_background {
+            let b = self.read_f32_vec_capped(sh_dict, Atom::BACKGROUND, 64);
             if !b.is_empty() {
-                let rgb = cs.to_srgb(&b, self.doc.limits.max_ps_steps);
-                [rgb[0], rgb[1], rgb[2], 1.0]
+                Some(cs.to_srgb(&b, max_steps))
             } else {
-                [0.0; 4]
+                None
             }
+        } else {
+            None
         };
+        let bg_rgba_f32 = bg_f32
+            .map(|rgb| [rgb[0], rgb[1], rgb[2], 1.0])
+            .unwrap_or([0.0; 4]);
+        let bg_rgba_u8 = bg_f32.map(|rgb| srgb_f32_to_u8(rgb, 1.0));
 
         let funcs = func_val
             .map(|fv| self.parse_shading_functions(fv, func_oid))
             .unwrap_or_default();
 
-        // ISO 32000-1 §8.7.4.5.4: Axial/Radial shadings strictly require 1-input function(s)
-        // whose combined output channels match `/ColorSpace` (`axial_shading_many_inputs`).
+        // ISO 32000-1 §8.7.4.5.3–4: Axial/Radial shadings require 1-input function(s) whose
+        // combined output channels match `/ColorSpace`.
         if funcs.is_empty() || funcs.iter().any(|f| f.in_channels() != 1) {
             return None;
         }
@@ -6270,43 +6747,462 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             return None;
         }
 
-        const LUT_N: u32 = 128;
-        let stop_offset = page.shading_colors.len() as u32;
-        for i in 0..LUT_N {
-            let u = i as f32 / (LUT_N - 1) as f32;
-            let t = domain[0] + u * (domain[1] - domain[0]);
-            let mut comps: SmallVec<[f32; 4]> = SmallVec::new();
-            for f in &funcs {
-                let out = f.eval(&[t], self.doc.limits.max_ps_steps);
-                comps.extend_from_slice(&out);
+        let sh_bbox_v = self.read_f64_vec(sh_dict, Atom::BBOX, 4);
+        let sh_bbox_f64 = if sh_bbox_v.len() >= 4 {
+            let x0 = sh_bbox_v[0].min(sh_bbox_v[2]);
+            let y0 = sh_bbox_v[1].min(sh_bbox_v[3]);
+            let x1 = sh_bbox_v[0].max(sh_bbox_v[2]);
+            let y1 = sh_bbox_v[1].max(sh_bbox_v[3]);
+            Some([x0, y0, x1, y1])
+        } else {
+            None
+        };
+        let sh_bbox_f32 = sh_bbox_f64.map(|b| [b[0] as f32, b[1] as f32, b[2] as f32, b[3] as f32]);
+
+        let is_linear_simple_fn = funcs.len() == 1
+            && matches!(funcs[0], PdfFunction::Exponential { n, .. } if (n - 1.0).abs() < 1e-6);
+        let is_linear_srgb_cs = matches!(cs, ColorSpace::DeviceRGB | ColorSpace::DeviceGray);
+        let coords_well_conditioned = coords.iter().all(|c| c.is_finite() && c.abs() < 1e5)
+            && if sh_type == 2 {
+                let dx = coords[2] - coords[0];
+                let dy = coords[3] - coords[1];
+                (dx * dx + dy * dy) > 1e-6
+            } else {
+                let dcx = coords[3] - coords[0];
+                let dcy = coords[4] - coords[1];
+                let dr = coords[5] - coords[2];
+                let scale = dcx * dcx + dcy * dcy + dr * dr;
+                let a = dcx * dcx + dcy * dcy - dr * dr;
+                scale > 1e-6 && (a.abs() < 1e-9 || a.abs() > 1e-3 * scale)
+            };
+        let bbox_axis_compatible =
+            sh_bbox_f64.is_none() || (ctm.is_axis_aligned() && bg_rgba_u8.is_none());
+
+        if is_linear_simple_fn
+            && is_linear_srgb_cs
+            && coords_well_conditioned
+            && bbox_axis_compatible
+        {
+            const LUT_N: u32 = 128;
+            let stop_offset = page.shading_colors.len() as u32;
+            for i in 0..LUT_N {
+                let u = i as f32 / (LUT_N - 1) as f32;
+                let t = (domain[0] + u as f64 * (domain[1] - domain[0])) as f32;
+                let out = funcs[0].eval(&[t], max_steps);
+                let rgb = cs.to_srgb(&out, max_steps);
+                page.shading_colors.push(ShadingColorEntry {
+                    rgba: [rgb[0], rgb[1], rgb[2], 1.0],
+                });
             }
-            let rgb = cs.to_srgb(&comps, self.doc.limits.max_ps_steps);
-            page.shading_colors.push(ShadingColorEntry {
-                rgba: [rgb[0], rgb[1], rgb[2], 1.0],
+            let rec = if sh_type == 2 {
+                PaintShadingRecord {
+                    header: [paint_kind::AXIAL, stop_offset, LUT_N, extend],
+                    params0: [
+                        coords[0] as f32,
+                        coords[1] as f32,
+                        coords[2] as f32,
+                        coords[3] as f32,
+                    ],
+                    params1: [domain[0] as f32, domain[1] as f32, 1.0, 0.0],
+                    params2: bg_rgba_f32,
+                }
+            } else {
+                PaintShadingRecord {
+                    header: [paint_kind::RADIAL, stop_offset, LUT_N, extend],
+                    params0: [
+                        coords[0] as f32,
+                        coords[1] as f32,
+                        coords[2] as f32,
+                        coords[3] as f32,
+                    ],
+                    params1: [
+                        coords[4] as f32,
+                        coords[5] as f32,
+                        domain[0] as f32,
+                        domain[1] as f32,
+                    ],
+                    params2: bg_rgba_f32,
+                }
+            };
+            return Some(AxialRadialPaint::Analytical {
+                paint_idx: page.push_paint(rec),
+                sh_bbox: sh_bbox_f32,
             });
         }
 
-        match sh_type {
-            2 if coords.len() >= 4 => {
-                let rec = PaintShadingRecord {
-                    header: [paint_kind::AXIAL, stop_offset, LUT_N, extend],
-                    params0: [coords[0], coords[1], coords[2], coords[3]],
-                    params1: [domain[0], domain[1], 1.0, 0.0],
-                    params2: bg,
-                };
-                Some(page.push_paint(rec))
-            }
-            3 if coords.len() >= 6 => {
-                let rec = PaintShadingRecord {
-                    header: [paint_kind::RADIAL, stop_offset, LUT_N, extend],
-                    params0: [coords[0], coords[1], coords[2], coords[3]],
-                    params1: [coords[4], coords[5], domain[0], domain[1]],
-                    params2: bg,
-                };
-                Some(page.push_paint(rec))
-            }
-            _ => None,
+        // Exact `f64` per-pixel evaluation into a tight-bbox premultiplied RGBA8 image.
+        let ctm_inv = ctm.inverse()?;
+        let mut dest_box = RectF32::new(
+            scissor.x0 as f32,
+            scissor.y0 as f32,
+            scissor.x1 as f32,
+            scissor.y1 as f32,
+        );
+        if bg_rgba_u8.is_none()
+            && let Some(sb) = sh_bbox_f32
+        {
+            let r = RectF32::new(sb[0], sb[1], sb[2], sb[3]);
+            dest_box = dest_box.intersect(ctm.transform_rect_f32(r));
         }
+        let pw = page.page_width_px() as i32;
+        let ph = page.page_height_px() as i32;
+        let bx0 = (dest_box.x0.floor() as i32).clamp(0, pw);
+        let by0 = (dest_box.y0.floor() as i32).clamp(0, ph);
+        let bx1 = (dest_box.x1.ceil() as i32).clamp(bx0, pw);
+        let by1 = (dest_box.y1.ceil() as i32).clamp(by0, ph);
+        if bx1 <= bx0 || by1 <= by0 {
+            return None;
+        }
+        let dev_w = (bx1 - bx0) as u32;
+        let dev_h = (by1 - by0) as u32;
+        let est_w = dev_w.min(4096);
+        let est_h = dev_h.min(4096);
+        let step_x = dev_w as f64 / est_w as f64;
+        let step_y = dev_h as f64 / est_h as f64;
+        let [ma, mb, mc, md, me, mf] = ctm_inv.0;
+        let ext0 = (extend & 1) != 0;
+        let ext1 = (extend & 2) != 0;
+        let dom0 = domain[0];
+        let dom_span = domain[1] - domain[0];
+        let out_px = bg_rgba_u8.unwrap_or([0, 0, 0, 0]);
+
+        let eval_t = |t: f64| -> [u8; 4] {
+            let mut comps: SmallVec<[f32; 32]> = SmallVec::new();
+            let tf = t as f32;
+            for f in &funcs {
+                comps.extend_from_slice(&f.eval(&[tf], max_steps));
+            }
+            let rgb = cs.to_srgb(&comps, max_steps);
+            srgb_f32_to_u8(rgb, 1.0)
+        };
+
+        let mut slab =
+            PageAlignedSlab::<u8>::for_overwrite((est_w as usize) * (est_h as usize) * 4);
+
+        if sh_type == 2 {
+            let (ax0, ay0, ax1, ay1) = (coords[0], coords[1], coords[2], coords[3]);
+            let dx = ax1 - ax0;
+            let dy = ay1 - ay0;
+            let denom = dx * dx + dy * dy;
+            if denom <= 1e-24 {
+                bg_rgba_u8?;
+                for px in slab.as_mut_slice().as_chunks_mut::<4>().0 {
+                    *px = out_px;
+                }
+            } else {
+                let inv_denom = 1.0 / denom;
+                let s_dx = (ma * step_x * dx + mb * step_x * dy) * inv_denom;
+                let s_dy = (mc * step_y * dx + md * step_y * dy) * inv_denom;
+                let s_at_origin = ((me - ax0) * dx + (mf - ay0) * dy) * inv_denom;
+                let px_base = bx0 as f64 + 0.5 * step_x;
+                let py_base = by0 as f64 + 0.5 * step_y;
+                let s_base = s_at_origin
+                    + ((ma * px_base + mc * py_base) * dx + (mb * px_base + md * py_base) * dy)
+                        * inv_denom;
+                let eval_s = |s: f64| -> [u8; 4] {
+                    if s < 0.0 {
+                        if ext0 { eval_t(dom0) } else { out_px }
+                    } else if s > 1.0 {
+                        if ext1 {
+                            eval_t(dom0 + dom_span)
+                        } else {
+                            out_px
+                        }
+                    } else {
+                        eval_t(dom0 + s * dom_span)
+                    }
+                };
+
+                if s_dx.abs() <= 1e-12 {
+                    // Vertical gradient: exact O(H) evaluations, one per scanline.
+                    let row_eval = |row: usize, dst_row: &mut [u8]| {
+                        let py = py_base + row as f64 * step_y;
+                        let col_px = eval_s(s_base + row as f64 * s_dy);
+                        if let Some(sb) = sh_bbox_f64 {
+                            let sx0 = ma * px_base + mc * py + me;
+                            let sy0 = mb * px_base + md * py + mf;
+                            let dsx = ma * step_x;
+                            let dsy = mb * step_x;
+                            for (col, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                let sx = sx0 + col as f64 * dsx;
+                                let sy = sy0 + col as f64 * dsy;
+                                if sx >= sb[0] && sx <= sb[2] && sy >= sb[1] && sy <= sb[3] {
+                                    *px = col_px;
+                                } else {
+                                    *px = out_px;
+                                }
+                            }
+                        } else {
+                            for px in dst_row.as_chunks_mut::<4>().0 {
+                                *px = col_px;
+                            }
+                        }
+                    };
+                    for (row, dst_row) in slab
+                        .as_mut_slice()
+                        .chunks_exact_mut(est_w as usize * 4)
+                        .enumerate()
+                    {
+                        row_eval(row, dst_row);
+                    }
+                } else if s_dy.abs() <= 1e-12 {
+                    // Horizontal gradient: exact O(W) evaluations, one per column.
+                    let mut col_lut = vec![[0u8; 4]; est_w as usize];
+                    for (col, slot) in col_lut.iter_mut().enumerate() {
+                        *slot = eval_s(s_base + col as f64 * s_dx);
+                    }
+                    if let Some(sb) = sh_bbox_f64 {
+                        for (row, dst_row) in slab
+                            .as_mut_slice()
+                            .chunks_exact_mut(est_w as usize * 4)
+                            .enumerate()
+                        {
+                            let py = py_base + row as f64 * step_y;
+                            let sx0 = ma * px_base + mc * py + me;
+                            let sy0 = mb * px_base + md * py + mf;
+                            let dsx = ma * step_x;
+                            let dsy = mb * step_x;
+                            for (col, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                                let sx = sx0 + col as f64 * dsx;
+                                let sy = sy0 + col as f64 * dsy;
+                                if sx >= sb[0] && sx <= sb[2] && sy >= sb[1] && sy <= sb[3] {
+                                    *px = col_lut[col];
+                                } else {
+                                    *px = out_px;
+                                }
+                            }
+                        }
+                    } else {
+                        let first_row: Vec<u8> =
+                            col_lut.iter().flat_map(|c| c.iter().copied()).collect();
+                        for dst_row in slab.as_mut_slice().chunks_exact_mut(est_w as usize * 4) {
+                            dst_row.copy_from_slice(&first_row);
+                        }
+                    }
+                } else {
+                    // General diagonal axial shading: direct exact evaluation (with viewport-tight
+                    // high-resolution sampling only for massive > 2M-px heavy PostScript grids).
+                    let has_heavy_ps = funcs
+                        .iter()
+                        .any(|f| matches!(f, PdfFunction::PostScript(p) if p.ops.len() > 64));
+                    let use_vis_lut =
+                        has_heavy_ps && (est_w as usize) * (est_h as usize) > 2_000_000;
+                    let vis_lut: Option<(f64, f64, Vec<[u8; 4]>)> = if use_vis_lut {
+                        let s00 = s_base;
+                        let s10 = s_base + (est_w.saturating_sub(1) as f64) * s_dx;
+                        let s01 = s_base + (est_h.saturating_sub(1) as f64) * s_dy;
+                        let s11 = s10 + (est_h.saturating_sub(1) as f64) * s_dy;
+                        let s_lo = s00.min(s10).min(s01).min(s11).clamp(0.0, 1.0);
+                        let s_hi = s00.max(s10).max(s01).max(s11).clamp(0.0, 1.0);
+                        if s_hi > s_lo + 1e-12 {
+                            const VIS_N: usize = 16_384;
+                            let mut lut = vec![[0u8; 4]; VIS_N];
+                            let span = s_hi - s_lo;
+                            for (i, slot) in lut.iter_mut().enumerate() {
+                                let s = s_lo + (i as f64 / (VIS_N - 1) as f64) * span;
+                                *slot = eval_t(dom0 + s * dom_span);
+                            }
+                            Some((s_lo, 1.0 / span, lut))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let eval_row = |row: usize, dst_row: &mut [u8]| {
+                        let py = py_base + row as f64 * step_y;
+                        let s_row = s_base + row as f64 * s_dy;
+                        let sx0 = ma * px_base + mc * py + me;
+                        let sy0 = mb * px_base + md * py + mf;
+                        let dsx = ma * step_x;
+                        let dsy = mb * step_x;
+                        for (col, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                            if let Some(sb) = sh_bbox_f64 {
+                                let sx = sx0 + col as f64 * dsx;
+                                let sy = sy0 + col as f64 * dsy;
+                                if sx < sb[0] || sx > sb[2] || sy < sb[1] || sy > sb[3] {
+                                    *px = out_px;
+                                    continue;
+                                }
+                            }
+                            let s = s_row + col as f64 * s_dx;
+                            if let Some((s_lo, inv_span, ref lut)) = vis_lut {
+                                if s < 0.0 {
+                                    *px = if ext0 { eval_t(dom0) } else { out_px };
+                                } else if s > 1.0 {
+                                    *px = if ext1 {
+                                        eval_t(dom0 + dom_span)
+                                    } else {
+                                        out_px
+                                    };
+                                } else {
+                                    let idx = (((s - s_lo) * inv_span).clamp(0.0, 1.0)
+                                        * (lut.len() - 1) as f64
+                                        + 0.5)
+                                        as usize;
+                                    *px = lut[idx.min(lut.len() - 1)];
+                                }
+                            } else {
+                                *px = eval_s(s);
+                            }
+                        }
+                    };
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if (est_w as usize) * (est_h as usize) >= 4096 {
+                        use rayon::prelude::*;
+                        pedefeitor_core::EnginePools::global().install_primary(|| {
+                            slab.as_mut_slice()
+                                .par_chunks_exact_mut(est_w as usize * 4)
+                                .enumerate()
+                                .for_each(|(row, dst_row)| eval_row(row, dst_row));
+                        });
+                    } else {
+                        for (row, dst_row) in slab
+                            .as_mut_slice()
+                            .chunks_exact_mut(est_w as usize * 4)
+                            .enumerate()
+                        {
+                            eval_row(row, dst_row);
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    for (row, dst_row) in slab
+                        .as_mut_slice()
+                        .chunks_exact_mut(est_w as usize * 4)
+                        .enumerate()
+                    {
+                        eval_row(row, dst_row);
+                    }
+                }
+            }
+        } else {
+            // Type 3 Radial shading: exact `f64` quadratic root solver (ISO 32000-1 §8.7.4.5.4).
+            let (cx0, cy0, r0) = (coords[0], coords[1], coords[2]);
+            let (cx1, cy1, r1) = (coords[3], coords[4], coords[5]);
+            let dcx = cx1 - cx0;
+            let dcy = cy1 - cy0;
+            let dr = r1 - r0;
+            let a = dcx * dcx + dcy * dcy - dr * dr;
+            let a_scale = (dcx * dcx + dcy * dcy + dr * dr).max(1.0);
+            let a_eps = 1e-12 * a_scale;
+            let b_eps = 1e-12 * a_scale.sqrt();
+            let px_base = bx0 as f64 + 0.5 * step_x;
+            let py_base = by0 as f64 + 0.5 * step_y;
+
+            let eval_row = |row: usize, dst_row: &mut [u8]| {
+                let py = py_base + row as f64 * step_y;
+                let sx0 = ma * px_base + mc * py + me;
+                let sy0 = mb * px_base + md * py + mf;
+                let dsx = ma * step_x;
+                let dsy = mb * step_x;
+                for (col, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let sx = sx0 + col as f64 * dsx;
+                    let sy = sy0 + col as f64 * dsy;
+                    if let Some(sb) = sh_bbox_f64
+                        && (sx < sb[0] || sx > sb[2] || sy < sb[1] || sy > sb[3])
+                    {
+                        *px = out_px;
+                        continue;
+                    }
+                    let dpx = sx - cx0;
+                    let dpy = sy - cy0;
+                    let b = -2.0 * (dpx * dcx + dpy * dcy + r0 * dr);
+                    let c = dpx * dpx + dpy * dpy - r0 * r0;
+                    let s_opt = if a.abs() <= a_eps {
+                        if b.abs() > b_eps {
+                            let s = -c / b;
+                            if r0 + s * dr >= -1e-9 && (s >= 0.0 || ext0) && (s <= 1.0 || ext1) {
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        let disc = b * b - 4.0 * a * c;
+                        if disc >= 0.0 {
+                            let sq = disc.sqrt();
+                            let s0 = (-b - sq) / (2.0 * a);
+                            let s1 = (-b + sq) / (2.0 * a);
+                            let (lo, hi) = if s0 <= s1 { (s0, s1) } else { (s1, s0) };
+                            if r0 + hi * dr >= -1e-9 && (hi >= 0.0 || ext0) && (hi <= 1.0 || ext1) {
+                                Some(hi)
+                            } else if r0 + lo * dr >= -1e-9
+                                && (lo >= 0.0 || ext0)
+                                && (lo <= 1.0 || ext1)
+                            {
+                                Some(lo)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(s) = s_opt {
+                        let sc = s.clamp(0.0, 1.0);
+                        *px = eval_t(dom0 + sc * dom_span);
+                    } else {
+                        *px = out_px;
+                    }
+                }
+            };
+
+            #[cfg(not(target_arch = "wasm32"))]
+            if (est_w as usize) * (est_h as usize) >= 4096 {
+                use rayon::prelude::*;
+                pedefeitor_core::EnginePools::global().install_primary(|| {
+                    slab.as_mut_slice()
+                        .par_chunks_exact_mut(est_w as usize * 4)
+                        .enumerate()
+                        .for_each(|(row, dst_row)| eval_row(row, dst_row));
+                });
+            } else {
+                for (row, dst_row) in slab
+                    .as_mut_slice()
+                    .chunks_exact_mut(est_w as usize * 4)
+                    .enumerate()
+                {
+                    eval_row(row, dst_row);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            for (row, dst_row) in slab
+                .as_mut_slice()
+                .chunks_exact_mut(est_w as usize * 4)
+                .enumerate()
+            {
+                eval_row(row, dst_row);
+            }
+        }
+
+        let img_idx = page.push_image(TransducedImage::rgba8(est_w, est_h, slab));
+        let paint_idx = page.push_paint(PaintShadingRecord {
+            header: [paint_kind::IMAGE, img_idx, 0, 0],
+            params0: [0.0, 0.0, 1.0, 1.0],
+            params1: [est_w as f32, est_h as f32, 0.0, 0.0],
+            params2: [1.0, 1.0, 1.0, 1.0],
+        });
+        let fwd_unit_to_dev = Affine2D::new(
+            dev_w as f32,
+            0.0,
+            0.0,
+            -(dev_h as f32),
+            bx0 as f32,
+            (by0 + dev_h as i32) as f32,
+        );
+        let out_box = RectF32::new(
+            bx0 as f32,
+            by0 as f32,
+            (bx0 + dev_w as i32) as f32,
+            (by0 + dev_h as i32) as f32,
+        );
+        Some(AxialRadialPaint::ExactImage {
+            paint_idx,
+            fwd_img: fwd_unit_to_dev,
+            dev_box: out_box,
+        })
     }
 
     /// Render a PDF `ShadingType 1` (Function-Based 2D Shading) at exact device-pixel resolution
@@ -6368,7 +7264,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
 
         let max_steps = self.doc.limits.max_ps_steps;
         let background_rgba: Option<[u8; 4]> = if allow_background {
-            let b = self.read_f32_vec_capped(sh_dict, Atom::BACKGROUND, 16);
+            let b = self.read_f32_vec_capped(sh_dict, Atom::BACKGROUND, 64);
             if !b.is_empty() {
                 let rgb = cs.to_srgb(&b, max_steps);
                 Some(srgb_f32_to_u8(rgb, 1.0))
@@ -6395,10 +7291,10 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             scissor.x1 as f32,
             scissor.y1 as f32,
         );
-        if let Some(sb) = sh_bbox {
-            dest_box = dest_box.intersect(ctm.transform_rect_f32(sb));
-        }
         if background_rgba.is_none() {
+            if let Some(sb) = sh_bbox {
+                dest_box = dest_box.intersect(ctm.transform_rect_f32(sb));
+            }
             let dom_rect =
                 RectF32::new(xmin as f32, ymin as f32, xmax as f32, ymax as f32).normalized();
             dest_box = dest_box.intersect(sh_to_dev.transform_rect_f32(dom_rect));
@@ -6466,7 +7362,11 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             || (sy as f32) > sb.y1)
                     {
                         let d = (col0 + lane) * 4;
-                        dst_row[d..d + 4].copy_from_slice(&[0, 0, 0, 0]);
+                        if let Some(bg) = background_rgba {
+                            dst_row[d..d + 4].copy_from_slice(&bg);
+                        } else {
+                            dst_row[d..d + 4].copy_from_slice(&[0, 0, 0, 0]);
+                        }
                         continue;
                     }
                     // Subtract `(mat_e, mat_f)` before multiplying by `mat_inv` linear part to
@@ -6489,6 +7389,25 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                     valid_mask |= 1u16 << lane;
                 }
                 if valid_mask != 0 {
+                    if total_out_ch > 4 {
+                        for lane in 0..lanes {
+                            if ((valid_mask >> lane) & 1) == 0 {
+                                continue;
+                            }
+                            let mut comps: SmallVec<[f32; 32]> = SmallVec::new();
+                            for f in &funcs {
+                                comps.extend_from_slice(
+                                    &f.eval(&[ux_arr[lane] as f32, uy_arr[lane] as f32], max_steps),
+                                );
+                            }
+                            let rgb = cs.to_srgb(&comps, max_steps);
+                            let px_u8 = srgb_f32_to_u8(rgb, 1.0);
+                            let d = (col0 + lane) * 4;
+                            dst_row[d..d + 4].copy_from_slice(&px_u8);
+                        }
+                        col0 += 16;
+                        continue;
+                    }
                     let mut out_ch = [[0.0f32; 16]; 4];
                     if all_ps {
                         if funcs.len() == 1 {
@@ -6715,14 +7634,14 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         let funcs = func_val
             .map(|fv| self.parse_shading_functions(fv, func_oid))
             .unwrap_or_default();
-        let decode = self.read_f32_vec_capped(sh_dict, Atom::DECODE, 64);
+        let decode = self.read_f32_vec_capped(sh_dict, Atom::DECODE, 128);
         let nc = if !funcs.is_empty() {
             1usize
         } else {
             cs.num_components().max(1)
         };
         let background_rgb = if allow_background {
-            let b = self.read_f32_vec_capped(sh_dict, Atom::BACKGROUND, 16);
+            let b = self.read_f32_vec_capped(sh_dict, Atom::BACKGROUND, 64);
             if !b.is_empty() {
                 let rgb = cs.to_srgb(&b, self.doc.limits.max_ps_steps);
                 let [r, g, b8, _] = srgb_f32_to_u8(rgb, 1.0);
@@ -6814,21 +7733,37 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 }
             } else {
                 let raw = self.decode_stream_obj(sh_meta, sh_oid).ok()?;
-                let tris = decode_gouraud_type5(
-                    &raw,
-                    bpc,
-                    bpcomp,
-                    vpr,
-                    &decode,
-                    nc,
-                    &cs,
-                    direct_srgb,
-                    ctm.to_f32(),
-                );
-                if tris.is_empty() && background_rgb.is_none() {
-                    return None;
+                if nc > 4 {
+                    rasterize_wide_gouraud_type5(
+                        &raw,
+                        bpc,
+                        bpcomp,
+                        vpr,
+                        &decode,
+                        nc,
+                        &color_map,
+                        ctm,
+                        dest_box,
+                        scissor,
+                        background_rgb,
+                    )?
+                } else {
+                    let tris = decode_gouraud_type5(
+                        &raw,
+                        bpc,
+                        bpcomp,
+                        vpr,
+                        &decode,
+                        nc,
+                        &cs,
+                        direct_srgb,
+                        ctm.to_f32(),
+                    );
+                    if tris.is_empty() && background_rgb.is_none() {
+                        return None;
+                    }
+                    rasterize_mesh_triangles(&tris, &color_map, dest_box, background_rgb)?
                 }
-                rasterize_mesh_triangles(&tris, &color_map, dest_box, background_rgb)?
             }
         } else if sh_type == 6 || sh_type == 7 {
             let raw = self.decode_stream_obj(sh_meta, sh_oid).ok()?;
@@ -6848,21 +7783,36 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             )?
         } else if sh_type == 4 {
             let raw = self.decode_stream_obj(sh_meta, sh_oid).ok()?;
-            let tris = decode_gouraud_type4(
-                &raw,
-                bpc,
-                bpcomp,
-                bpflag,
-                &decode,
-                nc,
-                &cs,
-                direct_srgb,
-                ctm.to_f32(),
-            );
-            if tris.is_empty() && background_rgb.is_none() {
-                return None;
+            if nc > 4 {
+                rasterize_wide_gouraud_type4(
+                    &raw,
+                    bpc,
+                    bpcomp,
+                    bpflag,
+                    &decode,
+                    nc,
+                    &color_map,
+                    ctm.to_f32(),
+                    dest_box,
+                    background_rgb,
+                )?
+            } else {
+                let tris = decode_gouraud_type4(
+                    &raw,
+                    bpc,
+                    bpcomp,
+                    bpflag,
+                    &decode,
+                    nc,
+                    &cs,
+                    direct_srgb,
+                    ctm.to_f32(),
+                );
+                if tris.is_empty() && background_rgb.is_none() {
+                    return None;
+                }
+                rasterize_mesh_triangles(&tris, &color_map, dest_box, background_rgb)?
             }
-            rasterize_mesh_triangles(&tris, &color_map, dest_box, background_rgb)?
         } else {
             return None;
         };
@@ -7377,6 +8327,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
     fn compile_tiling_pattern_data(
         &self,
         pat_obj_id: u32,
+        base_ctm: Affine2DF64,
         gs: &GraphicsState,
         atlas: &BandCurveAtlas,
     ) -> Option<TilingPatternData> {
@@ -7392,7 +8343,6 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             (gs.fill_rgb[1].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
             (gs.fill_rgb[2].clamp(0.0, 1.0) * 255.0 + 0.5) as u8,
         ];
-        let base_ctm = self.page_base_ctm.get();
         let ctm_q = [
             (base_ctm.0[0] * 1024.0).round() as i64,
             (base_ctm.0[1] * 1024.0).round() as i64,
@@ -8437,20 +9387,11 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
         if idx >= 3 {
             return None;
         }
-        if let Some(ref cached) = *self.default_device_cs.borrow() {
-            return cached[idx].clone();
-        }
-        let defaults = [
-            self.lookup_resource(Atom::COLOR_SPACE, b"DefaultGray")
-                .map(|(v, _)| self.parse_color_space_val(v, 0)),
-            self.lookup_resource(Atom::COLOR_SPACE, b"DefaultRGB")
-                .map(|(v, _)| self.parse_color_space_val(v, 0)),
-            self.lookup_resource(Atom::COLOR_SPACE, b"DefaultCMYK")
-                .map(|(v, _)| self.parse_color_space_val(v, 0)),
-        ];
-        let out = defaults[idx].clone();
-        *self.default_device_cs.borrow_mut() = Some(defaults);
-        out
+        self.ensure_default_device_cs();
+        self.default_device_cs
+            .borrow()
+            .as_ref()
+            .and_then(|(defaults, _)| defaults[idx].clone())
     }
 
     fn resolve_color_space(&self, name: &[u8]) -> Option<ColorSpace> {
@@ -8556,8 +9497,10 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
         let tw = gs.text.word_spacing as f64;
 
         let fill_color = pack_fill_color(gs);
-        let fill_is_none = gs.fill_pattern.is_none() && is_none_color_space(&gs.fill_cs);
-        let stroke_is_none = gs.stroke_pattern.is_none() && is_none_color_space(&gs.stroke_cs);
+        let fill_is_none = matches!(gs.fill_pattern, Some(ActivePattern::Empty))
+            || (gs.fill_pattern.is_none() && is_none_color_space(&gs.fill_cs));
+        let stroke_is_none = matches!(gs.stroke_pattern, Some(ActivePattern::Empty))
+            || (gs.stroke_pattern.is_none() && is_none_color_space(&gs.stroke_cs));
         let use_fill = matches!(render_mode, 0 | 2 | 4 | 6) && !fill_is_none;
         let use_stroke = matches!(render_mode, 1 | 2 | 5 | 6) && !stroke_is_none;
         let use_clip = matches!(render_mode, 4..=7);
@@ -8568,8 +9511,7 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             && font.type3.is_none()
             && eff_font_px < 0.12
             && (!use_stroke || (gs.line_width as f64) * gs.ctm.max_singular_value() < 0.12);
-        let need_glyph =
-            !oc_hidden && !subpixel_skip && (!invisible || use_clip || font.type3.is_some());
+        let need_glyph = !oc_hidden && !subpixel_skip && (!invisible || use_clip);
 
         // Fast advance-only path for invisible/sub-pixel 1-byte horizontal text runs.
         if !need_glyph
@@ -8592,8 +9534,8 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
 
         // Compile periodic tiling pattern once per text run when painting text with a tiling pattern.
         let cached_tiling_pat: Option<TilingPatternData> = if need_glyph && use_fill {
-            if let Some(ActivePattern::Tiling { obj_id }) = gs.fill_pattern {
-                self.compile_tiling_pattern_data(obj_id, gs, atlas)
+            if let Some(ActivePattern::Tiling { obj_id, base_ctm }) = gs.fill_pattern {
+                self.compile_tiling_pattern_data(obj_id, base_ctm, gs, atlas)
             } else {
                 None
             }
@@ -9066,9 +10008,30 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                                 if stroke_gs.line_width > 0.0 {
                                     stroke_gs.line_width *= rel_scale;
                                 }
-                                crate::path_emit::transduce_stroke_path_opts(
-                                    &pb, &stroke_gs, atlas, page, false,
-                                );
+                                if let Some(ActivePattern::Tiling { obj_id, base_ctm }) =
+                                    stroke_gs.stroke_pattern
+                                {
+                                    if let Some((expanded, post_fwd, alpha_mul)) =
+                                        crate::path_emit::expand_stroke_to_fill_path(
+                                            &pb, &stroke_gs, false,
+                                        )
+                                    {
+                                        let mut fill_gs = stroke_gs.clone();
+                                        fill_gs.ctm = post_fwd;
+                                        fill_gs.fill_rgb = stroke_gs.stroke_rgb;
+                                        fill_gs.fill_alpha =
+                                            (stroke_gs.stroke_alpha * alpha_mul).clamp(0.0, 1.0);
+                                        fill_gs.fill_pattern = stroke_gs.stroke_pattern;
+                                        self.paint_tiling_pattern(
+                                            obj_id, base_ctm, &expanded, false, &fill_gs, atlas,
+                                            page,
+                                        )?;
+                                    }
+                                } else {
+                                    crate::path_emit::transduce_stroke_path_opts(
+                                        &pb, &stroke_gs, atlas, page, false,
+                                    );
+                                }
                             }
                         }
                     }
@@ -9198,8 +10161,9 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                 .unwrap_or(0)
         };
         if sh_type == 1 {
+            // ISO 32000-1 Table 78: `/Background` applies only to shading patterns, never to `sh`.
             if let Some((paint_idx, fwd, dev_box)) =
-                self.build_function_shading_type1_paint(sh_dict, gs.ctm, gs.scissor, true, page)
+                self.build_function_shading_type1_paint(sh_dict, gs.ctm, gs.scissor, false, page)
             {
                 page.emit_shading_quad(
                     paint_idx,
@@ -9215,8 +10179,9 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
         }
         if matches!(sh_type, 4..=7) {
             if let Some(meta) = sh_meta
-                && let Some((paint_idx, fwd, dev_box)) = self
-                    .build_mesh_shading_paint(meta, sh_oid, sh_type, gs.ctm, gs.scissor, true, page)
+                && let Some((paint_idx, fwd, dev_box)) = self.build_mesh_shading_paint(
+                    meta, sh_oid, sh_type, gs.ctm, gs.scissor, false, page,
+                )
             {
                 page.emit_shading_quad(
                     paint_idx,
@@ -9230,30 +10195,49 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             }
             return Ok(());
         }
-        let Some(paint_idx) = self.build_shading_record(sh_dict, page) else {
+        let Some(built) =
+            self.build_axial_or_radial_shading(sh_dict, gs.ctm, gs.scissor, false, page)
+        else {
             return Ok(());
         };
-        let mut dev_box = RectF32::new(
-            gs.scissor.x0 as f32,
-            gs.scissor.y0 as f32,
-            gs.scissor.x1 as f32,
-            gs.scissor.y1 as f32,
-        );
-        let sh_bbox_v = self.read_f32_vec(sh_dict, Atom::BBOX);
-        if sh_bbox_v.len() >= 4 {
-            let sb =
-                RectF32::new(sh_bbox_v[0], sh_bbox_v[1], sh_bbox_v[2], sh_bbox_v[3]).normalized();
-            dev_box = dev_box.intersect(gs.ctm.transform_rect_f32(sb));
+        match built {
+            AxialRadialPaint::ExactImage {
+                paint_idx,
+                fwd_img,
+                dev_box,
+            } => {
+                page.emit_shading_quad(
+                    paint_idx,
+                    fwd_img,
+                    dev_box,
+                    gs.scissor,
+                    gs.blend_mode,
+                    gs.group_slot,
+                    gs.fill_alpha,
+                );
+            }
+            AxialRadialPaint::Analytical { paint_idx, sh_bbox } => {
+                let mut dev_box = RectF32::new(
+                    gs.scissor.x0 as f32,
+                    gs.scissor.y0 as f32,
+                    gs.scissor.x1 as f32,
+                    gs.scissor.y1 as f32,
+                );
+                if let Some(sb) = sh_bbox {
+                    let r = RectF32::new(sb[0], sb[1], sb[2], sb[3]);
+                    dev_box = dev_box.intersect(gs.ctm.transform_rect_f32(r));
+                }
+                page.emit_shading_quad(
+                    paint_idx,
+                    gs.ctm.to_f32(),
+                    dev_box,
+                    gs.scissor,
+                    gs.blend_mode,
+                    gs.group_slot,
+                    gs.fill_alpha,
+                );
+            }
         }
-        page.emit_shading_quad(
-            paint_idx,
-            gs.ctm.to_f32(),
-            dev_box,
-            gs.scissor,
-            gs.blend_mode,
-            gs.group_slot,
-            gs.fill_alpha,
-        );
         Ok(())
     }
 
@@ -9319,8 +10303,11 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
 
             if sh_type == 1 {
                 let full_sc = ScissorRect::full(page.page_width_px(), page.page_height_px());
-                let (paint_idx, fwd_img, _) = self
-                    .build_function_shading_type1_paint(sh_dict, pat_ctm, full_sc, false, page)?;
+                let Some((paint_idx, fwd_img, _)) =
+                    self.build_function_shading_type1_paint(sh_dict, pat_ctm, full_sc, true, page)
+                else {
+                    return Some(ActivePattern::Empty);
+                };
                 let inv = TransformEntry::from_forward_affine(fwd_img)
                     .unwrap_or(TransformEntry::IDENTITY);
                 let shading_ctm_idx = page.push_transform(inv);
@@ -9331,11 +10318,15 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                 });
             }
             if matches!(sh_type, 4..=7) {
-                let meta = sh_meta?;
+                let Some(meta) = sh_meta else {
+                    return Some(ActivePattern::Empty);
+                };
                 let full_sc = ScissorRect::full(page.page_width_px(), page.page_height_px());
-                let (paint_idx, fwd_img, _) = self.build_mesh_shading_paint(
-                    meta, sh_oid, sh_type, pat_ctm, full_sc, false, page,
-                )?;
+                let Some((paint_idx, fwd_img, _)) = self
+                    .build_mesh_shading_paint(meta, sh_oid, sh_type, pat_ctm, full_sc, true, page)
+                else {
+                    return Some(ActivePattern::Empty);
+                };
                 let inv = TransformEntry::from_forward_affine(fwd_img)
                     .unwrap_or(TransformEntry::IDENTITY);
                 let shading_ctm_idx = page.push_transform(inv);
@@ -9346,25 +10337,38 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                 });
             }
 
-            let sh_bbox_v = self.read_f32_vec(sh_dict, Atom::BBOX);
-            let sh_bbox = if sh_bbox_v.len() >= 4 {
-                let r = RectF32::new(sh_bbox_v[0], sh_bbox_v[1], sh_bbox_v[2], sh_bbox_v[3])
-                    .normalized();
-                Some([r.x0, r.y0, r.x1, r.y1])
-            } else {
-                None
+            let full_sc = ScissorRect::full(page.page_width_px(), page.page_height_px());
+            let Some(built) =
+                self.build_axial_or_radial_shading(sh_dict, pat_ctm, full_sc, true, page)
+            else {
+                return Some(ActivePattern::Empty);
             };
-            let paint_idx = self.build_shading_record(sh_dict, page)?;
-            let fwd = pat_ctm.to_f32();
-            let inv = TransformEntry::from_forward_affine(fwd)
-                .or_else(|| TransformEntry::from_forward_affine(gs.ctm.to_f32()))
-                .unwrap_or(TransformEntry::IDENTITY);
-            let shading_ctm_idx = page.push_transform(inv);
-            return Some(ActivePattern::Shading {
-                paint_idx,
-                shading_ctm_idx,
-                sh_bbox,
-            });
+            match built {
+                AxialRadialPaint::ExactImage {
+                    paint_idx, fwd_img, ..
+                } => {
+                    let inv = TransformEntry::from_forward_affine(fwd_img)
+                        .unwrap_or(TransformEntry::IDENTITY);
+                    let shading_ctm_idx = page.push_transform(inv);
+                    return Some(ActivePattern::Shading {
+                        paint_idx,
+                        shading_ctm_idx,
+                        sh_bbox: None,
+                    });
+                }
+                AxialRadialPaint::Analytical { paint_idx, sh_bbox } => {
+                    let fwd = pat_ctm.to_f32();
+                    let inv = TransformEntry::from_forward_affine(fwd)
+                        .or_else(|| TransformEntry::from_forward_affine(gs.ctm.to_f32()))
+                        .unwrap_or(TransformEntry::IDENTITY);
+                    let shading_ctm_idx = page.push_transform(inv);
+                    return Some(ActivePattern::Shading {
+                        paint_idx,
+                        shading_ctm_idx,
+                        sh_bbox,
+                    });
+                }
+            }
         }
         if ptype == 1
             && let Some(pid) = oid
@@ -9382,10 +10386,13 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             let bbox = if bbox_v.len() >= 4 {
                 RectF32::new(bbox_v[0], bbox_v[1], bbox_v[2], bbox_v[3]).normalized()
             } else {
-                return Some(ActivePattern::Tiling { obj_id: pid.0 });
+                return Some(ActivePattern::Tiling {
+                    obj_id: pid.0,
+                    base_ctm: self.page_base_ctm.get(),
+                });
             };
             if bbox.is_empty() {
-                return None;
+                return Some(ActivePattern::Empty);
             }
             let (x_step, y_step, paint_type) = {
                 let mut arena = self.arena.borrow_mut();
@@ -9452,7 +10459,10 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                     return Some(ActivePattern::SolidAvg(avg_rgba));
                 }
             }
-            return Some(ActivePattern::Tiling { obj_id: pid.0 });
+            return Some(ActivePattern::Tiling {
+                obj_id: pid.0,
+                base_ctm: self.page_base_ctm.get(),
+            });
         }
         None
     }
@@ -9460,6 +10470,7 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
     fn paint_tiling_pattern(
         &self,
         pat_obj_id: u32,
+        pat_base_ctm: Affine2DF64,
         path: &crate::path_emit::TransducePathBuilder,
         even_odd: bool,
         gs: &GraphicsState,
@@ -9551,7 +10562,7 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                 .filter(|&v| v.is_finite() && v > 1e-6)
                 .unwrap_or_else(|| (bbox.height() as f64).max(1.0));
 
-            let pat_to_dev = self.page_base_ctm.get().pre_concat(pat_mat);
+            let pat_to_dev = pat_base_ctm.pre_concat(pat_mat);
             let Some(dev_to_pat) = pat_to_dev.inverse() else {
                 break 'inline_tiling;
             };
@@ -9561,14 +10572,6 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             let min_cell_px = cell_px_x.min(cell_px_y);
             if !(!self.pattern_for_avg && max_cell_px > 256.0 && min_cell_px > 4.0) {
                 break 'inline_tiling;
-            }
-            {
-                let mut visits = self.inline_tiling_visits.borrow_mut();
-                let count = visits.entry(pat_obj_id).or_insert(0);
-                *count = count.saturating_add(1);
-                if self.depth >= 1 && *count >= 2 {
-                    break 'inline_tiling;
-                }
             }
 
             // Fast path 1: single user-space rectangle covering all 4 corners of `gs.scissor`
@@ -9706,6 +10709,20 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                     page.emit_clip_pop(gs.scissor, gs.clip_pushes_in_frame.saturating_add(1));
                 }
                 return Ok(());
+            }
+            {
+                let mut visits = self.inline_tiling_visits.borrow_mut();
+                let count = visits.entry(pat_obj_id).or_insert(0);
+                *count = count.saturating_add(1);
+                if self.depth >= 1 && *count > 64 {
+                    if pushed_target_clip {
+                        page.emit_clip_pop(gs.scissor, gs.clip_pushes_in_frame.saturating_add(1));
+                    }
+                    if max_cell_px > 4096.0 {
+                        return Ok(());
+                    }
+                    break 'inline_tiling;
+                }
             }
 
             let corners = [
@@ -9908,7 +10925,8 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             }
             return Ok(());
         }
-        let Some(pat_data) = self.compile_tiling_pattern_data(pat_obj_id, gs, atlas) else {
+        let Some(pat_data) = self.compile_tiling_pattern_data(pat_obj_id, pat_base_ctm, gs, atlas)
+        else {
             return Ok(());
         };
         // Fast path: axis-aligned rectangle clip uses pure rectilinear ScissorRect!
@@ -10065,25 +11083,29 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
         let cs = if is_mask {
             ColorSpace::DeviceGray
         } else {
-            match get_op(b"CS", b"ColorSpace") {
-                Some(TransduceOperand::Name(n)) => match n.as_slice() {
-                    b"G" | b"DeviceGray" => ColorSpace::DeviceGray,
-                    b"CMYK" | b"DeviceCMYK" => ColorSpace::DeviceCMYK,
-                    b"RGB" | b"DeviceRGB" => ColorSpace::DeviceRGB,
+            let resolve_inline_cs = |name: &[u8]| -> ColorSpace {
+                match name {
+                    b"G" | b"DeviceGray" => self
+                        .resolve_default_device_cs(0)
+                        .unwrap_or(ColorSpace::DeviceGray),
+                    b"CMYK" | b"DeviceCMYK" => self
+                        .resolve_default_device_cs(2)
+                        .unwrap_or(ColorSpace::DeviceCMYK),
+                    b"RGB" | b"DeviceRGB" => self
+                        .resolve_default_device_cs(1)
+                        .unwrap_or(ColorSpace::DeviceRGB),
                     other => self
                         .resolve_color_space(other)
                         .unwrap_or(ColorSpace::DeviceRGB),
-                },
+                }
+            };
+            match get_op(b"CS", b"ColorSpace") {
+                Some(TransduceOperand::Name(n)) => resolve_inline_cs(n.as_slice()),
                 Some(TransduceOperand::Array(arr)) if !arr.is_empty() => match arr[0].as_name() {
                     Some(b"I" | b"Indexed") if arr.len() >= 4 => {
                         let base = match arr[1].as_name() {
-                            Some(b"G" | b"DeviceGray") => ColorSpace::DeviceGray,
-                            Some(b"CMYK" | b"DeviceCMYK") => ColorSpace::DeviceCMYK,
-                            Some(b"RGB" | b"DeviceRGB") => ColorSpace::DeviceRGB,
-                            Some(other) => self
-                                .resolve_color_space(other)
-                                .unwrap_or(ColorSpace::DeviceRGB),
-                            None => ColorSpace::DeviceRGB,
+                            Some(other) => resolve_inline_cs(other),
+                            None => resolve_inline_cs(b"DeviceRGB"),
                         };
                         let hival = arr[2].as_f64().unwrap_or(255.0).clamp(0.0, 255.0) as u8;
                         let lookup = arr[3].decode_pdf_bytes().unwrap_or_default();
@@ -10093,15 +11115,14 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                             lookup,
                         }
                     }
-                    Some(b"G" | b"DeviceGray") => ColorSpace::DeviceGray,
-                    Some(b"CMYK" | b"DeviceCMYK") => ColorSpace::DeviceCMYK,
-                    _ => ColorSpace::DeviceRGB,
+                    Some(other) => resolve_inline_cs(other),
+                    None => resolve_inline_cs(b"DeviceRGB"),
                 },
-                _ => ColorSpace::DeviceRGB,
+                _ => resolve_inline_cs(b"DeviceRGB"),
             }
         };
 
-        // Parse single or chained inline filters + `/DP` (`/DecodeParms`) for CCITT / Flate!
+        // Parse single or chained inline filters + `/DP` (`/DecodeParms`) for CCITT / Flate / LZW!
         let mut filter_names: SmallVec<[&[u8]; 4]> = SmallVec::new();
         if let Some(fop) = get_op(b"F", b"Filter") {
             match fop {
@@ -10116,23 +11137,28 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                 _ => {}
             }
         }
-        let dp_dict = get_op(b"DP", b"DecodeParms").and_then(|v| match v {
-            TransduceOperand::Dict(d) => Some(d.as_slice()),
-            TransduceOperand::Array(arr) => arr.first().and_then(|e| match e {
+        type InlineDictEntries<'a> = &'a [(SmallVec<[u8; 16]>, TransduceOperand)];
+        let dp_op = get_op(b"DP", b"DecodeParms");
+        let dp_dict_for = |idx: usize| -> Option<InlineDictEntries<'_>> {
+            match dp_op? {
                 TransduceOperand::Dict(d) => Some(d.as_slice()),
+                TransduceOperand::Array(arr) => arr.get(idx).and_then(|e| match e {
+                    TransduceOperand::Dict(d) => Some(d.as_slice()),
+                    _ => None,
+                }),
                 _ => None,
-            }),
-            _ => None,
-        });
-        let dp_get = |k: &[u8]| -> Option<&TransduceOperand> {
-            dp_dict?
-                .iter()
-                .find(|(dk, _)| dk.as_slice() == k)
-                .map(|(_, v)| v)
+            }
         };
 
         let mut specs: Vec<FilterSpec> = Vec::with_capacity(filter_names.len());
-        for fname in filter_names {
+        for (f_idx, fname) in filter_names.into_iter().enumerate() {
+            let dp_dict = dp_dict_for(f_idx);
+            let dp_get = |k1: &[u8], k2: &[u8]| -> Option<&TransduceOperand> {
+                dp_dict?
+                    .iter()
+                    .find(|(dk, _)| dk.as_slice() == k1 || dk.as_slice() == k2)
+                    .map(|(_, v)| v)
+            };
             let kind = match fname {
                 b"Fl" | b"FlateDecode" => Some(FilterKind::Flate),
                 b"CCF" | b"CCITTFaxDecode" => Some(FilterKind::CcittFax),
@@ -10145,31 +11171,67 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
             };
             if let Some(k) = kind {
                 let mut s = FilterSpec::simple(k);
-                if k == FilterKind::CcittFax {
-                    s.ccitt = CcittParams {
-                        k: dp_get(b"K")
+                match k {
+                    FilterKind::CcittFax => {
+                        s.ccitt = CcittParams {
+                            k: dp_get(b"K", b"K")
+                                .and_then(TransduceOperand::as_f64)
+                                .unwrap_or(0.0) as i32,
+                            columns: dp_get(b"Columns", b"Columns")
+                                .and_then(TransduceOperand::as_f64)
+                                .map(|v| (v as usize).max(1))
+                                .unwrap_or(w as usize),
+                            rows: dp_get(b"Rows", b"Rows")
+                                .and_then(TransduceOperand::as_f64)
+                                .map(|v| v.max(0.0) as usize)
+                                .unwrap_or(h as usize),
+                            black_is_1: dp_get(b"BlackIs1", b"BlackIs1")
+                                .and_then(TransduceOperand::as_name)
+                                .is_some_and(|n| n == b"true"),
+                            end_of_block: dp_get(b"EndOfBlock", b"EndOfBlock")
+                                .and_then(TransduceOperand::as_name)
+                                .map(|n| n != b"false")
+                                .unwrap_or(true),
+                            encoded_byte_align: dp_get(b"EncodedByteAlign", b"EncodedByteAlign")
+                                .and_then(TransduceOperand::as_name)
+                                .is_some_and(|n| n == b"true"),
+                            ..Default::default()
+                        };
+                    }
+                    FilterKind::Flate | FilterKind::Lzw => {
+                        let pred = dp_get(b"Predictor", b"Predictor")
                             .and_then(TransduceOperand::as_f64)
-                            .unwrap_or(0.0) as i32,
-                        columns: dp_get(b"Columns")
-                            .and_then(TransduceOperand::as_f64)
-                            .map(|v| (v as usize).max(1))
-                            .unwrap_or(w as usize),
-                        rows: dp_get(b"Rows")
-                            .and_then(TransduceOperand::as_f64)
-                            .map(|v| v.max(0.0) as usize)
-                            .unwrap_or(h as usize),
-                        black_is_1: dp_get(b"BlackIs1")
-                            .and_then(TransduceOperand::as_name)
-                            .is_some_and(|n| n == b"true"),
-                        end_of_block: dp_get(b"EndOfBlock")
-                            .and_then(TransduceOperand::as_name)
-                            .map(|n| n != b"false")
-                            .unwrap_or(true),
-                        encoded_byte_align: dp_get(b"EncodedByteAlign")
-                            .and_then(TransduceOperand::as_name)
-                            .is_some_and(|n| n == b"true"),
-                        ..Default::default()
-                    };
+                            .map(|v| v.max(0.0) as u32)
+                            .unwrap_or(1);
+                        if pred > 1 {
+                            let colors = dp_get(b"Colors", b"Colors")
+                                .and_then(TransduceOperand::as_f64)
+                                .map(|v| (v.max(1.0) as u32).max(1))
+                                .unwrap_or(cs.num_components().max(1) as u32);
+                            let pred_bpc = dp_get(b"BPC", b"BitsPerComponent")
+                                .and_then(TransduceOperand::as_f64)
+                                .map(|v| (v as u32).clamp(1, 16))
+                                .unwrap_or(bpc as u32);
+                            let columns = dp_get(b"Columns", b"Columns")
+                                .and_then(TransduceOperand::as_f64)
+                                .map(|v| (v.max(1.0) as u32).max(1))
+                                .unwrap_or(w);
+                            s.predictor = PredictorConfig {
+                                predictor: pred,
+                                colors,
+                                bits_per_component: pred_bpc,
+                                columns,
+                            };
+                        }
+                        if k == FilterKind::Lzw {
+                            let ec = dp_get(b"EarlyChange", b"EarlyChange")
+                                .and_then(TransduceOperand::as_f64)
+                                .map(|v| v as i32 != 0)
+                                .unwrap_or(true);
+                            s.early_change = ec;
+                        }
+                    }
+                    _ => {}
                 }
                 specs.push(s);
             }
@@ -10260,8 +11322,10 @@ impl TransduceResources for ParallelFontTable {
         let tw = gs.text.word_spacing as f64;
 
         let fill_color = pack_fill_color(gs);
-        let fill_is_none = gs.fill_pattern.is_none() && is_none_color_space(&gs.fill_cs);
-        let stroke_is_none = gs.stroke_pattern.is_none() && is_none_color_space(&gs.stroke_cs);
+        let fill_is_none = matches!(gs.fill_pattern, Some(ActivePattern::Empty))
+            || (gs.fill_pattern.is_none() && is_none_color_space(&gs.fill_cs));
+        let stroke_is_none = matches!(gs.stroke_pattern, Some(ActivePattern::Empty))
+            || (gs.stroke_pattern.is_none() && is_none_color_space(&gs.stroke_cs));
         let use_fill = matches!(render_mode, 0 | 2 | 4 | 6) && !fill_is_none;
         let use_stroke = matches!(render_mode, 1 | 2 | 5 | 6) && !stroke_is_none;
         let use_clip = matches!(render_mode, 4..=7);
@@ -10271,8 +11335,7 @@ impl TransduceResources for ParallelFontTable {
         let subpixel_skip = !use_clip
             && eff_font_px < 0.12
             && (!use_stroke || (gs.line_width as f64) * gs.ctm.max_singular_value() < 0.12);
-        let need_glyph =
-            !oc_hidden && !subpixel_skip && (!invisible || use_clip || font.type3.is_some());
+        let need_glyph = !oc_hidden && !subpixel_skip && (!invisible || use_clip);
 
         if !need_glyph
             && !font.is_vertical
@@ -10550,6 +11613,141 @@ impl TransduceResources for ParallelFontTable {
 fn quantize_form_mip(px: f64) -> u16 {
     let clamped = (px * 1.5).ceil().clamp(512.0, 2048.0) as u32;
     clamped.next_power_of_two().clamp(512, 2048) as u16
+}
+
+/// Hash caller-inherited stroke style (cap, join, miter, dash array & phase) for `/Form` caching.
+#[inline]
+fn hash_form_stroke_style(gs: &GraphicsState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u32| {
+        *h ^= v as u64;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+    mix(&mut h, (gs.line_cap as u32) | ((gs.line_join as u32) << 8));
+    mix(&mut h, gs.miter_limit.to_bits());
+    mix(&mut h, gs.dash_phase.to_bits());
+    mix(&mut h, gs.dash_array.len() as u32);
+    for &d in &gs.dash_array {
+        mix(&mut h, d.to_bits());
+    }
+    h
+}
+
+/// O(1)-RAM streaming POPCNT box-filter downsampler for large 1-bpc stencil `/ImageMask` streams.
+fn stream_downsample_giant_1bit_mask(
+    reader: &mut dyn std::io::Read,
+    src_w: u32,
+    src_h: u32,
+    out_w: u32,
+    out_h: u32,
+    invert: bool,
+    fill_rgb: [f32; 3],
+) -> Option<PageAlignedSlab<u8>> {
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let ow = out_w as usize;
+    let oh = out_h as usize;
+    if sw == 0 || sh == 0 || ow == 0 || oh == 0 {
+        return None;
+    }
+    let row_bytes = sw.div_ceil(8);
+    let mut row_buf = vec![0u8; row_bytes];
+    let mut x_edges = Vec::with_capacity(ow + 1);
+    for dx in 0..=ow {
+        x_edges.push(((dx as u64 * sw as u64) / ow as u64) as usize);
+    }
+    let mut slab = PageAlignedSlab::<u8>::zeroed(ow * oh * 4);
+    let dst = slab.as_mut_slice();
+    let fr = fill_rgb[0].clamp(0.0, 1.0);
+    let fg = fill_rgb[1].clamp(0.0, 1.0);
+    let fb = fill_rgb[2].clamp(0.0, 1.0);
+    let mut bin_ones = vec![0u64; ow];
+    let mut bin_total = vec![0u64; ow];
+    let pad_byte = if invert { 0x00 } else { 0xFF };
+
+    let mut cur_sy = 0usize;
+    let mut eof = false;
+    for dy in 0..oh {
+        let y0 = ((dy as u64 * sh as u64) / oh as u64) as usize;
+        let y1 = ((((dy as u64 + 1) * sh as u64) / oh as u64) as usize)
+            .max(y0 + 1)
+            .min(sh);
+        bin_ones.fill(0);
+        bin_total.fill(0);
+        while cur_sy < y1 && !eof {
+            let mut filled = 0usize;
+            while filled < row_bytes {
+                match reader.read(&mut row_buf[filled..]) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        eof = true;
+                        break;
+                    }
+                }
+            }
+            if filled < row_bytes {
+                row_buf[filled..].fill(pad_byte);
+            }
+            if cur_sy >= y0 {
+                for dx in 0..ow {
+                    let x0 = x_edges[dx];
+                    let x1 = x_edges[dx + 1].max(x0 + 1).min(sw);
+                    let mut ones = 0u64;
+                    let mut x = x0;
+                    while x < x1 && (x & 7) != 0 {
+                        let byte = row_buf[x >> 3];
+                        ones += ((byte >> (7 - (x & 7))) & 1) as u64;
+                        x += 1;
+                    }
+                    let b0 = x >> 3;
+                    let b1 = x1 >> 3;
+                    if b1 > b0 {
+                        for &byte in &row_buf[b0..b1] {
+                            ones += byte.count_ones() as u64;
+                        }
+                        x = b1 << 3;
+                    }
+                    while x < x1 {
+                        let byte = row_buf[x >> 3];
+                        ones += ((byte >> (7 - (x & 7))) & 1) as u64;
+                        x += 1;
+                    }
+                    bin_ones[dx] += ones;
+                    bin_total[dx] += (x1 - x0) as u64;
+                }
+            }
+            cur_sy += 1;
+        }
+        let dst_row = &mut dst[dy * ow * 4..(dy + 1) * ow * 4];
+        for (dx, px) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let total = bin_total[dx];
+            if total == 0 {
+                *px = [0, 0, 0, 0];
+                continue;
+            }
+            let painted = if invert {
+                bin_ones[dx]
+            } else {
+                total - bin_ones[dx]
+            };
+            let cov = (painted as f32) / (total as f32);
+            let a = (cov * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+            if a == 0 {
+                *px = [0, 0, 0, 0];
+            } else {
+                let r = (fr * cov * 255.0 + 0.5).clamp(0.0, a as f32) as u8;
+                let g = (fg * cov * 255.0 + 0.5).clamp(0.0, a as f32) as u8;
+                let b = (fb * cov * 255.0 + 0.5).clamp(0.0, a as f32) as u8;
+                *px = [r, g, b, a];
+            }
+        }
+    }
+    Some(slab)
 }
 
 /// Hash caller-inherited fill/stroke attributes for Form XObject DAG raster memoization.
@@ -11803,7 +13001,7 @@ fn expand_samples_to_rgba8(
     let bpc_u = (bpc as usize).clamp(1, 16);
     let row_bytes = (w_u * n_comp * bpc_u).div_ceil(8);
     let max_val = ((1u32 << bpc_u.min(8)) - 1).max(1) as f32;
-    let mut sample_buf = [0.0f32; 8];
+    let mut sample_buf = [0.0f32; 32];
 
     let is_identity_decode = decode.is_empty()
         || (decode.len() >= n_comp * 2
@@ -11957,7 +13155,7 @@ fn expand_samples_to_rgba8(
         let row = raw.get(y * row_bytes..).unwrap_or(&[]);
         for x in 0..w_u {
             let mut masked = color_key_mask.is_some_and(|m| m.len() >= n_comp * 2);
-            for c in 0..n_comp.min(8) {
+            for c in 0..n_comp.min(32) {
                 let s_idx = x * n_comp + c;
                 let (raw_int, v_norm) = if bpc_u == 8 {
                     let v = row.get(s_idx).copied().unwrap_or(0) as u32;
@@ -12002,7 +13200,7 @@ fn expand_samples_to_rgba8(
             if masked {
                 dst[idx..idx + 4].fill(0);
             } else {
-                let rgb = cs.to_srgb(&sample_buf[..n_comp.min(8)], 4096);
+                let rgb = cs.to_srgb(&sample_buf[..n_comp.min(32)], 4096);
                 let [r, g, b, a] = srgb_f32_to_u8(rgb, 1.0);
                 dst[idx] = r;
                 dst[idx + 1] = g;

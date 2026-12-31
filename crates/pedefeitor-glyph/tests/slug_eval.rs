@@ -251,6 +251,7 @@ fn load_corpus_fonts() -> Vec<(String, LoadedFont)> {
                 flags: 0,
                 cid_is_unicode: false,
                 cjk_ordering: pedefeitor_glyph::CjkFallbackOrdering::None,
+                cid_to_unicode: None,
             });
             fonts.push((format!("{label}-Primary"), f));
         }
@@ -267,6 +268,7 @@ fn load_corpus_fonts() -> Vec<(String, LoadedFont)> {
                 flags: 0,
                 cid_is_unicode: false,
                 cjk_ordering: pedefeitor_glyph::CjkFallbackOrdering::None,
+                cid_to_unicode: None,
             });
             fonts.push((format!("{label}-TTF"), f));
         }
@@ -349,6 +351,7 @@ fn load_corpus_fonts() -> Vec<(String, LoadedFont)> {
                         flags: 0,
                         cid_is_unicode: false,
                         cjk_ordering: pedefeitor_glyph::CjkFallbackOrdering::None,
+                        cid_to_unicode: None,
                     });
                     fonts.push((format!("{pdf_name}:obj{id}"), lf));
                 }

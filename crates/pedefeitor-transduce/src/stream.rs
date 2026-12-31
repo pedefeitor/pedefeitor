@@ -200,7 +200,7 @@ impl TransduceOperand {
 }
 
 /// Resource callback interface implemented by `PageTransducerCtx` in `page.rs`.
-pub trait TransduceResources: Sync {
+pub trait TransduceResources {
     fn resolve_ext_gstate(
         &self,
         _name: &[u8],
@@ -285,9 +285,11 @@ pub trait TransduceResources: Sync {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn paint_tiling_pattern(
         &self,
         _pat_obj_id: u32,
+        _pat_base_ctm: Affine2DF64,
         _path: &TransducePathBuilder,
         _even_odd: bool,
         _gs: &GraphicsState,
@@ -319,6 +321,23 @@ pub trait TransduceResources: Sync {
 #[derive(Debug, Copy, Clone, Default)]
 pub struct NoTransduceResources;
 impl TransduceResources for NoTransduceResources {}
+
+/// Read-only, `Sync` snapshot of ISO 32000-1 §8.6.5.6 `/DefaultGray`, `/DefaultRGB`, and
+/// `/DefaultCMYK` color spaces for safe concurrent chunk transduction with zero interior mutability.
+struct DefaultCsResources([Option<ColorSpace>; 3]);
+
+impl DefaultCsResources {
+    #[inline]
+    fn has_any(&self) -> bool {
+        self.0.iter().any(Option::is_some)
+    }
+}
+
+impl TransduceResources for DefaultCsResources {
+    fn resolve_default_device_cs(&self, slot: u8) -> Option<ColorSpace> {
+        self.0.get(slot as usize).and_then(Clone::clone)
+    }
+}
 
 /// One straight sub-pixel-dashed stroke ribbon in a mutually disjoint parallel family.
 #[derive(Clone, Copy)]
@@ -578,6 +597,7 @@ fn flush_opt_ribbon(layer_opt: &mut Option<DisjointRibbonLayer>, page: &mut Tran
 struct TextKnockoutGroup {
     gbbox: [u16; 4],
     gm_idx: u32,
+    push_inst_idx: usize,
     next_slot: u8,
     parent_slot: u8,
     saved_in_knockout: bool,
@@ -601,8 +621,10 @@ pub struct StreamTransduceState {
     pub active_clip_depth: u16,
     pub ops_executed: usize,
     pub text_clip: TextClipAccum,
+    pub used_hairline_stroke: bool,
     active_ribbon_layer: Option<DisjointRibbonLayer>,
     text_ko_group: Option<TextKnockoutGroup>,
+    text_obj_start_inst: Option<(usize, u8, usize)>,
 }
 
 impl StreamTransduceState {
@@ -619,8 +641,10 @@ impl StreamTransduceState {
             active_clip_depth: 0,
             ops_executed: 0,
             text_clip: TextClipAccum::default(),
+            used_hairline_stroke: false,
             active_ribbon_layer: None,
             text_ko_group: None,
+            text_obj_start_inst: None,
         }
     }
 
@@ -649,7 +673,15 @@ impl StreamTransduceState {
             self.gs.scissor.x1 as f32,
             self.gs.scissor.y1 as f32,
         );
-        if let Some((gbbox, gm_idx)) = page.emit_group_push_with_meta(
+        let wrap_start = if self.gs.smask_idx.is_none() {
+            self.text_obj_start_inst
+                .filter(|&(_, slot, _)| slot == parent_slot)
+                .map_or(page.instances.len(), |(idx, _, _)| idx)
+        } else {
+            page.instances.len()
+        };
+        if let Some((gbbox, gm_idx, push_inst_idx)) = page.insert_group_push_before(
+            wrap_start,
             sc_rect,
             self.gs.scissor,
             next_slot,
@@ -672,6 +704,7 @@ impl StreamTransduceState {
             self.text_ko_group = Some(TextKnockoutGroup {
                 gbbox,
                 gm_idx,
+                push_inst_idx,
                 next_slot,
                 parent_slot,
                 saved_in_knockout,
@@ -685,6 +718,7 @@ impl StreamTransduceState {
 
     #[inline]
     fn close_text_knockout_group(&mut self, page: &mut TransducedPage) {
+        self.text_obj_start_inst = None;
         if let Some(ko) = self.text_ko_group.take() {
             self.flush_ribbon_layer(page);
             self.gs.group_slot = ko.parent_slot;
@@ -692,8 +726,9 @@ impl StreamTransduceState {
             self.gs.smask_idx = ko.saved_smask_idx;
             self.gs.soft_mask = ko.saved_soft_mask;
             page.active_smask_idx = ko.saved_page_smask;
+            let tight_bbox = page.tighten_group_bbox(ko.push_inst_idx, ko.gbbox);
             page.emit_group_pop_with_meta(
-                ko.gbbox,
+                tight_bbox,
                 ko.next_slot,
                 ko.parent_slot,
                 PdfBlendMode::Normal,
@@ -857,9 +892,18 @@ impl StreamTransduceState {
         self.text_clip.clear();
         self.active_ribbon_layer = None;
         self.text_ko_group = None;
+        self.text_obj_start_inst = None;
     }
 
     /// Pop any unclosed `q` frames and non-rectilinear clips cleanly at end of stream.
+    /// Flush any deferred ribbon layers or open text knockout groups without unwinding the
+    /// graphics state stack.
+    #[inline]
+    pub fn flush_deferred(&mut self, page: &mut TransducedPage) {
+        self.close_text_knockout_group(page);
+        self.flush_ribbon_layer(page);
+    }
+
     pub fn finish(&mut self, page: &mut TransducedPage) {
         self.close_text_knockout_group(page);
         self.flush_ribbon_layer(page);
@@ -1720,6 +1764,32 @@ fn apply_pending_clip(
     Ok(())
 }
 
+/// Paint a stroked path using either a Type 1 Tiling Pattern (expanded to its filled stroke
+/// outline) or the standard stroke transducer.
+fn paint_stroke_with_resources(
+    path: &TransducePathBuilder,
+    gs: &GraphicsState,
+    res: &dyn TransduceResources,
+    atlas: &BandCurveAtlas,
+    page: &mut TransducedPage,
+) -> Result<()> {
+    if let Some(ActivePattern::Tiling { obj_id, base_ctm }) = gs.stroke_pattern {
+        if let Some((expanded, post_fwd, alpha_mul)) =
+            crate::path_emit::expand_stroke_to_fill_path(path, gs, true)
+        {
+            let mut fill_gs = gs.clone();
+            fill_gs.ctm = post_fwd;
+            fill_gs.fill_rgb = gs.stroke_rgb;
+            fill_gs.fill_alpha = (gs.stroke_alpha * alpha_mul).clamp(0.0, 1.0);
+            fill_gs.fill_pattern = gs.stroke_pattern;
+            res.paint_tiling_pattern(obj_id, base_ctm, &expanded, false, &fill_gs, atlas, page)?;
+        }
+        return Ok(());
+    }
+    transduce_stroke_path(path, gs, atlas, page);
+    Ok(())
+}
+
 /// Paint combined fill + stroke (`B`, `B*`, `b`, `b*`). Per ISO 32000-1 §11.7.4.4, when the stroke
 /// is translucent (`CA < 1`) or uses a non-Normal blend mode, the fill and stroke execute inside an
 /// implicit non-isolated knockout transparency group so the stroke knocks out the fill underneath!
@@ -1733,12 +1803,20 @@ fn paint_fill_and_stroke(
     let needs_ko = state.gs.stroke_alpha < 0.9999
         || state.gs.blend_mode != pedefeitor_core::PdfBlendMode::Normal;
     if !needs_ko {
-        if let Some(ActivePattern::Tiling { obj_id }) = state.gs.fill_pattern {
-            res.paint_tiling_pattern(obj_id, &state.path, even_odd, &state.gs, atlas, page)?;
+        if let Some(ActivePattern::Tiling { obj_id, base_ctm }) = state.gs.fill_pattern {
+            res.paint_tiling_pattern(
+                obj_id,
+                base_ctm,
+                &state.path,
+                even_odd,
+                &state.gs,
+                atlas,
+                page,
+            )?;
         } else {
             transduce_fill_path(&state.path, even_odd, &state.gs, atlas, page);
         }
-        transduce_stroke_path(&state.path, &state.gs, atlas, page);
+        paint_stroke_with_resources(&state.path, &state.gs, res, atlas, page)?;
         return Ok(());
     }
     let parent_slot = state.gs.group_slot;
@@ -1768,12 +1846,20 @@ fn paint_fill_and_stroke(
         inner_gs.soft_mask = None;
         let saved_sm = page.active_smask_idx;
         page.active_smask_idx = None;
-        if let Some(ActivePattern::Tiling { obj_id }) = inner_gs.fill_pattern {
-            res.paint_tiling_pattern(obj_id, &state.path, even_odd, &inner_gs, atlas, page)?;
+        if let Some(ActivePattern::Tiling { obj_id, base_ctm }) = inner_gs.fill_pattern {
+            res.paint_tiling_pattern(
+                obj_id,
+                base_ctm,
+                &state.path,
+                even_odd,
+                &inner_gs,
+                atlas,
+                page,
+            )?;
         } else {
             transduce_fill_path(&state.path, even_odd, &inner_gs, atlas, page);
         }
-        transduce_stroke_path(&state.path, &inner_gs, atlas, page);
+        paint_stroke_with_resources(&state.path, &inner_gs, res, atlas, page)?;
         page.active_smask_idx = saved_sm;
         page.emit_group_pop_with_meta(
             gbbox,
@@ -1818,6 +1904,12 @@ fn execute_operator(
                 .is_some_and(|ko| ko.stack_depth >= state.stack.len())
             {
                 state.close_text_knockout_group(page);
+            }
+            if state
+                .text_obj_start_inst
+                .is_some_and(|(_, _, depth)| depth >= state.stack.len())
+            {
+                state.text_obj_start_inst = None;
             }
             let need_flush = state.gs.clip_pushes_in_frame > 0
                 || state.stack.last().is_some_and(|p| {
@@ -2027,18 +2119,28 @@ fn execute_operator(
             state.path.clear();
         }
         b"S" => {
-            if !hidden && !state.try_stroke_disjoint_ribbon(page) {
-                state.flush_ribbon_layer(page);
-                transduce_stroke_path(&state.path, &state.gs, atlas, page);
+            if !hidden {
+                if state.gs.line_width <= 0.0 {
+                    state.used_hairline_stroke = true;
+                }
+                if !state.try_stroke_disjoint_ribbon(page) {
+                    state.flush_ribbon_layer(page);
+                    paint_stroke_with_resources(&state.path, &state.gs, res, atlas, page)?;
+                }
             }
             apply_pending_clip(state, atlas, page)?;
             state.path.clear();
         }
         b"s" => {
             state.path.close();
-            if !hidden && !state.try_stroke_disjoint_ribbon(page) {
-                state.flush_ribbon_layer(page);
-                transduce_stroke_path(&state.path, &state.gs, atlas, page);
+            if !hidden {
+                if state.gs.line_width <= 0.0 {
+                    state.used_hairline_stroke = true;
+                }
+                if !state.try_stroke_disjoint_ribbon(page) {
+                    state.flush_ribbon_layer(page);
+                    paint_stroke_with_resources(&state.path, &state.gs, res, atlas, page)?;
+                }
             }
             apply_pending_clip(state, atlas, page)?;
             state.path.clear();
@@ -2046,8 +2148,16 @@ fn execute_operator(
         b"f" | b"F" => {
             state.flush_ribbon_layer(page);
             if !hidden {
-                if let Some(ActivePattern::Tiling { obj_id }) = state.gs.fill_pattern {
-                    res.paint_tiling_pattern(obj_id, &state.path, false, &state.gs, atlas, page)?;
+                if let Some(ActivePattern::Tiling { obj_id, base_ctm }) = state.gs.fill_pattern {
+                    res.paint_tiling_pattern(
+                        obj_id,
+                        base_ctm,
+                        &state.path,
+                        false,
+                        &state.gs,
+                        atlas,
+                        page,
+                    )?;
                 } else {
                     transduce_fill_path(&state.path, false, &state.gs, atlas, page);
                 }
@@ -2058,8 +2168,16 @@ fn execute_operator(
         b"f*" => {
             state.flush_ribbon_layer(page);
             if !hidden {
-                if let Some(ActivePattern::Tiling { obj_id }) = state.gs.fill_pattern {
-                    res.paint_tiling_pattern(obj_id, &state.path, true, &state.gs, atlas, page)?;
+                if let Some(ActivePattern::Tiling { obj_id, base_ctm }) = state.gs.fill_pattern {
+                    res.paint_tiling_pattern(
+                        obj_id,
+                        base_ctm,
+                        &state.path,
+                        true,
+                        &state.gs,
+                        atlas,
+                        page,
+                    )?;
                 } else {
                     transduce_fill_path(&state.path, true, &state.gs, atlas, page);
                 }
@@ -2070,6 +2188,9 @@ fn execute_operator(
         b"B" => {
             state.flush_ribbon_layer(page);
             if !hidden {
+                if state.gs.line_width <= 0.0 {
+                    state.used_hairline_stroke = true;
+                }
                 paint_fill_and_stroke(state, res, false, atlas, page)?;
             }
             apply_pending_clip(state, atlas, page)?;
@@ -2078,6 +2199,9 @@ fn execute_operator(
         b"B*" => {
             state.flush_ribbon_layer(page);
             if !hidden {
+                if state.gs.line_width <= 0.0 {
+                    state.used_hairline_stroke = true;
+                }
                 paint_fill_and_stroke(state, res, true, atlas, page)?;
             }
             apply_pending_clip(state, atlas, page)?;
@@ -2087,6 +2211,9 @@ fn execute_operator(
             state.flush_ribbon_layer(page);
             state.path.close();
             if !hidden {
+                if state.gs.line_width <= 0.0 {
+                    state.used_hairline_stroke = true;
+                }
                 paint_fill_and_stroke(state, res, false, atlas, page)?;
             }
             apply_pending_clip(state, atlas, page)?;
@@ -2096,6 +2223,9 @@ fn execute_operator(
             state.flush_ribbon_layer(page);
             state.path.close();
             if !hidden {
+                if state.gs.line_width <= 0.0 {
+                    state.used_hairline_stroke = true;
+                }
                 paint_fill_and_stroke(state, res, true, atlas, page)?;
             }
             apply_pending_clip(state, atlas, page)?;
@@ -2255,9 +2385,14 @@ fn execute_operator(
         // ---- Text Objects & Text State ----
         b"BT" => {
             state.close_text_knockout_group(page);
+            state.flush_ribbon_layer(page);
             state.gs.text.tm = Affine2DF64::IDENTITY;
             state.gs.text.tlm = Affine2DF64::IDENTITY;
             state.text_clip.clear();
+            if state.gs.text_knockout {
+                state.text_obj_start_inst =
+                    Some((page.instances.len(), state.gs.group_slot, state.stack.len()));
+            }
         }
         b"ET" => {
             state.close_text_knockout_group(page);
@@ -2286,6 +2421,13 @@ fn execute_operator(
                             x1: b[2],
                             y1: b[3],
                         });
+                    } else {
+                        state.gs.scissor = ScissorRect {
+                            x0: 0,
+                            y0: 0,
+                            x1: 0,
+                            y1: 0,
+                        };
                     }
                 } else {
                     state.gs.scissor = ScissorRect {
@@ -2784,7 +2926,13 @@ pub fn transduce_content_slice(
                         .collect()
                 });
 
-            if summaries.iter().all(|s| !s.has_barrier) {
+            let default_cs = DefaultCsResources([
+                res.resolve_default_device_cs(0),
+                res.resolve_default_device_cs(1),
+                res.resolve_default_device_cs(2),
+            ]);
+
+            if !default_cs.has_any() && summaries.iter().all(|s| !s.has_barrier) {
                 let mut cur_gs = initial_gs.clone();
                 let mut cur_stack: Vec<GraphicsState> = Vec::new();
                 if run_preamble {
@@ -2859,7 +3007,7 @@ pub fn transduce_content_slice(
                                     transduce_l1_stream(
                                         &mut ring,
                                         &mut st,
-                                        res,
+                                        &default_cs,
                                         atlas,
                                         &mut local_page,
                                         limits,

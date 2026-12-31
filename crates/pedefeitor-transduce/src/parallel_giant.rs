@@ -3061,7 +3061,7 @@ fn find_head_cut_after(slice: &[u8], after_pos: usize) -> Option<usize> {
 /// `L1InflateStream` without modifying `page`!
 pub fn transduce_parallel_giant_chunks(
     chunks: &mut [pedefeitor_codec::InflateChunkBuf],
-    initial_gs: GraphicsState,
+    state: &mut StreamTransduceState,
     res: &dyn TransduceResources,
     atlas: &BandCurveAtlas,
     page: &mut TransducedPage,
@@ -3235,9 +3235,9 @@ pub fn transduce_parallel_giant_chunks(
     }
 
     // Run optional `head_slice` sequentially on the main thread (capturing exact entry state & clips!)
-    let mut base_gs = initial_gs;
-    let mut base_stack: Vec<GraphicsState> = Vec::new();
-    let mut base_clip_depth: u16 = 0;
+    let mut base_gs = state.gs.clone();
+    let mut base_stack: Vec<GraphicsState> = state.stack.clone();
+    let mut base_clip_depth: u16 = state.active_clip_depth;
     let mut head_page = if head_slice.is_some() {
         Some(TransducedPage::new(
             page.page_width_px(),
@@ -3249,11 +3249,14 @@ pub fn transduce_parallel_giant_chunks(
     if let Some(hs) = head_slice {
         let hp = head_page.as_mut().unwrap();
         let mut st = StreamTransduceState::new(base_gs);
+        st.stack = base_stack;
+        st.active_clip_depth = base_clip_depth;
         let mut ring = pedefeitor_codec::L1InflateStream::new_raw(hs);
         transduce_l1_stream(&mut ring, &mut st, res, atlas, hp, limits)?;
         if !st.path.is_empty() || st.pending_clip.is_some() || st.oc_hidden_depth != 0 {
             return Ok(false);
         }
+        st.flush_deferred(hp);
         base_gs = st.gs;
         base_stack = st.stack;
         base_clip_depth = st.active_clip_depth;
@@ -3267,6 +3270,12 @@ pub fn transduce_parallel_giant_chunks(
             let _ = res.resolve_font(fname);
         }
     }
+    if res.resolve_default_device_cs(0).is_some()
+        || res.resolve_default_device_cs(1).is_some()
+        || res.resolve_default_device_cs(2).is_some()
+    {
+        return Ok(false);
+    }
     let parallel_res_box: Option<Box<dyn TransduceResources + Send + Sync>> = if any_font {
         match res.snapshot_parallel_text() {
             Some(b) => Some(b),
@@ -3275,7 +3284,7 @@ pub fn transduce_parallel_giant_chunks(
     } else {
         None
     };
-    let parallel_res: &dyn TransduceResources = match parallel_res_box.as_deref() {
+    let parallel_res: &(dyn TransduceResources + Sync) = match parallel_res_box.as_deref() {
         Some(r) => r,
         None => &crate::stream::NoTransduceResources,
     };
@@ -3396,6 +3405,7 @@ pub fn transduce_parallel_giant_chunks(
     let chunk_outs: Vec<ChunkOut> = chunk_outs_indexed.into_iter().map(|(_, co)| co).collect();
 
     // Step 4: Ordered painter's-order merge (head -> parallel chunks -> tail)!
+    state.flush_deferred(page);
     if let Some(hp) = head_page {
         page.merge_from(hp);
     }
@@ -3423,7 +3433,14 @@ pub fn transduce_parallel_giant_chunks(
         st.active_clip_depth = final_clip_depth;
         let mut ring = pedefeitor_codec::L1InflateStream::new_raw(ts);
         transduce_l1_stream(&mut ring, &mut st, res, atlas, page, limits)?;
-        st.finish(page);
+        st.flush_deferred(page);
+        state.gs = st.gs;
+        state.stack = st.stack;
+        state.active_clip_depth = st.active_clip_depth;
+    } else {
+        state.gs = final_exit_gs;
+        state.stack = final_exit_stack;
+        state.active_clip_depth = final_clip_depth;
     }
 
     Ok(true)

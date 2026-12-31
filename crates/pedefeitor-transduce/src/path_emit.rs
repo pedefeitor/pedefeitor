@@ -730,7 +730,9 @@ pub fn transduce_fill_path(
     if path.is_empty() || gs.scissor.is_empty() {
         return;
     }
-    if gs.fill_pattern.is_none() && is_none_color_space(&gs.fill_cs) {
+    if matches!(gs.fill_pattern, Some(crate::state::ActivePattern::Empty))
+        || (gs.fill_pattern.is_none() && is_none_color_space(&gs.fill_cs))
+    {
         return;
     }
     if gs.fill_alpha <= 0.0 && !gs.in_knockout_group && gs.blend_mode == PdfBlendMode::Normal {
@@ -2011,6 +2013,168 @@ pub fn transduce_glyph_fill_stroke_union(
     true
 }
 
+/// Expand a stroked path into its filled outline `TransducePathBuilder`, post-expansion CTM,
+/// and subpixel dash-duty opacity multiplier (used when painting strokes with a Type 1 Tiling
+/// Pattern so the pattern tiles across the exact expanded stroke geometry).
+pub fn expand_stroke_to_fill_path(
+    path: &TransducePathBuilder,
+    gs: &GraphicsState,
+    allow_hairline_snap: bool,
+) -> Option<(TransducePathBuilder, Affine2DF64, f32)> {
+    if path.is_empty() || gs.scissor.is_empty() {
+        return None;
+    }
+    let max_sv = gs.ctm.max_singular_value();
+    if !max_sv.is_finite() || max_sv < 1e-7 {
+        return None;
+    }
+    let is_iso = gs.ctm.is_isotropic();
+    let round_cap = gs.line_cap == LineCap::Round;
+    let has_dash = !gs.dash_array.is_empty() && gs.dash_array.iter().any(|&v| v > 0.0);
+    let cap = match gs.line_cap {
+        LineCap::Butt => Cap::Butt,
+        LineCap::Round => Cap::Round,
+        LineCap::Square => Cap::Square,
+    };
+    let join = match gs.line_join {
+        LineJoin::Miter => Join::Miter,
+        LineJoin::Round => Join::Round,
+        LineJoin::Bevel => Join::Bevel,
+    };
+    let pad_dev = ((gs.line_width.max(1.0) as f64) * max_sv).clamp(2.0, 65_536.0) + 4.0;
+    let cull_rect = [
+        gs.scissor.x0 as f64 - pad_dev,
+        gs.scissor.y0 as f64 - pad_dev,
+        gs.scissor.x1 as f64 + pad_dev,
+        gs.scissor.y1 as f64 + pad_dev,
+    ];
+
+    let (expanded_bez, post_fwd, alpha_mul): (BezPath, Affine2DF64, f32) = if is_iso {
+        let scale = gs.ctm.isotropic_scale();
+        let raw_w = ((gs.line_width as f64) * scale).clamp(1e-3, 65_536.0);
+        let dev_lw = if gs.line_width <= 0.0
+            || (allow_hairline_snap
+                && (0.10..1.0).contains(&raw_w)
+                && path.els.len() < 1024
+                && is_axis_aligned_stroke(&path.els, gs.ctm))
+        {
+            1.0
+        } else {
+            raw_w
+        };
+        let (dev_path, total_len) =
+            prepare_stroke_path(&path.els, round_cap, Some(gs.ctm), gs.ctm, cull_rect);
+        if dev_path.elements().is_empty() {
+            return None;
+        }
+        let mut style = Stroke::new(dev_lw)
+            .with_caps(cap)
+            .with_join(join)
+            .with_miter_limit(gs.miter_limit.clamp(1.0, 1000.0) as f64);
+        let mut duty_mul = 1.0f32;
+        if has_dash {
+            match sanitize_dashes(
+                &gs.dash_array,
+                gs.dash_phase,
+                scale as f32,
+                total_len,
+                gs.line_cap,
+                dev_lw,
+            ) {
+                Ok(Some((phase, dashes))) => {
+                    style = style.with_dashes(phase, dashes);
+                }
+                Ok(None) => {}
+                Err(duty) => {
+                    if duty <= 1e-4 {
+                        return None;
+                    }
+                    duty_mul = duty;
+                }
+            }
+        }
+        let out = if !has_dash && !path.has_curves {
+            stroke_straight_polygon_positive_winding(
+                dev_path.elements(),
+                dev_lw * 0.5,
+                gs.line_cap,
+                gs.line_join,
+                gs.miter_limit as f64,
+                cull_rect,
+            )
+        } else {
+            let tol = 0.25_f64.max(dev_lw * 1e-4);
+            kurbo::stroke(
+                dev_path.elements().iter().copied(),
+                &style,
+                &kurbo::StrokeOpts::default(),
+                tol,
+            )
+        };
+        (out, Affine2DF64::IDENTITY, duty_mul)
+    } else {
+        let user_lw = if gs.line_width <= 0.0 {
+            1.0 / max_sv
+        } else {
+            (gs.line_width as f64).min(65_536.0 / max_sv)
+        };
+        let (user_path, total_len) =
+            prepare_stroke_path(&path.els, round_cap, None, gs.ctm, cull_rect);
+        if user_path.elements().is_empty() {
+            return None;
+        }
+        let mut style = Stroke::new(user_lw)
+            .with_caps(cap)
+            .with_join(join)
+            .with_miter_limit(gs.miter_limit.clamp(1.0, 1000.0) as f64);
+        let mut duty_mul = 1.0f32;
+        if has_dash {
+            match sanitize_dashes(
+                &gs.dash_array,
+                gs.dash_phase,
+                1.0,
+                total_len,
+                gs.line_cap,
+                user_lw,
+            ) {
+                Ok(Some((phase, dashes))) => {
+                    style = style.with_dashes(phase, dashes);
+                }
+                Ok(None) => {}
+                Err(duty) => {
+                    if duty <= 1e-4 {
+                        return None;
+                    }
+                    duty_mul = duty;
+                }
+            }
+        }
+        let tol = (0.25 / max_sv).clamp(1e-5, 1.0).max(user_lw * 1e-4);
+        let out = kurbo::stroke(
+            user_path.elements().iter().copied(),
+            &style,
+            &kurbo::StrokeOpts::default(),
+            tol,
+        );
+        (out, gs.ctm, duty_mul)
+    };
+
+    let mut pb = TransducePathBuilder::default();
+    for &el in expanded_bez.elements() {
+        match el {
+            PathEl::MoveTo(p) => pb.move_to(p.x, p.y),
+            PathEl::LineTo(p) => pb.line_to(p.x, p.y),
+            PathEl::QuadTo(p1, p2) => pb.quad_to(p1.x, p1.y, p2.x, p2.y),
+            PathEl::CurveTo(p1, p2, p3) => pb.curve_to(p1.x, p1.y, p2.x, p2.y, p3.x, p3.y),
+            PathEl::ClosePath => pb.close(),
+        }
+    }
+    if pb.is_empty() {
+        return None;
+    }
+    Some((pb, post_fwd, alpha_mul))
+}
+
 /// Emit a stroked PDF path into `page`:
 /// - Isotropic single `re S` (no dash) -> `PrimKind::SdfRect` stroked (0 curve bands!).
 /// - Isotropic straight `m l S` polyline (no dash) -> `PrimKind::SdfLineCapsule` per segment!
@@ -2037,7 +2201,9 @@ pub fn transduce_stroke_path_opts(
     if path.is_empty() || gs.scissor.is_empty() {
         return;
     }
-    if gs.stroke_pattern.is_none() && is_none_color_space(&gs.stroke_cs) {
+    if matches!(gs.stroke_pattern, Some(crate::state::ActivePattern::Empty))
+        || (gs.stroke_pattern.is_none() && is_none_color_space(&gs.stroke_cs))
+    {
         return;
     }
     if gs.stroke_alpha <= 0.0 && !gs.in_knockout_group && gs.blend_mode == PdfBlendMode::Normal {

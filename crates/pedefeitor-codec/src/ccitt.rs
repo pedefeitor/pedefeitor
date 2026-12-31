@@ -607,13 +607,16 @@ pub(crate) fn decode_mmr_jbig2(
     rows: usize,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, usize, usize)> {
-    if cols == 0 || cols > 65_536 {
+    if cols == 0 || cols > 16_777_216 {
         return Err(PdfError::Codec {
             filter: "JBIG2Decode",
             msg: "invalid MMR width".to_string(),
         });
     }
     let row_bytes = cols.div_ceil(8);
+    if row_bytes > max_bytes {
+        return Err(PdfError::LimitExceeded("max_stream_bytes"));
+    }
     let max_rows = if rows > 0 {
         rows
     } else {

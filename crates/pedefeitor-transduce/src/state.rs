@@ -69,10 +69,13 @@ pub enum ActivePattern {
         shading_ctm_idx: u32,
         sh_bbox: Option<[f32; 4]>,
     },
-    /// Type 1 Tiling Pattern object id (`ObjId`) instantiated over visible bounding box cells.
-    Tiling { obj_id: u32 },
+    /// Type 1 Tiling Pattern object id (`ObjId`) and the enclosing content stream's initial CTM
+    /// captured when the pattern was selected (ISO 32000-1 §8.7.3.1).
+    Tiling { obj_id: u32, base_ctm: Affine2DF64 },
     /// Solid pre-averaged color for ultra-fine sub-pixel tiling patterns.
     SolidAvg([u8; 4]),
+    /// Valid pattern that produces no marks (e.g., degenerate shading or empty tiling BBox).
+    Empty,
 }
 
 /// Complete PDF Graphics State pushed/popped by `q`/`Q`.
@@ -127,8 +130,8 @@ pub fn initial_color_for_cs(cs: &ColorSpace) -> [f32; 3] {
         ColorSpace::Indexed { .. } => cs.to_srgb(&[0.0], 4096),
         ColorSpace::Separation { .. } => cs.to_srgb(&[1.0], 4096),
         ColorSpace::DeviceN { n, .. } => {
-            let comps = [1.0f32; 16];
-            cs.to_srgb(&comps[..(*n as usize).clamp(1, 16)], 4096)
+            let comps = [1.0f32; 32];
+            cs.to_srgb(&comps[..(*n as usize).clamp(1, 32)], 4096)
         }
         ColorSpace::Pattern(Some(base)) => initial_color_for_cs(base),
         ColorSpace::Pattern(None) => [0.0, 0.0, 0.0],

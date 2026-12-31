@@ -189,6 +189,11 @@ impl PrimitiveInstance {
     }
 
     #[inline]
+    pub fn set_slot(&mut self, slot: u8) {
+        self.kind_blend_meta = (self.kind_blend_meta & !0x00FF_0000) | ((slot as u32) << 16);
+    }
+
+    #[inline]
     pub const fn flags(self) -> u8 {
         ((self.kind_blend_meta >> 24) & 0xFF) as u8
     }

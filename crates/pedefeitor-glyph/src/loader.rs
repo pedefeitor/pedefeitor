@@ -9,7 +9,7 @@ use read_fonts::TableProvider;
 use read_fonts::ps::cff::CffFontRef;
 use read_fonts::ps::type1::Type1Font;
 use skrifa::instance::{LocationRef, Size};
-use skrifa::outline::{DrawSettings, OutlinePen};
+use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, OutlinePen, Target};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 use crate::cmap::{
@@ -39,19 +39,26 @@ pub struct FontLoadSpec<'a> {
     /// predefined Adobe CJK CMap (`UniJIS-UTF16-H`, `UniKS-UCS2-H`, `90ms-RKSJ-H/V`, `EUC-H`, `GBK-EUC-H`).
     pub cid_is_unicode: bool,
     pub cjk_ordering: CjkFallbackOrdering,
+    /// Optional predefined `Adobe CID -> Unicode` fallback table for non-embedded CJK CID fonts
+    /// using `/Identity-H`/`V` or Adobe CID CMaps (inverted from `UniJIS/GB/CNS/KS-UTF16-H`).
+    pub cid_to_unicode: Option<&'a [(u16, char)]>,
 }
 
 enum FontBackend {
     Sfnt {
         bytes: Arc<Vec<u8>>,
         upem: f32,
+        /// Populated for "tricky" TrueType fonts (e.g. `DFKai-SB`, `MingLiU`, `HuaTianKaiTi`)
+        /// whose composite glyph outlines require TrueType bytecode interpretation.
+        hint_instance: Option<Arc<HintingInstance>>,
+        hint_scale: f32,
     },
     BareCff {
         bytes: Arc<Vec<u8>>,
         upem: f32,
     },
     Type1 {
-        font: Arc<Type1Font>,
+        font: Option<Arc<Type1Font>>,
         upem: f32,
         cs_table: Option<Arc<Type1CharStringTable>>,
         gid_names: Arc<[Option<String>]>,
@@ -143,6 +150,11 @@ fn spec_cache_key(spec: &FontLoadSpec<'_>) -> u64 {
     } else {
         h.update(&[0xFD]);
     }
+    if let Some(c2u) = spec.cid_to_unicode {
+        h.update(&(c2u.len() as u64).to_le_bytes());
+    } else {
+        h.update(&[0xFC]);
+    }
     h.digest()
 }
 
@@ -232,7 +244,7 @@ impl LoadedFont {
                 .map(|r| Arc::new(r.to_vec()))
         });
         if let Some(bytes) = embedded
-            && let Some(loaded) = Self::try_load_bytes(bytes, spec.is_cff, false, spec)
+            && let Some(loaded) = Self::try_load_bytes(bytes, spec.is_cff, false, None, spec)
         {
             return loaded;
         }
@@ -259,15 +271,21 @@ impl LoadedFont {
             load_standard14(std14)
         };
         if let Some(fb) = fb_opt
-            && let Some(mut loaded) = Self::try_load_bytes(fb.bytes, false, true, spec)
+            && let Some(mut loaded) = Self::try_load_bytes(
+                fb.bytes,
+                false,
+                true,
+                cjk_fb.as_deref().map(Vec::as_slice),
+                spec,
+            )
         {
             loaded.cjk_fallback = cjk_fb;
             loaded.cjk_is_unicode = spec.cid_is_unicode;
-            loaded.suppress_notdef_fallback = spec.cid_is_unicode;
+            loaded.suppress_notdef_fallback = true;
             return loaded;
         }
         if let Some(cjk_bytes) = cjk_fb
-            && let Some(mut loaded) = Self::try_load_bytes(cjk_bytes, false, true, spec)
+            && let Some(mut loaded) = Self::try_load_bytes(cjk_bytes, false, true, None, spec)
         {
             loaded.cjk_is_unicode = spec.cid_is_unicode;
             loaded.suppress_notdef_fallback = true;
@@ -290,6 +308,7 @@ impl LoadedFont {
         mut bytes: Arc<Vec<u8>>,
         hint_cff: bool,
         is_fallback: bool,
+        cjk_fallback: Option<&[u8]>,
         spec: &FontLoadSpec<'_>,
     ) -> Option<Self> {
         // A. Try SFNT (TrueType / OpenType / OpenType-CFF / TTC Collection) via `skrifa::FontRef`
@@ -317,9 +336,16 @@ impl LoadedFont {
                         .head()
                         .map(|h| h.units_per_em().max(1) as f32)
                         .unwrap_or(1000.0);
-                    let cmap = build_sfnt_cmap(&font_ref, is_fallback, spec);
+                    let (hint_instance, hint_scale) =
+                        build_tricky_hint_instance(&font_ref, upem, is_fallback, spec.base_font);
+                    let cmap = build_sfnt_cmap(&font_ref, cjk_fallback, is_fallback, spec);
                     return Some(Self {
-                        backend: FontBackend::Sfnt { bytes, upem },
+                        backend: FontBackend::Sfnt {
+                            bytes,
+                            upem,
+                            hint_instance,
+                            hint_scale,
+                        },
                         cmap,
                         cjk_fallback: None,
                         cjk_is_unicode: false,
@@ -377,9 +403,30 @@ impl LoadedFont {
             };
             return Some(Self {
                 backend: FontBackend::Type1 {
-                    font: Arc::new(t1),
+                    font: Some(Arc::new(t1)),
                     upem,
                     cs_table,
+                    gid_names,
+                },
+                cmap,
+                cjk_fallback: None,
+                cjk_is_unicode: false,
+                suppress_notdef_fallback: false,
+                is_fallback,
+                simple_hashes: make_simple_hashes(),
+                cid_hashes: RwLock::new(HashMap::new()),
+            });
+        }
+
+        // C2. Pure-Rust PostScript Type 1 fallback for fonts whose eexec prologue contains
+        // arbitrary PostScript expressions (e.g. conditionals before `/Subrs` / `/CharStrings`).
+        if let Some(cs_table) = Type1CharStringTable::parse(&bytes) {
+            let (cmap, gid_names) = build_native_type1_cmap(&cs_table, spec);
+            return Some(Self {
+                backend: FontBackend::Type1 {
+                    font: None,
+                    upem: 1000.0,
+                    cs_table: Some(Arc::new(cs_table)),
                     gid_names,
                 },
                 cmap,
@@ -398,9 +445,16 @@ impl LoadedFont {
                 .head()
                 .map(|h| h.units_per_em().max(1) as f32)
                 .unwrap_or(1000.0);
-            let cmap = build_sfnt_cmap(&font_ref, is_fallback, spec);
+            let (hint_instance, hint_scale) =
+                build_tricky_hint_instance(&font_ref, upem, is_fallback, spec.base_font);
+            let cmap = build_sfnt_cmap(&font_ref, cjk_fallback, is_fallback, spec);
             return Some(Self {
-                backend: FontBackend::Sfnt { bytes, upem },
+                backend: FontBackend::Sfnt {
+                    bytes,
+                    upem,
+                    hint_instance,
+                    hint_scale,
+                },
                 cmap,
                 cjk_fallback: None,
                 cjk_is_unicode: false,
@@ -437,20 +491,39 @@ impl LoadedFont {
     /// fit substituted non-embedded fonts to explicit PDF `/Widths`).
     pub fn glyph_advance_1000(&self, gid: u32) -> Option<f32> {
         if (gid & 0x8000_0000) != 0 {
-            return None;
+            let cjk_bytes = self.cjk_fallback.as_ref()?;
+            let font_ref = FontRef::from_index(cjk_bytes, 0).ok()?;
+            let upem = font_ref
+                .head()
+                .map(|h| h.units_per_em().max(1) as f32)
+                .unwrap_or(1000.0);
+            let adv = font_ref
+                .glyph_metrics(Size::unscaled(), LocationRef::default())
+                .advance_width(GlyphId::new(gid & 0x7FFF_FFFF))?;
+            return Some(adv * (1000.0 / upem));
         }
         let glyph_id = GlyphId::new(gid);
         match &self.backend {
-            FontBackend::Sfnt { bytes, upem } => {
+            FontBackend::Sfnt { bytes, upem, .. } => {
                 let font_ref = FontRef::from_index(bytes, 0).ok()?;
                 let adv = font_ref
                     .glyph_metrics(Size::unscaled(), LocationRef::default())
                     .advance_width(glyph_id)?;
                 Some(adv * (1000.0 / *upem))
             }
-            FontBackend::Type1 { font, upem, .. } => {
-                let adv = font.advance(glyph_id, None).ok()??;
-                Some(adv * (1000.0 / *upem))
+            FontBackend::Type1 {
+                font,
+                upem,
+                cs_table,
+                gid_names,
+            } => {
+                if let Some(ref f) = *font {
+                    let adv = f.advance(glyph_id, None).ok()??;
+                    return Some(adv * (1000.0 / *upem));
+                }
+                let tbl = cs_table.as_ref()?;
+                let name = gid_names.get(gid as usize)?.as_deref()?;
+                tbl.glyph_advance_1000(name)
             }
             FontBackend::BareCff { bytes, upem } => {
                 let cff = CffFontRef::new_cff(bytes, 0, Some(*upem as i32)).ok()?;
@@ -503,18 +576,31 @@ impl LoadedFont {
         let glyph_id = GlyphId::new(gid);
 
         match &self.backend {
-            FontBackend::Sfnt { bytes, upem } => {
+            FontBackend::Sfnt {
+                bytes,
+                upem,
+                hint_instance,
+                hint_scale,
+            } => {
                 if let Ok(font_ref) = FontRef::from_index(bytes, 0) {
                     let outlines = font_ref.outline_glyphs();
                     if let Some(glyph) = outlines.get(glyph_id) {
-                        let mut pen = ScaledPen {
-                            inv_scale: 1.0 / *upem,
-                            out: &mut outline,
-                        };
-                        let _ = glyph.draw(
-                            DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-                            &mut pen,
-                        );
+                        if let Some(ref hi) = *hint_instance {
+                            let mut pen = ScaledPen {
+                                inv_scale: 1.0 / *hint_scale,
+                                out: &mut outline,
+                            };
+                            let _ = glyph.draw(DrawSettings::hinted(hi, false), &mut pen);
+                        } else {
+                            let mut pen = ScaledPen {
+                                inv_scale: 1.0 / *upem,
+                                out: &mut outline,
+                            };
+                            let _ = glyph.draw(
+                                DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                                &mut pen,
+                            );
+                        }
                     }
                 }
             }
@@ -545,12 +631,12 @@ impl LoadedFont {
                             .map(|name| tbl.draw_glyph(name, &mut outline))
                     })
                     .unwrap_or(false);
-                if !drew_custom {
+                if !drew_custom && let Some(ref f) = *font {
                     let mut sink = ScaledPen {
                         inv_scale: 1.0 / *upem,
                         out: &mut outline,
                     };
-                    let _ = font.default_instance().draw(glyph_id, None, &mut sink);
+                    let _ = f.default_instance().draw(glyph_id, None, &mut sink);
                 }
             }
             FontBackend::Empty => {}
@@ -620,7 +706,12 @@ impl LoadedFont {
                     out.push((gid, outline));
                 }
             }
-            FontBackend::Sfnt { bytes, upem } => {
+            FontBackend::Sfnt {
+                bytes,
+                upem,
+                hint_instance,
+                hint_scale,
+            } => {
                 let font_opt = FontRef::from_index(bytes, 0).ok();
                 let outlines_opt = font_opt.as_ref().map(|f| f.outline_glyphs());
                 for &gid in gids {
@@ -633,14 +724,22 @@ impl LoadedFont {
                         && let Some(ref outlines) = outlines_opt
                         && let Some(glyph) = outlines.get(GlyphId::new(gid))
                     {
-                        let mut pen = ScaledPen {
-                            inv_scale: 1.0 / *upem,
-                            out: &mut outline,
-                        };
-                        let _ = glyph.draw(
-                            DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
-                            &mut pen,
-                        );
+                        if let Some(ref hi) = *hint_instance {
+                            let mut pen = ScaledPen {
+                                inv_scale: 1.0 / *hint_scale,
+                                out: &mut outline,
+                            };
+                            let _ = glyph.draw(DrawSettings::hinted(hi, false), &mut pen);
+                        } else {
+                            let mut pen = ScaledPen {
+                                inv_scale: 1.0 / *upem,
+                                out: &mut outline,
+                            };
+                            let _ = glyph.draw(
+                                DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                                &mut pen,
+                            );
+                        }
                     }
                     if !outline.is_empty() {
                         outline.compute_hash();
@@ -661,7 +760,7 @@ impl LoadedFont {
                 cs_table,
                 gid_names,
             } => {
-                let inst = font.default_instance();
+                let inst = font.as_ref().map(|f| f.default_instance());
                 for &gid in gids {
                     if (gid & 0x8000_0000) != 0 {
                         out.push((gid, self.extract_outline(gid, 0.0, true)));
@@ -678,7 +777,7 @@ impl LoadedFont {
                                     .map(|name| tbl.draw_glyph(name, &mut outline))
                             })
                             .unwrap_or(false);
-                        if !drew_custom {
+                        if !drew_custom && let Some(ref inst) = inst {
                             let mut sink = ScaledPen {
                                 inv_scale: 1.0 / *upem,
                                 out: &mut outline,
@@ -1000,16 +1099,182 @@ fn extract_sfnt_post_names<'a>(font_ref: &FontRef<'a>, num_glyphs: u32) -> Vec<(
     names
 }
 
+fn is_tricky_base_font_name(base_font: &str) -> bool {
+    let stripped = base_font
+        .split_once('+')
+        .map_or(base_font, |(_, rest)| rest);
+    let low = stripped.to_ascii_lowercase();
+    const TRICKY_SUBSTRS: &[&str] = &[
+        "dfkaishu",
+        "dfkai-sb",
+        "dfkaisho-sb",
+        "mingliu",
+        "pmingliu",
+        "mingli43",
+        "ming(for iso10646)",
+        "huatiankaiti",
+        "huatiansongti",
+        "huatianfangsong",
+        "dlclishu",
+        "cpop",
+    ];
+    TRICKY_SUBSTRS.iter().any(|pat| low.contains(pat))
+}
+
+fn build_tricky_hint_instance(
+    font_ref: &FontRef<'_>,
+    upem: f32,
+    is_fallback: bool,
+    base_font: &str,
+) -> (Option<Arc<HintingInstance>>, f32) {
+    if is_fallback {
+        return (None, upem);
+    }
+    let outlines = font_ref.outline_glyphs();
+    let requires_interp = outlines.require_interpreter()
+        || (font_ref.glyf().is_ok()
+            && font_ref.fpgm().is_ok()
+            && is_tricky_base_font_name(base_font));
+    if !requires_interp {
+        return (None, upem);
+    }
+    let hint_scale = upem.clamp(64.0, 256.0);
+    let opts = HintingOptions {
+        engine: Engine::Interpreter,
+        target: Target::Mono,
+    };
+    let inst = HintingInstance::new(
+        &outlines,
+        Size::new(hint_scale),
+        LocationRef::default(),
+        opts,
+    )
+    .ok()
+    .map(Arc::new);
+    (inst, hint_scale)
+}
+
+fn build_native_type1_cmap(
+    tbl: &Type1CharStringTable,
+    spec: &FontLoadSpec<'_>,
+) -> (CMapLut, Arc<[Option<String>]>) {
+    let mut names: Vec<Option<String>> = vec![Some(".notdef".to_string())];
+    let mut name_to_gid: HashMap<String, u32> = HashMap::new();
+    name_to_gid.insert(".notdef".to_string(), 0);
+    let mut uni_to_gid: HashMap<char, u32> = HashMap::new();
+    let mut all_names: Vec<&str> = tbl.glyph_names().collect();
+    all_names.sort_unstable();
+    for gname in all_names {
+        if gname == ".notdef" {
+            continue;
+        }
+        let gid = names.len() as u32;
+        names.push(Some(gname.to_string()));
+        name_to_gid.insert(gname.to_string(), gid);
+        if let Some(ch) = glyph_name_to_char(gname) {
+            uni_to_gid.entry(ch).or_insert(gid);
+        }
+    }
+    let builtin = tbl.builtin_encoding();
+    let to_uni = spec
+        .to_unicode
+        .map(parse_to_unicode_cmap)
+        .unwrap_or_default();
+    let mut table = [0u32; 256];
+    for code in 0..=255u8 {
+        if let Some((_, raw_gname)) = spec.differences.iter().find(|(c, _)| *c == code) {
+            let gname = raw_gname.strip_prefix('/').unwrap_or(raw_gname);
+            if gname == ".notdef" {
+                table[code as usize] = 0;
+                continue;
+            }
+            if let Some(&gid) = name_to_gid.get(gname) {
+                table[code as usize] = gid;
+                continue;
+            }
+            if let Some(ch) = glyph_name_to_char(gname)
+                && let Some(&gid) = uni_to_gid.get(&ch)
+            {
+                table[code as usize] = gid;
+                continue;
+            }
+        }
+        if matches!(
+            spec.encoding,
+            SimpleEncodingKind::BuiltIn
+                | SimpleEncodingKind::Symbol
+                | SimpleEncodingKind::ZapfDingbats
+        ) {
+            if let Some(ref bname) = builtin[code as usize]
+                && let Some(&gid) = name_to_gid.get(bname.as_str())
+            {
+                table[code as usize] = gid;
+            }
+            continue;
+        }
+        if let Some(name) = encoding_code_to_name(spec.encoding, code)
+            && let Some(&gid) = name_to_gid.get(name)
+        {
+            table[code as usize] = gid;
+            continue;
+        }
+        if let Some(ch) = encoding_code_to_unicode(spec.encoding, code)
+            && let Some(&gid) = uni_to_gid.get(&ch)
+        {
+            table[code as usize] = gid;
+            continue;
+        }
+        if let Some(&(_, ch)) = to_uni.iter().find(|&&(c, _)| c == code as u16)
+            && let Some(&gid) = uni_to_gid.get(&ch)
+        {
+            table[code as usize] = gid;
+            continue;
+        }
+        if let Some(ref bname) = builtin[code as usize]
+            && let Some(&gid) = name_to_gid.get(bname.as_str())
+        {
+            table[code as usize] = gid;
+        }
+    }
+    (CMapLut::simple(table), names.into())
+}
+
 fn build_sfnt_cmap<'a>(
     font_ref: &FontRef<'a>,
+    cjk_fallback: Option<&[u8]>,
     is_fallback: bool,
     spec: &FontLoadSpec<'_>,
 ) -> CMapLut {
     if spec.is_cid {
         // Non-embedded CID font using fallback TTF:
-        // map CIDs via `/ToUnicode` -> Unicode -> fallback font's cmap.
+        // map CIDs via `/ToUnicode` or predefined Adobe CID-to-Unicode -> primary / CJK fallback cmap.
         if is_fallback {
             let charmap = font_ref.charmap();
+            let cjk_font = cjk_fallback.and_then(|b| FontRef::from_index(b, 0).ok());
+            let cjk_charmap = cjk_font.as_ref().map(|f| f.charmap());
+            let prefer_cjk_wide = spec.cjk_ordering != CjkFallbackOrdering::None;
+            let map_unicode = |ch: char| -> Option<u32> {
+                if prefer_cjk_wide
+                    && (ch as u32) >= 0x2000
+                    && let Some(ref cm) = cjk_charmap
+                    && let Some(g) = cm.map(ch)
+                    && g.to_u32() != 0
+                {
+                    return Some(0x8000_0000 | g.to_u32());
+                }
+                if let Some(g) = charmap.map(ch)
+                    && g.to_u32() != 0
+                {
+                    return Some(g.to_u32());
+                }
+                if let Some(ref cm) = cjk_charmap
+                    && let Some(g) = cm.map(ch)
+                    && g.to_u32() != 0
+                {
+                    return Some(0x8000_0000 | g.to_u32());
+                }
+                None
+            };
             if spec.cid_is_unicode {
                 // Predefined Adobe CJK CMap already decoded character codes to BMP Unicode (`u16`)!
                 let pairs: Vec<(u16, u32)> = charmap
@@ -1027,31 +1292,30 @@ fn build_sfnt_cmap<'a>(
                     return CMapLut::cid_from_pairs(&pairs);
                 }
             }
-            if let Some(tu_bytes) = spec.to_unicode {
-                let to_uni = parse_to_unicode_cmap(tu_bytes);
-                let pairs: Vec<(u16, u32)> = to_uni
-                    .into_iter()
-                    .filter_map(|(cid, ch)| {
-                        let gid = charmap.map(ch)?.to_u32();
-                        (gid != 0).then_some((cid, gid))
-                    })
-                    .collect();
+            if spec.to_unicode.is_some() || spec.cid_to_unicode.is_some() {
+                let mut pairs: Vec<(u16, u32)> = Vec::new();
+                if let Some(c2u) = spec.cid_to_unicode {
+                    pairs.reserve(c2u.len());
+                    for &(cid, ch) in c2u {
+                        if let Some(gid) = map_unicode(ch) {
+                            pairs.push((cid, gid));
+                        }
+                    }
+                }
+                if let Some(tu_bytes) = spec.to_unicode {
+                    let to_uni = parse_to_unicode_cmap(tu_bytes);
+                    for (cid, ch) in to_uni {
+                        if let Some(gid) = map_unicode(ch) {
+                            pairs.push((cid, gid));
+                        }
+                    }
+                }
                 if !pairs.is_empty() {
                     return CMapLut::cid_from_pairs(&pairs);
                 }
             }
-            // Also try mapping direct BMP codepoints via charmap if no ToUnicode
-            let mut pairs = Vec::with_capacity(256);
-            for code in 0x20u16..=0x7Eu16 {
-                if let Some(gid) = charmap.map(code as u32)
-                    && gid.to_u32() != 0
-                {
-                    pairs.push((code, gid.to_u32()));
-                }
-            }
-            if !pairs.is_empty() {
-                return CMapLut::cid_from_pairs(&pairs);
-            }
+            // Without `/ToUnicode` or a predefined CJK ordering, fall through to `/CIDToGIDMap`
+            // (or default `/Identity` CID -> GID mapping per ISO 32000-1 §9.7.4.2).
         }
         if let Some(map_bytes) = spec.cid_to_gid_map {
             return CMapLut::cid_from_gid_map(map_bytes);
@@ -1203,6 +1467,10 @@ fn build_sfnt_cmap<'a>(
         // 1. Check /Encoding /Differences override by glyph name -> post table OR AGL -> cmap/MacRoman OR `/gNNN`
         if let Some((_, raw_gname)) = spec.differences.iter().find(|(c, _)| *c == code) {
             let gname = raw_gname.strip_prefix('/').unwrap_or(raw_gname);
+            if gname == ".notdef" {
+                table[code as usize] = 0;
+                continue;
+            }
             if let Some(gid) = find_post_name(&mut post_names, gname) {
                 table[code as usize] = gid;
                 continue;
@@ -1367,6 +1635,10 @@ fn build_cff_cmap(cff: &CffFontRef<'_>, spec: &FontLoadSpec<'_>) -> CMapLut {
         // 1. /Differences override (strip erroneous leading `/` from `/#2Fgrave`-style names)
         if let Some((_, raw_gname)) = spec.differences.iter().find(|(c, _)| *c == code) {
             let gname = raw_gname.strip_prefix('/').unwrap_or(raw_gname);
+            if gname == ".notdef" {
+                table[code as usize] = 0;
+                continue;
+            }
             if let Some(gid) = find_cff_name(gname.as_bytes()) {
                 table[code as usize] = gid;
                 continue;
@@ -1453,6 +1725,10 @@ fn build_type1_cmap(t1: &Type1Font, is_fallback: bool, spec: &FontLoadSpec<'_>) 
         // 1. /Differences override (strip erroneous leading `/` from `/#2Fgrave` names!)
         if let Some((_, raw_gname)) = spec.differences.iter().find(|(c, _)| *c == code) {
             let gname = raw_gname.strip_prefix('/').unwrap_or(raw_gname);
+            if gname == ".notdef" {
+                table[code as usize] = 0;
+                continue;
+            }
             if let Some(gid) = find_name(gname) {
                 table[code as usize] = gid;
                 continue;

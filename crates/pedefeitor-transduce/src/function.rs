@@ -767,19 +767,20 @@ fn eval_sampled(
         stride = stride.saturating_mul(size[i].max(1) as usize);
     }
 
-    // Multilinear interpolation over all active dimensions (supporting up to 16 dimensions, e.g. 13-ch DeviceN!).
+    // Multilinear interpolation over all active dimensions (supporting up to 32 dimensions,
+    // matching ISO 32000-1 Annex C's 32-colorant DeviceN maximum).
     // Dimensions where `idx0[d] == idx1[d]` contribute a fixed base offset without branching corners!
     let mut base_offset = 0usize;
-    let mut active_dims: SmallVec<[usize; 16]> = SmallVec::new();
+    let mut active_dims: SmallVec<[usize; 32]> = SmallVec::new();
     for d in 0..m {
         if idx0[d] == idx1[d] || frac[d] == 0.0 {
             base_offset += idx0[d] * strides[d];
         } else if frac[d] == 1.0 {
             base_offset += idx1[d] * strides[d];
-        } else if active_dims.len() < 16 {
+        } else if active_dims.len() < 32 {
             active_dims.push(d);
         } else {
-            // Beyond 16 simultaneous non-integer dimensions: nearest-neighbor for extra dims
+            // Beyond 32 simultaneous non-integer dimensions: nearest-neighbor for extra dims
             let idx = if frac[d] >= 0.5 { idx1[d] } else { idx0[d] };
             base_offset += idx * strides[d];
         }
