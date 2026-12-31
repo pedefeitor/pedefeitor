@@ -910,6 +910,12 @@ fn cmd_cpu_hotspots(root: &Path, arch_id: &str) -> Result<(), String> {
         }
         Ok(())
     }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (arch, cli, out_dir);
+        Err("cpu-hotspots is only supported on macOS and Linux".into())
+    }
 }
 
 fn cmd_asm(root: &Path, symbol: &str) -> Result<(), String> {

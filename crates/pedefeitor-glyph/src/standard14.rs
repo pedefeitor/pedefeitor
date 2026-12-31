@@ -393,8 +393,14 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
                 false,
             ),
+            (
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                false,
+            ),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", false),
             ("/System/Library/Fonts/Supplemental/Arial.ttf", false),
             ("/System/Library/Fonts/Helvetica.ttc", false),
+            (r"C:\Windows\Fonts\arial.ttf", false),
         ],
         Standard14::HelveticaBold => &[
             (
@@ -405,8 +411,17 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
                 false,
             ),
+            (
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                false,
+            ),
             ("/System/Library/Fonts/Supplemental/Arial Bold.ttf", false),
             ("/System/Library/Fonts/Helvetica.ttc", false),
+            (r"C:\Windows\Fonts\arialbd.ttf", false),
         ],
         Standard14::HelveticaOblique => &[
             (
@@ -417,8 +432,17 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
                 false,
             ),
+            (
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-Italic.ttf",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+                false,
+            ),
             ("/System/Library/Fonts/Supplemental/Arial Italic.ttf", false),
             ("/System/Library/Fonts/Helvetica.ttc", false),
+            (r"C:\Windows\Fonts\ariali.ttf", false),
         ],
         Standard14::HelveticaBoldOblique => &[
             (
@@ -430,10 +454,19 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 false,
             ),
             (
+                "/usr/share/fonts/truetype/liberation2/LiberationSans-BoldItalic.ttf",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+                false,
+            ),
+            (
                 "/System/Library/Fonts/Supplemental/Arial Bold Italic.ttf",
                 false,
             ),
             ("/System/Library/Fonts/Helvetica.ttc", false),
+            (r"C:\Windows\Fonts\arialbi.ttf", false),
         ],
         Standard14::HelveticaNarrow => &[
             (
@@ -445,6 +478,8 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
                 false,
             ),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", false),
+            (r"C:\Windows\Fonts\arial.ttf", false),
         ],
         Standard14::HelveticaNarrowBold => &[
             (
@@ -460,6 +495,11 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
                 false,
             ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                false,
+            ),
+            (r"C:\Windows\Fonts\arialbd.ttf", false),
         ],
         Standard14::HelveticaNarrowOblique => &[
             (
@@ -474,6 +514,11 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Italic.ttf",
                 false,
             ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf",
+                false,
+            ),
+            (r"C:\Windows\Fonts\ariali.ttf", false),
         ],
         Standard14::HelveticaNarrowBoldOblique => &[
             (
@@ -488,6 +533,11 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationSans-BoldItalic.ttf",
                 false,
             ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+                false,
+            ),
+            (r"C:\Windows\Fonts\arialbi.ttf", false),
         ],
         Standard14::TimesRoman => &[
             (
@@ -499,10 +549,16 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 false,
             ),
             (
+                "/usr/share/fonts/truetype/liberation2/LiberationSerif-Regular.ttf",
+                false,
+            ),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", false),
+            (
                 "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
                 false,
             ),
             ("/System/Library/Fonts/Times.ttc", false),
+            (r"C:\Windows\Fonts\times.ttf", false),
         ],
         Standard14::TimesBold => &[
             (
@@ -514,10 +570,19 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 false,
             ),
             (
+                "/usr/share/fonts/truetype/liberation2/LiberationSerif-Bold.ttf",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf",
+                false,
+            ),
+            (
                 "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf",
                 false,
             ),
             ("/System/Library/Fonts/Times.ttc", false),
+            (r"C:\Windows\Fonts\timesbd.ttf", false),
         ],
         Standard14::TimesItalic => &[
             (
@@ -529,10 +594,19 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 false,
             ),
             (
+                "/usr/share/fonts/truetype/liberation2/LiberationSerif-Italic.ttf",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-Italic.ttf",
+                false,
+            ),
+            (
                 "/System/Library/Fonts/Supplemental/Times New Roman Italic.ttf",
                 false,
             ),
             ("/System/Library/Fonts/Times.ttc", false),
+            (r"C:\Windows\Fonts\timesi.ttf", false),
         ],
         Standard14::TimesBoldItalic => &[
             (
@@ -544,10 +618,19 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 false,
             ),
             (
+                "/usr/share/fonts/truetype/liberation2/LiberationSerif-BoldItalic.ttf",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSerif-BoldItalic.ttf",
+                false,
+            ),
+            (
                 "/System/Library/Fonts/Supplemental/Times New Roman Bold Italic.ttf",
                 false,
             ),
             ("/System/Library/Fonts/Times.ttc", false),
+            (r"C:\Windows\Fonts\timesbi.ttf", false),
         ],
         Standard14::Courier => &[
             (
@@ -558,8 +641,14 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
                 false,
             ),
+            (
+                "/usr/share/fonts/truetype/liberation2/LiberationMono-Regular.ttf",
+                false,
+            ),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", false),
             ("/System/Library/Fonts/Supplemental/Courier New.ttf", false),
             ("/System/Library/Fonts/Courier.ttc", false),
+            (r"C:\Windows\Fonts\cour.ttf", false),
         ],
         Standard14::CourierBold => &[
             (
@@ -571,10 +660,19 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 false,
             ),
             (
+                "/usr/share/fonts/truetype/liberation2/LiberationMono-Bold.ttf",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+                false,
+            ),
+            (
                 "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
                 false,
             ),
             ("/System/Library/Fonts/Courier.ttc", false),
+            (r"C:\Windows\Fonts\courbd.ttf", false),
         ],
         Standard14::CourierOblique => &[
             (
@@ -586,10 +684,19 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 false,
             ),
             (
+                "/usr/share/fonts/truetype/liberation2/LiberationMono-Italic.ttf",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf",
+                false,
+            ),
+            (
                 "/System/Library/Fonts/Supplemental/Courier New Italic.ttf",
                 false,
             ),
             ("/System/Library/Fonts/Courier.ttc", false),
+            (r"C:\Windows\Fonts\couri.ttf", false),
         ],
         Standard14::CourierBoldOblique => &[
             (
@@ -601,10 +708,19 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 false,
             ),
             (
+                "/usr/share/fonts/truetype/liberation2/LiberationMono-BoldItalic.ttf",
+                false,
+            ),
+            (
+                "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf",
+                false,
+            ),
+            (
                 "/System/Library/Fonts/Supplemental/Courier New Bold Italic.ttf",
                 false,
             ),
             ("/System/Library/Fonts/Courier.ttc", false),
+            (r"C:\Windows\Fonts\courbi.ttf", false),
         ],
         Standard14::Symbol => &[
             (
@@ -612,10 +728,12 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 true,
             ),
             ("/System/Library/Fonts/Symbol.ttf", false),
+            (r"C:\Windows\Fonts\symbol.ttf", false),
             (
                 "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
                 false,
             ),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf", false),
         ],
         Standard14::ZapfDingbats => &[
             (
@@ -626,6 +744,9 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
                 false,
             ),
+            ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", false),
+            (r"C:\Windows\Fonts\wingding.ttf", false),
+            (r"C:\Windows\Fonts\arial.ttf", false),
         ],
     };
 
