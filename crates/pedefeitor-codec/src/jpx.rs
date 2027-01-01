@@ -1677,7 +1677,7 @@ fn decode_codeblock_53(
         let mut sc = cell.borrow_mut();
         decode_codeblock_into(cb, sb_kind, cblk_style, &mut sc)?;
         let mut out = vec![0i32; n_pix];
-        for pi in 0..n_pix {
+        for (pi, dst) in out.iter_mut().enumerate() {
             let mut mag = sc.mags[pi];
             if mag == 0 {
                 continue;
@@ -1690,7 +1690,7 @@ fn decode_codeblock_53(
                 }
             }
             let q = (mag >> shift_to_lsb) as i32;
-            out[pi] = if sc.signs[pi] != 0 { -q } else { q };
+            *dst = if sc.signs[pi] != 0 { -q } else { q };
         }
         Ok(out)
     })
@@ -1714,7 +1714,7 @@ fn decode_codeblock_97(
         let mut sc = cell.borrow_mut();
         decode_codeblock_into(cb, sb_kind, cblk_style, &mut sc)?;
         let mut out = vec![0.0f32; n_pix];
-        for pi in 0..n_pix {
+        for (pi, dst) in out.iter_mut().enumerate() {
             let mut mag = sc.mags[pi];
             if mag == 0 {
                 continue;
@@ -1733,7 +1733,7 @@ fn decode_codeblock_97(
                 mag |= 1u64 << (60 - nb);
             }
             let val = ((mag as f64) * scale) as f32;
-            out[pi] = if sc.signs[pi] != 0 { -val } else { val };
+            *dst = if sc.signs[pi] != 0 { -val } else { val };
         }
         Ok(out)
     })

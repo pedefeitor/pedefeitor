@@ -13,7 +13,7 @@ use gpu_allocator::vulkan::{
 };
 use pedefeitor_core::{PdfError, Result};
 use pedefeitor_glyph::SlugAtlasSnapshot;
-use pedefeitor_transduce::TransducedImage;
+use pedefeitor_transduce::{PackedSoftMaskAtlas, TransducedImage};
 
 use crate::context::VulkanContext;
 
@@ -29,19 +29,27 @@ pub const STAGING_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Reserved bindless indices in `u_textures[]` (`set = 0, binding = 0`):
 /// - `0`: 1x1 opaque white (no-clip / fallback)
-/// - `1..=16`: 4 headless ring slots x 4 nested `R8_UNORM` clip mask levels
+/// - `1..=132`: 4 headless ring slots x (32 nested `R8_UNORM` clip levels + 1 `CLIP_INTERSECT` scratch)
 pub const WHITE_TEXTURE_SLOT: u32 = 0;
 pub const CLIP_SLOTS_BASE: u32 = 1;
-pub const CLIP_LEVELS_PER_RING: u32 = 4;
+pub const CLIP_LEVELS_PER_RING: u32 = 32;
+pub const CLIP_SLOTS_PER_RING: u32 = CLIP_LEVELS_PER_RING + 1; // 32 levels + 1 scratch
 pub const HEADLESS_RING_SLOTS: usize = 4;
 pub const FIRST_DYNAMIC_RGBA_SLOT: u32 =
-    CLIP_SLOTS_BASE + (HEADLESS_RING_SLOTS as u32) * CLIP_LEVELS_PER_RING;
+    CLIP_SLOTS_BASE + (HEADLESS_RING_SLOTS as u32) * CLIP_SLOTS_PER_RING;
 
-/// Fixed capacities in `set = 0` storage image bindings (`u_pls_layers[12]`, `u_rw_targets[32]`).
+/// Fixed capacities in `set = 0` storage image bindings:
+/// - binding 2 (`u_pls_layers[12]`): `4 * 3` PLS/ROAA `RGBA16F` layers
+/// - binding 3 (`u_rw_targets[8]`): `4 * 2` (`root`, `root_copy`) `RGBA8` targets
+/// - binding 4 (`u_rw_f16[]`): `4 * (4 scratch + 16 * 3 groups) = 208` `RGBA16F` full-state layers
 pub const PLS_LAYERS_PER_SLOT: u32 = 3;
-pub const RW_TARGETS_PER_SLOT: u32 = 8;
+pub const RW_TARGETS_PER_SLOT: u32 = 2;
+pub const MAX_GROUPS_PER_SLOT: u32 = 16;
+pub const RW_F16_SCRATCH_PER_SLOT: u32 = 4;
+pub const RW_F16_PER_SLOT: u32 = RW_F16_SCRATCH_PER_SLOT + MAX_GROUPS_PER_SLOT * 3;
 pub const TOTAL_PLS_LAYERS: u32 = (HEADLESS_RING_SLOTS as u32) * PLS_LAYERS_PER_SLOT;
 pub const TOTAL_RW_TARGETS: u32 = (HEADLESS_RING_SLOTS as u32) * RW_TARGETS_PER_SLOT;
+pub const TOTAL_RW_F16_SLOTS: u32 = (HEADLESS_RING_SLOTS as u32) * RW_F16_PER_SLOT;
 
 /// Owned `VkBuffer` paired with its `gpu-allocator` allocation and optional `BDA` address.
 pub struct AllocatedBuffer {
@@ -193,8 +201,9 @@ pub struct BindlessTexturePool {
     next_rgba_slot: u32,
     next_bitplane_slot: u32,
 
-    /// Content-addressed deduplication `(xxh3_64, width, height, is_1bpp) -> bindless_slot`.
-    cache: HashMap<(u64, u32, u32, bool), u32>,
+    /// Content-addressed deduplication `(hash64, width, height, fmt_tag) -> bindless_slot`.
+    /// `fmt_tag`: 0 = RGBA8, 1 = 1-bpp R8_UINT, 2 = RGBA16_UNORM, 3 = SoftMask R8_UNORM.
+    cache: HashMap<(u64, u32, u32, u8), u32>,
     owned_images: Vec<AllocatedImage>,
 }
 
@@ -340,8 +349,19 @@ impl VulkanMemory {
             .map_err(|e| PdfError::Gpu(format!("allocate transfer cmd failed: {e}")))?[0];
 
         // 5. Persistent single `VkDescriptorSet` (`set = 0`) + samplers
-        let max_rgba_slots = 16_384u32.min((ctx.caps.max_sampled_images / 2).max(256));
-        let max_bitplane_slots = 4_096u32.min((ctx.caps.max_sampled_images / 4).max(64));
+        let storage_descs = TOTAL_PLS_LAYERS + TOTAL_RW_TARGETS + TOTAL_RW_F16_SLOTS;
+        let per_set_budget = if ctx.caps.max_per_set_descriptors > storage_descs {
+            ctx.caps.max_per_set_descriptors - storage_descs
+        } else {
+            256
+        };
+        let sampled_budget = per_set_budget.min(ctx.caps.max_sampled_images);
+        let max_rgba_slots = 16_384u32
+            .min((sampled_budget * 3 / 4).max(FIRST_DYNAMIC_RGBA_SLOT + 32))
+            .min(sampled_budget.saturating_sub(16).max(FIRST_DYNAMIC_RGBA_SLOT + 16));
+        let max_bitplane_slots = 4_096u32
+            .min(sampled_budget.saturating_sub(max_rgba_slots))
+            .max(16);
 
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -364,9 +384,14 @@ impl VulkanMemory {
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
                 .descriptor_count(TOTAL_RW_TARGETS)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(4)
+                .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                .descriptor_count(TOTAL_RW_F16_SLOTS)
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE),
         ];
         let bind_flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
-            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND; 4];
+            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND; 5];
         let mut flags_ci =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&bind_flags);
         let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default()
@@ -382,7 +407,7 @@ impl VulkanMemory {
                 .descriptor_count(max_rgba_slots + max_bitplane_slots),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(TOTAL_PLS_LAYERS + TOTAL_RW_TARGETS),
+                .descriptor_count(TOTAL_PLS_LAYERS + TOTAL_RW_TARGETS + TOTAL_RW_F16_SLOTS),
         ];
         let dp_ci = vk::DescriptorPoolCreateInfo::default()
             .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
@@ -933,7 +958,17 @@ impl VulkanMemory {
         &mut self,
         images: &[TransducedImage],
     ) -> Result<(Vec<u32>, u32, Option<u64>)> {
-        let mut slots = Vec::with_capacity(images.len());
+        self.ensure_all_images(images.iter())
+    }
+
+    /// Ensure an arbitrary iterator of `TransducedImage`s (page images + periodic tiling tiles)
+    /// live in the persistent bindless texture pool, preserving `Rgba16Straight` as native
+    /// `R16G16B16A16_UNORM`.
+    pub fn ensure_all_images<'a, I>(&mut self, images: I) -> Result<(Vec<u32>, u32, Option<u64>)>
+    where
+        I: IntoIterator<Item = &'a TransducedImage>,
+    {
+        let mut slots = Vec::new();
         let mut desc_updates = 0u32;
         let mut last_signal: Option<u64> = None;
 
@@ -946,7 +981,7 @@ impl VulkanMemory {
                     data,
                     ..
                 } => {
-                    let key = (hash, *width, *height, false);
+                    let key = (hash, *width, *height, 0u8);
                     if let Some(&slot) = self.bindless.cache.get(&key) {
                         slots.push(slot);
                         continue;
@@ -989,7 +1024,7 @@ impl VulkanMemory {
                     data,
                     ..
                 } => {
-                    let key = (hash, *width, *height, false);
+                    let key = (hash, *width, *height, 2u8);
                     if let Some(&slot) = self.bindless.cache.get(&key) {
                         slots.push(slot);
                         continue;
@@ -1001,30 +1036,17 @@ impl VulkanMemory {
                     }
                     self.bindless.next_rgba_slot += 1;
 
-                    let sl = data.as_slice();
-                    let mut rgba8 = vec![0u8; sl.len()];
-                    for (dst, src) in rgba8
-                        .as_chunks_mut::<4>()
-                        .0
-                        .iter_mut()
-                        .zip(sl.as_chunks::<4>().0.iter())
-                    {
-                        let a = src[3] as f32 * (1.0 / 65535.0);
-                        dst[0] = ((src[0] as f32 * (1.0 / 65535.0) * a) * 255.0 + 0.5) as u8;
-                        dst[1] = ((src[1] as f32 * (1.0 / 65535.0) * a) * 255.0 + 0.5) as u8;
-                        dst[2] = ((src[2] as f32 * (1.0 / 65535.0) * a) * 255.0 + 0.5) as u8;
-                        dst[3] = (a * 255.0 + 0.5) as u8;
-                    }
                     let alloc_img = self.create_optimal_image(
-                        "pedefeitor_bindless_rgba16",
+                        "pedefeitor_bindless_rgba16u",
                         *width,
                         *height,
-                        vk::Format::R8G8B8A8_UNORM,
+                        vk::Format::R16G16B16A16_UNORM,
                         vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
                     )?;
+                    let raw_bytes: &[u8] = bytemuck::cast_slice(data.as_slice());
                     let sig = self.upload_image_bytes_async(
                         &alloc_img,
-                        &rgba8,
+                        raw_bytes,
                         (*width).max(1),
                         (*height).max(1),
                     )?;
@@ -1033,7 +1055,7 @@ impl VulkanMemory {
                         0,
                         slot,
                         alloc_img.view,
-                        self.bindless.linear_sampler,
+                        self.bindless.nearest_sampler,
                     );
                     self.bindless.owned_images.push(alloc_img);
                     self.bindless.cache.insert(key, slot);
@@ -1049,7 +1071,7 @@ impl VulkanMemory {
                 } => {
                     let w = (*row_stride_bytes).max(1);
                     let h_px = (*height).max(1);
-                    let key = (hash, w, h_px, true);
+                    let key = (hash, w, h_px, 1u8);
                     if let Some(&slot) = self.bindless.cache.get(&key) {
                         slots.push(slot);
                         continue;
@@ -1088,6 +1110,62 @@ impl VulkanMemory {
         Ok((slots, desc_updates, last_signal))
     }
 
+    /// Upload packed `R8_UNORM` soft-mask atlas layers into bindless `u_textures[]` slots
+    /// (content-hashed & deduplicated), returning per-layer bindless slot indices.
+    pub fn ensure_smask_atlas(
+        &mut self,
+        atlas: &PackedSoftMaskAtlas,
+    ) -> Result<(Vec<u32>, u32, Option<u64>)> {
+        if atlas.records.is_empty() || atlas.layers == 0 {
+            return Ok((Vec::new(), 0, None));
+        }
+        let w = atlas.width.max(1);
+        let h = atlas.height.max(1);
+        let layer_bytes = (w as usize) * (h as usize);
+        let mut layer_slots = Vec::with_capacity(atlas.layers as usize);
+        let mut desc_updates = 0u32;
+        let mut last_signal: Option<u64> = None;
+
+        for layer in 0..(atlas.layers as usize) {
+            let start = layer * layer_bytes;
+            let end = (start + layer_bytes).min(atlas.data.len());
+            let slice = &atlas.data[start..end];
+            let hash = hash_bytes_fnv1a(slice);
+            let key = (hash, w, h, 3u8);
+            if let Some(&slot) = self.bindless.cache.get(&key) {
+                layer_slots.push(slot);
+                continue;
+            }
+            let slot = self.bindless.next_rgba_slot;
+            if slot >= self.bindless.max_rgba_slots {
+                layer_slots.push(WHITE_TEXTURE_SLOT);
+                continue;
+            }
+            self.bindless.next_rgba_slot += 1;
+
+            let alloc_img = self.create_optimal_image(
+                "pedefeitor_bindless_smask_r8",
+                w,
+                h,
+                vk::Format::R8_UNORM,
+                vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            )?;
+            let sig = self.upload_image_bytes_async(&alloc_img, slice, w, h)?;
+            last_signal = sig.or(last_signal);
+            self.write_bindless_sampled_image(
+                0,
+                slot,
+                alloc_img.view,
+                self.bindless.nearest_sampler,
+            );
+            self.bindless.owned_images.push(alloc_img);
+            self.bindless.cache.insert(key, slot);
+            desc_updates += 1;
+            layer_slots.push(slot);
+        }
+        Ok((layer_slots, desc_updates, last_signal))
+    }
+
     fn upload_image_bytes_sync(
         &mut self,
         img: &AllocatedImage,
@@ -1108,10 +1186,10 @@ impl VulkanMemory {
         width: u32,
         height: u32,
     ) -> Result<Option<u64>> {
-        let bpp = if img.format == vk::Format::R8_UINT {
-            1usize
-        } else {
-            4usize
+        let bpp = match img.format {
+            vk::Format::R8_UINT | vk::Format::R8_UNORM => 1usize,
+            vk::Format::R16G16B16A16_UNORM | vk::Format::R16G16B16A16_SFLOAT => 8usize,
+            _ => 4usize,
         };
         let row_bytes = (width as usize) * bpp;
         let expected_len = row_bytes * (height as usize);
@@ -1436,4 +1514,13 @@ pub fn color_subresource_range() -> vk::ImageSubresourceRange {
         base_array_layer: 0,
         layer_count: 1,
     }
+}
+
+fn hash_bytes_fnv1a(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }

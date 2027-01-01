@@ -556,3 +556,108 @@ fn wgsl_shaders_avoid_implicit_derivative_uniformity_hazards() {
         }
     }
 }
+
+#[test]
+fn wgpu_full_1_to_1_cpu_parity_all_12_scenarios() {
+    let Ok(wgpu) = WgpuAnalyticalRenderer::new_blocking() else {
+        eprintln!("Skipping wgpu 1:1 parity gate: no WebGPU adapter");
+        return;
+    };
+    let atlas = BandCurveAtlas::new();
+    let scenarios = pedefeitor_transduce::parity_fixtures::build_all_parity_scenarios(&atlas);
+    let snap = atlas.snapshot();
+
+    let mut failures = Vec::new();
+    for sc in &scenarios {
+        let w = sc.page.page_width_px();
+        let h = sc.page.page_height_px();
+        let mut cpu_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        pedefeitor_transduce::eval_transduced_page_rgba(&sc.page, &snap, &mut cpu_rgba);
+
+        let (gpu_fb, _) = wgpu
+            .render_page_rgba(&sc.page, &snap)
+            .unwrap_or_else(|e| panic!("WGPU render failed on `{}`: {e}", sc.name));
+        assert!(!wgpu.is_faulted(), "WGPU faulted on `{}`", sc.name);
+
+        let m = pedefeitor_transduce::parity_fixtures::compare_rgba(
+            w,
+            h,
+            gpu_fb.as_slice(),
+            &cpu_rgba,
+        );
+        eprintln!(
+            "  [WGPU  vs CPU] {:46} SSIM={:.6} mean_rgba={:.4} max_rgba={}",
+            sc.name, m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+        );
+        if m.ssim < sc.min_ssim || m.mean_abs_rgba > sc.max_mean_abs_rgba {
+            // Find worst pixel coordinates for instant diagnosis
+            let mut worst = (0u32, 0u32, 0u8, [0u8; 4], [0u8; 4]);
+            let g = gpu_fb.as_slice();
+            for py in 0..h {
+                for px in 0..w {
+                    let o = ((py * w + px) * 4) as usize;
+                    let d = (0..4)
+                        .map(|c| g[o + c].abs_diff(cpu_rgba[o + c]))
+                        .max()
+                        .unwrap_or(0);
+                    if d > worst.2 {
+                        worst = (
+                            px,
+                            py,
+                            d,
+                            [g[o], g[o + 1], g[o + 2], g[o + 3]],
+                            [cpu_rgba[o], cpu_rgba[o + 1], cpu_rgba[o + 2], cpu_rgba[o + 3]],
+                        );
+                    }
+                }
+            }
+            failures.push(format!(
+                "{}: SSIM={:.6} (min {:.4}), mean_rgba={:.4} (max {:.4}), max_d={} at ({},{}) gpu={:?} cpu={:?}",
+                sc.name, m.ssim, sc.min_ssim, m.mean_abs_rgba, sc.max_mean_abs_rgba, m.max_abs_rgba,
+                worst.0, worst.1, worst.3, worst.4
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "WGPU 1:1 parity failures:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+#[test]
+fn wgpu_oversized_tiled_viewport_parity_with_cpu() {
+    let Ok(wgpu) = WgpuAnalyticalRenderer::new_blocking() else {
+        eprintln!("Skipping wgpu tiled parity gate: no WebGPU adapter");
+        return;
+    };
+    let atlas = BandCurveAtlas::new();
+    let page = pedefeitor_transduce::parity_fixtures::build_oversized_tiling_scenario(&atlas);
+    let snap = atlas.snapshot();
+    let w = page.page_width_px();
+    let h = page.page_height_px();
+
+    let mut cpu_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    pedefeitor_transduce::eval_transduced_page_rgba(&page, &snap, &mut cpu_rgba);
+
+    let (tiled_fb, _) = wgpu
+        .render_page_tiled_rgba(&page, &snap, 128)
+        .expect("WGPU tiled viewport render");
+    assert!(!wgpu.is_faulted());
+
+    let m = pedefeitor_transduce::parity_fixtures::compare_rgba(
+        w,
+        h,
+        tiled_fb.as_slice(),
+        &cpu_rgba,
+    );
+    eprintln!(
+        "  [WGPU  Tiled 128px vs CPU] 300x300             SSIM={:.6} mean_rgba={:.4} max_rgba={}",
+        m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+    );
+    assert!(
+        m.ssim >= 0.998 && m.mean_abs_rgba <= 1.5,
+        "WGPU tiled parity failure: SSIM={:.6}, mean_rgba={:.4}, max_d={}",
+        m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+    );
+}

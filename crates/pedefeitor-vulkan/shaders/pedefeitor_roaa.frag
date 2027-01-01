@@ -30,16 +30,18 @@ void main() {
 
     bool is_state_op = (kind == PRIM_CLIP_PUSH || kind == PRIM_CLIP_POP ||
                         kind == PRIM_GROUP_PUSH || kind == PRIM_GROUP_POP);
+    float rop_clip = sample_rop_clip_mask(frag_xy, clip_tex_idx);
     vec4 pre_src = vec4(0.0);
     if (!is_state_op) {
-        float rop_clip = sample_rop_clip_mask(frag_xy, clip_tex_idx);
         if (rop_clip <= 0.0) {
             discard;
         }
-        pre_src = eval_primitive_src(inst, frag_xy, zp) * rop_clip;
-        if (pre_src.a <= 0.0 && pre_src.r <= 0.0 && pre_src.g <= 0.0 && pre_src.b <= 0.0) {
+        ElemEval ev = eval_primitive_split(inst, frag_xy, zp);
+        float alpha = ev.f * rop_clip * ev.q;
+        if (alpha <= 0.0) {
             discard;
         }
+        pre_src = vec4(ev.cs * alpha, alpha);
     }
 
     vec4 root  = subpassLoad(u_roaa_root);
@@ -55,35 +57,36 @@ void main() {
         vec2 p1 = vec2(float(qb.z) * bscale.x, float(qb.w) * bscale.y) * zp.xy + zp.zw;
         if (frag_xy.x >= p0.x && frag_xy.x <= p1.x && frag_xy.y >= p0.y && frag_xy.y <= p1.y) {
             vec2 page_px = (frag_xy - zp.zw) / max(zp.xy, vec2(1e-4));
-            TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
-            SlugBandHeader hdr = HeaderBuf(scene_headers_bda()).headers[inst.payload_a];
-            cov = eval_slug_adaptive(page_px, zp.xy, tr, hdr, (flags & FLAG_EVEN_ODD) != 0u);
+            if ((flags & FLAG_CLIP_F32) != 0u) {
+                cov = eval_f32_path_adaptive(page_px, zp.xy, inst.payload_a, (flags & FLAG_EVEN_ODD) != 0u);
+            } else {
+                TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
+                SlugBandHeader hdr = HeaderBuf(scene_headers_bda()).headers[inst.payload_a];
+                cov = eval_slug_adaptive(page_px, zp.xy, tr, hdr, (flags & FLAG_EVEN_ODD) != 0u);
+            }
         }
-        masks = vec4(clamp(masks.r * cov, 0.0, 1.0), masks.r, masks.b, masks.a);
+        bool is_intersect = (flags & FLAG_CLIP_INTERSECT) != 0u;
+        masks = is_intersect
+            ? vec4(clamp(masks.r * cov, 0.0, 1.0), masks.g, masks.b, masks.a)
+            : vec4(clamp(masks.r * cov, 0.0, 1.0), masks.r, masks.b, masks.a);
     } else if (kind == PRIM_CLIP_POP) {
         masks = vec4(masks.g, 1.0, masks.b, masks.a);
     } else if (kind == PRIM_GROUP_PUSH) {
         uint slot = clamp(inst_slot, 1u, 2u);
-        bool isolated = (flags & FLAG_ISOLATED_GROUP) != 0u;
-        vec4 init_val = vec4(0.0);
-        if (!isolated) {
-            uint parent_slot = inst.payload_a;
-            init_val = (parent_slot == 0u) ? root : grp1;
-        }
         if (slot == 1u) {
-            grp1 = init_val;
+            grp1 = vec4(0.0);
         } else {
-            grp2 = init_val;
+            grp2 = vec4(0.0);
         }
     } else if (kind == PRIM_GROUP_POP) {
         uint slot = clamp(inst_slot, 1u, 2u);
         uint parent_slot = inst.payload_a;
-        vec4 aux = unpack_inst_aux(inst);
+        vec3 aux = unpack_inst_aux_f32(inst);
         float opacity = clamp(aux.y, 0.0, 1.0);
-        vec4 grp = ((slot == 1u) ? grp1 : grp2) * opacity;
-        if ((flags & FLAG_HAS_SMASK) != 0u) {
-            grp *= masks.b;
-        }
+        uint smask_p1 = unpack_inst_smask_p1(inst);
+        vec2 page_px = (frag_xy - zp.zw) / max(zp.xy, vec2(1e-4));
+        float sm = sample_soft_mask_from_meta(pc.paints_bda, page_px, smask_p1);
+        vec4 grp = ((slot == 1u) ? grp1 : grp2) * (opacity * sm * rop_clip * masks.r);
         if (parent_slot == 0u) {
             root = pdf_composite_premul(root, grp, blend_mode);
         } else {

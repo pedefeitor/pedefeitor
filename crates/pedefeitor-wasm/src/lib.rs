@@ -64,26 +64,12 @@ pub extern "C" fn take_missing_std14_mask() -> u32 {
     take_missing_standard14_mask()
 }
 
-/// Determine whether a [`TransducedPage`] uses CPU-only sidecar tables or exceeds the active
-/// WebGPU texture limit, returning a stable diagnostic reason tag when CPU fallback is required.
+/// Determine whether a [`TransducedPage`] exceeds the single-surface WebGPU texture dimension
+/// limit (all PDF features — `DirectPath`, `TilingPattern`, `/SMask`, `CLIP_F32`, non-isolated &
+/// knockout groups — execute natively on WebGPU with 1:1 CPU parity!).
 pub fn page_requires_cpu_fallback(page: &TransducedPage, max_tex_dim: u32) -> Option<&'static str> {
     if page.page_width_px() > max_tex_dim || page.page_height_px() > max_tex_dim {
         return Some("exceeds-gpu-texture-limit");
-    }
-    if !page.direct_paths.is_empty() {
-        return Some("direct-path");
-    }
-    if !page.tiling_patterns.is_empty() {
-        return Some("tiling-pattern");
-    }
-    if page.has_smask || !page.soft_masks.is_empty() {
-        return Some("soft-mask");
-    }
-    if !page.clip_shapes_f32.is_empty() {
-        return Some("exact-f32-clip");
-    }
-    if page.group_metas.iter().any(|g| g.knockout) {
-        return Some("knockout-group");
     }
     None
 }
@@ -1088,10 +1074,9 @@ mod tests {
             Some("exceeds-gpu-texture-limit")
         );
 
+        // Sidecar features now execute natively on WebGPU with 1:1 CPU parity!
         page.has_smask = true;
-        assert_eq!(page_requires_cpu_fallback(&page, 8192), Some("soft-mask"));
-        page.has_smask = false;
-
+        assert_eq!(page_requires_cpu_fallback(&page, 8192), None);
         page.clip_shapes_f32
             .push(pedefeitor_transduce::scene::ClipShapeF32 {
                 min_x: 0.0,
@@ -1101,11 +1086,7 @@ mod tests {
                 seg_start: 0,
                 seg_len: 0,
             });
-        assert_eq!(
-            page_requires_cpu_fallback(&page, 8192),
-            Some("exact-f32-clip")
-        );
-        page.clip_shapes_f32.clear();
+        assert_eq!(page_requires_cpu_fallback(&page, 8192), None);
 
         // C-ABI Standard 14 font registration argument validation
         assert_eq!(

@@ -1162,8 +1162,8 @@ fn rasterize_wide_gouraud_tri_into(
             let bw0 = w0.clamp(0.0, 1.0);
             let bw1 = w1.clamp(0.0, 1.0);
             let bw2 = w2.clamp(0.0, 1.0);
-            for c in 0..nc_clamped {
-                comps[c] = bw0 * v0.c[c] + bw1 * v1.c[c] + bw2 * v2.c[c];
+            for (c, dst) in comps.iter_mut().enumerate().take(nc_clamped) {
+                *dst = bw0 * v0.c[c] + bw1 * v1.c[c] + bw2 * v2.c[c];
             }
             let [r8, g8, b8] = color_map.map_pixel_slice(&comps[..nc_clamped]);
             let off = (row_off + px as usize) * 4;

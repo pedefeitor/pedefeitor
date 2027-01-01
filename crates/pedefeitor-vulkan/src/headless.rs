@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use ash::vk;
-use pedefeitor_core::{PageAlignedFramebuffer, PdfError, Result};
+use pedefeitor_core::{PageAlignedFramebuffer, PdfError, Result, ViewportUniforms};
 use pedefeitor_glyph::SlugAtlasSnapshot;
-use pedefeitor_transduce::TransducedPage;
+use pedefeitor_transduce::{PreparedGpuScene, TransducedPage};
 
 use crate::context::{BlendPath, VulkanContext};
 use crate::memory::{AllocatedBuffer, HEADLESS_RING_SLOTS, REBAR_RING_FRAMES, VulkanMemory};
@@ -41,6 +41,7 @@ pub struct HeadlessRing {
     pub slots: [HeadlessSlot; HEADLESS_RING_SLOTS],
     next_seq: u64,
     paints_scratch: Vec<[f32; 4]>,
+    aux_u32_scratch: Vec<u32>,
     ctx: Arc<VulkanContext>,
 }
 
@@ -84,6 +85,7 @@ impl HeadlessRing {
             slots,
             next_seq: 0,
             paints_scratch: Vec::with_capacity(64),
+            aux_u32_scratch: Vec::new(),
             ctx,
         })
     }
@@ -119,6 +121,34 @@ impl HeadlessRing {
         blend_path: BlendPath,
         extra_copy_dst: Option<(vk::Buffer, vk::Semaphore)>,
     ) -> Result<PendingHeadlessJob> {
+        let prep = PreparedGpuScene::prepare(page, self.ctx.caps.max_image_dimension_2d);
+        self.submit_prepared_with_viewport(
+            mem,
+            pipes,
+            page,
+            &prep,
+            &page.viewport,
+            atlas,
+            blend_path,
+            extra_copy_dst,
+        )
+    }
+
+    /// Submit a pre-compiled `PreparedGpuScene` under an explicit `ViewportUniforms` (used both
+    /// by standard single-tile renders and oversized GPU viewport tiling!).
+    #[allow(clippy::too_many_arguments)]
+    #[profiling::function]
+    pub fn submit_prepared_with_viewport(
+        &mut self,
+        mem: &mut VulkanMemory,
+        pipes: &VulkanPipelines,
+        page: &TransducedPage,
+        prep: &PreparedGpuScene<'_>,
+        vp: &ViewportUniforms,
+        atlas: &SlugAtlasSnapshot,
+        blend_path: BlendPath,
+        extra_copy_dst: Option<(vk::Buffer, vk::Semaphore)>,
+    ) -> Result<PendingHeadlessJob> {
         let t_encode_start = std::time::Instant::now();
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -132,11 +162,11 @@ impl HeadlessRing {
         }
         mem.acquire_frame_slab(rebar_frame)?;
 
-        let w = (page.viewport.viewport_size_px[0].round() as u32).max(1);
-        let h = (page.viewport.viewport_size_px[1].round() as u32).max(1);
+        let w = (vp.viewport_size_px[0].round() as u32).max(1);
+        let h = (vp.viewport_size_px[1].round() as u32).max(1);
         let byte_len = (w as u64) * (h as u64) * 4;
 
-        // 2. Ensure slot targets & HOST_CACHED readback buffer match `(w, h)`
+        // 2. Ensure slot targets, dynamic clip/group capacity, & HOST_CACHED readback buffer
         let needs_resize = self.slots[ring_slot]
             .targets
             .as_ref()
@@ -147,6 +177,13 @@ impl HeadlessRing {
             }
             let created = SlotTargets::create(&self.ctx, mem, pipes, ring_slot as u32, w, h)?;
             self.slots[ring_slot].targets = Some(created);
+        }
+        if let Some(t) = self.slots[ring_slot].targets.as_mut() {
+            t.ensure_capacity(
+                mem,
+                prep.reqs.effective_max_clip_depth as usize,
+                prep.reqs.effective_max_group_depth as usize,
+            )?;
         }
 
         let needs_rb = self.slots[ring_slot]
@@ -168,60 +205,112 @@ impl HeadlessRing {
             self.slots[ring_slot].readback_buf = Some(rb);
         }
 
-        // 3. Sync append-only `BandCurveAtlasGpu` dirty deltas + bindless images via `transfer_queue`
+        // 3. Sync append-only `BandCurveAtlasGpu` deltas + bindless images + soft-mask atlas layers
         let mut wait_transfer_tv: u64 = 0;
         if let Some(tv) = mem.sync_atlas_deltas(atlas)? {
             wait_transfer_tv = wait_transfer_tv.max(tv);
         }
-        let (img_slots, desc_updates, img_tv) = mem.ensure_page_images(&page.images)?;
+        let (img_slots, mut desc_updates, img_tv) = mem.ensure_all_images(prep.all_images())?;
         if let Some(tv) = img_tv {
+            wait_transfer_tv = wait_transfer_tv.max(tv);
+        }
+        let (smask_layer_slots, sm_updates, sm_tv) = mem.ensure_smask_atlas(&prep.smask_atlas)?;
+        desc_updates += sm_updates;
+        if let Some(tv) = sm_tv {
             wait_transfer_tv = wait_transfer_tv.max(tv);
         }
 
         // 4. Write per-frame buffers straight into mapped ReBAR memory (overflowing giant CAD to GpuOnly!)
         let (instances_bda, tv1) =
-            mem.upload_frame_slice(rebar_frame, page.instances.as_slice(), 16)?;
+            mem.upload_frame_slice(rebar_frame, prep.instances(), 16)?;
         let (transforms_bda, tv2) =
             mem.upload_frame_slice(rebar_frame, page.transforms.as_slice(), 16)?;
         let (shading_lut_bda, tv3) =
             mem.upload_frame_slice(rebar_frame, page.shading_colors.as_slice(), 16)?;
         let (tex_map_bda, tv4) = mem.upload_frame_slice(rebar_frame, &img_slots, 16)?;
-        for tv in [tv1, tv2, tv3, tv4].into_iter().flatten() {
+
+        // Upload `aux_u32` (patching `SoftMaskRecord::atlas_loc[2]` to bindless `u_textures[]` slot
+        // when soft masks are present — zero overhead on soft-mask-free pages!)
+        let (aux_u32_bda, tv_aux) = if prep.aux_u32.is_empty() {
+            (0u64, None)
+        } else if smask_layer_slots.is_empty() {
+            mem.upload_frame_slice(rebar_frame, prep.aux_u32.as_slice(), 16)?
+        } else {
+            self.aux_u32_scratch.clear();
+            self.aux_u32_scratch.extend_from_slice(prep.aux_u32.as_slice());
+            let base = prep.aux_header.smask_records_u32_offset as usize;
+            let count = prep.smask_atlas.records.len();
+            for k in 0..count {
+                let layer_word_idx = base + k * 8 + 6;
+                if layer_word_idx < self.aux_u32_scratch.len() {
+                    let layer = self.aux_u32_scratch[layer_word_idx] as usize;
+                    let slot = smask_layer_slots.get(layer).copied().unwrap_or(0);
+                    self.aux_u32_scratch[layer_word_idx] = slot;
+                }
+            }
+            mem.upload_frame_slice(rebar_frame, &self.aux_u32_scratch, 16)?
+        };
+        for tv in [tv1, tv2, tv3, tv4, tv_aux].into_iter().flatten() {
             wait_transfer_tv = wait_transfer_tv.max(tv);
         }
 
-        // Pack 64-byte `SceneMeta` (`paints[0..3]`) + `PaintShadingRecord[]` (`paints[4..]`)
+        // Pack 128-byte `SceneMeta` (`paints[0..7]`) + `PaintShadingRecord[]` (`paints[8..]`)
         let headers_bda = mem.atlas_gpu.headers.bda;
         let indices_bda = mem.atlas_gpu.indices.bda;
         let curves_bda = mem.atlas_gpu.curves.bda;
         let bands_bda = mem.atlas_gpu.bands.bda;
+        let ah = prep.aux_header;
 
         self.paints_scratch.clear();
-        let needed_paints = 4 + page.paints.len() * 4;
+        let needed_paints = 8 + prep.paints().len() * 4;
         if self.paints_scratch.capacity() < needed_paints {
             self.paints_scratch
                 .reserve(needed_paints - self.paints_scratch.capacity());
         }
-        self.paints_scratch.push(page.viewport.zoom_pan);
+        // paints[0]: zoom_pan
+        self.paints_scratch.push(vp.zoom_pan);
+        // paints[1]: bbox_inv_scale + (w, h)
         self.paints_scratch.push([
-            page.viewport.bbox_inv_scale[0],
-            page.viewport.bbox_inv_scale[1],
+            vp.bbox_inv_scale[0],
+            vp.bbox_inv_scale[1],
             f32::from_bits(w),
             f32::from_bits(h),
         ]);
+        // paints[2]: headers_bda, indices_bda
         self.paints_scratch.push([
             f32::from_bits(headers_bda as u32),
             f32::from_bits((headers_bda >> 32) as u32),
             f32::from_bits(indices_bda as u32),
             f32::from_bits((indices_bda >> 32) as u32),
         ]);
+        // paints[3]: shading_lut_bda, tex_map_bda
         self.paints_scratch.push([
             f32::from_bits(shading_lut_bda as u32),
             f32::from_bits((shading_lut_bda >> 32) as u32),
             f32::from_bits(tex_map_bda as u32),
             f32::from_bits((tex_map_bda >> 32) as u32),
         ]);
-        for rec in page.paints.as_slice() {
+        // paints[4]: aux_u32_bda, f32_headers_u32_offset, f32_bands_u32_offset
+        self.paints_scratch.push([
+            f32::from_bits(aux_u32_bda as u32),
+            f32::from_bits((aux_u32_bda >> 32) as u32),
+            f32::from_bits(ah.f32_headers_u32_offset),
+            f32::from_bits(ah.f32_bands_u32_offset),
+        ]);
+        // paints[5]: f32_indices, f32_curves, tiling_records, smask_records
+        self.paints_scratch.push([
+            f32::from_bits(ah.f32_indices_u32_offset),
+            f32::from_bits(ah.f32_curves_u32_offset),
+            f32::from_bits(ah.tiling_records_u32_offset),
+            f32::from_bits(ah.smask_records_u32_offset),
+        ]);
+        // paints[6]: aux_flags + reserved
+        self.paints_scratch
+            .push([f32::from_bits(ah.flags), 0.0, 0.0, 0.0]);
+        // paints[7]: reserved
+        self.paints_scratch.push([0.0; 4]);
+
+        for rec in prep.paints() {
             self.paints_scratch.push([
                 f32::from_bits(rec.header[0]),
                 f32::from_bits(rec.header[1]),
@@ -281,7 +370,8 @@ impl HeadlessRing {
             pipes,
             mem.bindless.set0,
             targets,
-            page,
+            prep,
+            vp,
             bdas,
             blend_path,
             cmd,

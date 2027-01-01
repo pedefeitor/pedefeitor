@@ -1,143 +1,29 @@
 #version 460
-// Scissored `@workgroup_size(16, 16, 1)` compute resolve for `BlendPath::HybridComputeFallback`
-// (and deep `group_depth > 2` overflow). Shares the exact 64-byte Push Constant budget & `set = 0`!
+#extension GL_GOOGLE_include_directive : require
+// Exact `f32` Scissored `@workgroup_size(16, 16, 1)` ISO 32000-1 Compute Resolve Shader.
+// Supports all 4 `op_mode`s (§11.4.4 isolated, §11.4.5 non-isolated backdrop removal,
+// §11.4.6 knockout + nested knockout, active clip masks, and SoftMaskRecord sampling)
+// inside the exact 64-byte Push Constant budget & persistent `set = 0`!
 
-#extension GL_EXT_scalar_block_layout : require
-#if USE_F16
-#extension GL_EXT_shader_explicit_arithmetic_types : require
-#define SCALAR_T float16_t
-#define VEC3_S f16vec3
-#define VEC4_S f16vec4
-#else
-#define SCALAR_T float
-#define VEC3_S vec3
-#define VEC4_S vec4
-#endif
+#define RESOLVE_COMPUTE_SHADER 1
+#include "abi.glsl"
 
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout(set = 0, binding = 3, rgba8) coherent uniform image2D u_rw_targets[32];
-
 layout(push_constant, scalar) uniform ResolvePushConstants {
-    uvec4 bbox_px;        // 16B: [x0, y0, x1, y1] tight scissored bounds
-    uint  blend_mode;     // 4B:  PdfBlendMode (0..=15)
-    uint  flags;          // 4B:  bit 0: has_smask, bit 1: smask_luminosity
-    float opacity;        // 4B
-    uint  dst_in_slot;    // 4B:  index in `u_rw_targets[]`
-    uint  src_in_slot;    // 4B:  index in `u_rw_targets[]`
-    uint  smask_slot;     // 4B:  index in `u_rw_targets[]`
-    uint  dst_out_slot;   // 4B:  index in `u_rw_targets[]`
-    uint  _pad[5];        // 20B -> exact 64B match with graphics push constant range!
+    uvec4    bbox_px;          // 16B: [x0, y0, x1, y1] (16B aligned at offset 0!)
+    uint64_t paints_bda;       // 8B: SceneMeta (zoom_pan + aux_u32_bda + smask_records_offset)
+    uint     mode_op_flags;    // 4B: [0..7]=blend_mode, [8..11]=op_mode, [12..15]=flags, [16..31]=smask_p1
+    float    opacity;          // 4B
+    uint     dst_col_in_slot;  // 4B: u_rw_targets (op 0/2) or u_rw_f16 (op 1/3)
+    uint     dst_fg_in_slot;   // 4B: u_rw_f16
+    uint     dst_init_in_slot; // 4B: u_rw_f16
+    uint     src_col_in_slot;  // 4B: u_rw_f16
+    uint     src_fg_in_slot;   // 4B: u_rw_f16
+    uint     src_init_in_slot; // 4B: u_rw_f16
+    uint     out_slots_packed; // 4B: lo16 = out_col_slot, hi16 = out_fg_slot
+    uint     clip_tex_slot;    // 4B: u_textures[] clip mask slot (0 = none)
 } rpc;
-
-SCALAR_T pdf_lum(VEC3_S c) {
-    return SCALAR_T(0.30) * c.r + SCALAR_T(0.59) * c.g + SCALAR_T(0.11) * c.b;
-}
-
-VEC3_S pdf_clip_color(VEC3_S c_in) {
-    VEC3_S c = c_in;
-    SCALAR_T l = pdf_lum(c);
-    SCALAR_T n = min(c.r, min(c.g, c.b));
-    SCALAR_T x = max(c.r, max(c.g, c.b));
-    if (n < SCALAR_T(0.0)) {
-        c = VEC3_S(l) + ((c - VEC3_S(l)) * l) / max(l - n, SCALAR_T(1e-4));
-    }
-    if (x > SCALAR_T(1.0)) {
-        c = VEC3_S(l) + ((c - VEC3_S(l)) * (SCALAR_T(1.0) - l)) / max(x - l, SCALAR_T(1e-4));
-    }
-    return clamp(c, VEC3_S(SCALAR_T(0.0)), VEC3_S(SCALAR_T(1.0)));
-}
-
-VEC3_S pdf_set_lum(VEC3_S c, SCALAR_T l) {
-    return pdf_clip_color(c + VEC3_S(l - pdf_lum(c)));
-}
-
-SCALAR_T pdf_sat(VEC3_S c) {
-    return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-}
-
-VEC3_S pdf_set_sat(VEC3_S c, SCALAR_T s) {
-    SCALAR_T mn = min(c.r, min(c.g, c.b));
-    SCALAR_T mx = max(c.r, max(c.g, c.b));
-    if (mx <= mn) {
-        return VEC3_S(SCALAR_T(0.0));
-    }
-    return clamp((c - VEC3_S(mn)) * (s / (mx - mn)), VEC3_S(SCALAR_T(0.0)), VEC3_S(SCALAR_T(1.0)));
-}
-
-SCALAR_T pdf_blend_chan(SCALAR_T cb, SCALAR_T cs, uint mode) {
-    switch (mode) {
-        case 1u: return cb * cs;
-        case 2u: return cb + cs - cb * cs;
-        case 3u:
-            return (cb <= SCALAR_T(0.5))
-                ? (SCALAR_T(2.0) * cb * cs)
-                : (SCALAR_T(1.0) - SCALAR_T(2.0) * (SCALAR_T(1.0) - cb) * (SCALAR_T(1.0) - cs));
-        case 4u: return min(cb, cs);
-        case 5u: return max(cb, cs);
-        case 6u:
-            if (cb == SCALAR_T(0.0)) return SCALAR_T(0.0);
-            if (cs >= SCALAR_T(1.0)) return SCALAR_T(1.0);
-            return min(SCALAR_T(1.0), cb / max(SCALAR_T(1.0) - cs, SCALAR_T(1e-4)));
-        case 7u:
-            if (cb >= SCALAR_T(1.0)) return SCALAR_T(1.0);
-            if (cs == SCALAR_T(0.0)) return SCALAR_T(0.0);
-            return SCALAR_T(1.0) - min(SCALAR_T(1.0), (SCALAR_T(1.0) - cb) / max(cs, SCALAR_T(1e-4)));
-        case 8u:
-            return (cs <= SCALAR_T(0.5))
-                ? (SCALAR_T(2.0) * cb * cs)
-                : (SCALAR_T(1.0) - SCALAR_T(2.0) * (SCALAR_T(1.0) - cb) * (SCALAR_T(1.0) - cs));
-        case 9u: {
-            if (cs <= SCALAR_T(0.5)) {
-                return cb - (SCALAR_T(1.0) - SCALAR_T(2.0) * cs) * cb * (SCALAR_T(1.0) - cb);
-            }
-            SCALAR_T d = (cb <= SCALAR_T(0.25))
-                ? (((SCALAR_T(16.0) * cb - SCALAR_T(12.0)) * cb + SCALAR_T(4.0)) * cb)
-                : SCALAR_T(sqrt(max(float(cb), 0.0)));
-            return cb + (SCALAR_T(2.0) * cs - SCALAR_T(1.0)) * (d - cb);
-        }
-        case 10u: return abs(cb - cs);
-        case 11u: return cb + cs - SCALAR_T(2.0) * cb * cs;
-        default:  return cs;
-    }
-}
-
-vec4 pdf_composite_premul(vec4 dst_f32, vec4 src_f32, uint mode) {
-    VEC4_S dst = VEC4_S(dst_f32);
-    VEC4_S src = VEC4_S(src_f32);
-    if (src.a <= SCALAR_T(0.0)) {
-        return dst_f32;
-    }
-    if (mode == 0u || dst.a <= SCALAR_T(0.0)) {
-        return vec4(src + dst * (SCALAR_T(1.0) - src.a));
-    }
-    VEC3_S cb = dst.rgb / max(dst.a, SCALAR_T(1e-4));
-    VEC3_S cs = src.rgb / max(src.a, SCALAR_T(1e-4));
-    VEC3_S b;
-    if (mode <= 11u) {
-        b = VEC3_S(
-            pdf_blend_chan(cb.r, cs.r, mode),
-            pdf_blend_chan(cb.g, cs.g, mode),
-            pdf_blend_chan(cb.b, cs.b, mode)
-        );
-    } else if (mode == 12u) {
-        b = pdf_set_lum(pdf_set_sat(cs, pdf_sat(cb)), pdf_lum(cb));
-    } else if (mode == 13u) {
-        b = pdf_set_lum(pdf_set_sat(cb, pdf_sat(cs)), pdf_lum(cb));
-    } else if (mode == 14u) {
-        b = pdf_set_lum(cs, pdf_lum(cb));
-    } else {
-        b = pdf_set_lum(cb, pdf_lum(cs));
-    }
-    VEC3_S out_rgb = (SCALAR_T(1.0) - dst.a) * src.rgb
-                   + (SCALAR_T(1.0) - src.a) * dst.rgb
-                   + (dst.a * src.a) * b;
-    SCALAR_T out_a = src.a + dst.a * (SCALAR_T(1.0) - src.a);
-    return vec4(
-        clamp(out_rgb, VEC3_S(SCALAR_T(0.0)), VEC3_S(SCALAR_T(1.0))),
-        clamp(out_a, SCALAR_T(0.0), SCALAR_T(1.0))
-    );
-}
 
 void main() {
     uint px = rpc.bbox_px.x + gl_GlobalInvocationID.x;
@@ -146,17 +32,97 @@ void main() {
         return;
     }
     ivec2 coord = ivec2(int(px), int(py));
-    vec4 dst = imageLoad(u_rw_targets[rpc.dst_in_slot], coord);
-    vec4 src = imageLoad(u_rw_targets[rpc.src_in_slot], coord) * rpc.opacity;
 
-    if ((rpc.flags & 1u) != 0u) {
-        vec4 sm_raw = imageLoad(u_rw_targets[rpc.smask_slot], coord);
-        float sm_val = ((rpc.flags & 2u) != 0u)
-            ? float(pdf_lum(VEC3_S(sm_raw.rgb)))
-            : sm_raw.a;
-        src *= sm_val;
+    uint blend_mode = rpc.mode_op_flags & 0xFFu;
+    uint op_mode    = (rpc.mode_op_flags >> 8u) & 0xFu;
+    uint flags      = (rpc.mode_op_flags >> 12u) & 0xFu;
+    uint smask_p1   = rpc.mode_op_flags >> 16u;
+
+    uint out_col_slot = rpc.out_slots_packed & 0xFFFFu;
+    uint out_fg_slot  = rpc.out_slots_packed >> 16u;
+
+    bool to_group = (op_mode == 1u || op_mode == 3u);
+    vec4 dst_col = to_group
+        ? imageLoad(u_rw_f16[nonuniformEXT(rpc.dst_col_in_slot)], coord)
+        : imageLoad(u_rw_targets[rpc.dst_col_in_slot], coord);
+    vec2 dst_fg = to_group
+        ? imageLoad(u_rw_f16[nonuniformEXT(rpc.dst_fg_in_slot)], coord).rg
+        : vec2(0.0);
+
+    vec3 cs = vec3(0.0);
+    float shape_f = 0.0;
+    float opacity_q = 0.0;
+
+    if (op_mode == 0u || op_mode == 1u) {
+        vec4 sc = imageLoad(u_rw_f16[nonuniformEXT(rpc.src_col_in_slot)], coord);
+        shape_f = imageLoad(u_rw_f16[nonuniformEXT(rpc.src_fg_in_slot)], coord).r;
+        vec4 st = premul_to_straight(sc);
+        cs = st.rgb;
+        opacity_q = st.a;
+    } else {
+        vec2 fg_ag = imageLoad(u_rw_f16[nonuniformEXT(rpc.src_fg_in_slot)], coord).rg;
+        float fg = fg_ag.x;
+        float ag = fg_ag.y;
+        float clip_f = ((flags & 4u) != 0u)
+            ? sample_rop_clip_mask(vec2(float(px) + 0.5, float(py) + 0.5), rpc.clip_tex_slot)
+            : 1.0;
+
+        if (fg > 1e-6 || ag > 1e-6) {
+            vec4 child_p = imageLoad(u_rw_f16[nonuniformEXT(rpc.src_col_in_slot)], coord);
+            bool isolated = (flags & 1u) != 0u;
+            if (isolated) {
+                cs = premul_to_straight(child_p).rgb;
+            } else if (ag > 1e-6) {
+                vec4 init_p = imageLoad(u_rw_f16[nonuniformEXT(rpc.src_init_in_slot)], coord);
+                vec3 pg = child_p.rgb - (1.0 - ag) * init_p.rgb;
+                cs = clamp(pg / ag, vec3(0.0), vec3(1.0));
+            }
+            float sm = 1.0;
+            if ((flags & 8u) != 0u && smask_p1 > 0u) {
+                vec4 zp = meta_zoom_pan(rpc.paints_bda);
+                vec2 page_px = (vec2(float(px) + 0.5, float(py) + 0.5) - zp.zw) / max(zp.xy, vec2(1e-4));
+                sm = sample_soft_mask_from_meta(rpc.paints_bda, page_px, smask_p1);
+            }
+            shape_f = fg * clip_f;
+            opacity_q = (fg > 1e-6) ? (clamp(ag / fg, 0.0, 1.0) * rpc.opacity * sm) : 0.0;
+        }
     }
 
-    vec4 out_c = pdf_composite_premul(dst, src, rpc.blend_mode);
-    imageStore(u_rw_targets[rpc.dst_out_slot], coord, out_c);
+    vec4 out_col = dst_col;
+    vec2 out_fg  = dst_fg;
+
+    if (shape_f > 0.0) {
+        bool dst_knockout = (flags & 2u) != 0u;
+        if (!dst_knockout) {
+            float alpha = shape_f * opacity_q;
+            if (alpha > 0.0) {
+                out_col = pdf_composite_premul(dst_col, vec4(cs * alpha, alpha), blend_mode);
+                out_fg.x = dst_fg.x + shape_f - dst_fg.x * shape_f;
+                out_fg.y = dst_fg.y + alpha - dst_fg.y * alpha;
+            }
+        } else {
+            vec4 init_p = imageLoad(u_rw_f16[nonuniformEXT(rpc.dst_init_in_slot)], coord);
+            vec4 st0 = premul_to_straight(init_p);
+            vec3 c0 = st0.rgb;
+            float a0 = st0.a;
+            vec3 b = (blend_mode == 0u || a0 <= 0.0) ? cs : pdf_blend_rgb(c0, cs, blend_mode);
+            float ak = a0 + opacity_q - a0 * opacity_q;
+            vec3 pk = (1.0 - opacity_q) * init_p.rgb
+                    + (1.0 - a0) * opacity_q * cs
+                    + (a0 * opacity_q) * b;
+            float keep = 1.0 - shape_f;
+            vec3 p_new = keep * dst_col.rgb + shape_f * pk;
+            float a_new = clamp(keep * dst_col.a + shape_f * ak, 0.0, 1.0);
+            out_col = vec4(clamp(p_new, vec3(0.0), vec3(1.0)), a_new);
+            out_fg.x = keep * dst_fg.x + shape_f;
+            out_fg.y = clamp(keep * dst_fg.y + shape_f * opacity_q, 0.0, 1.0);
+        }
+    }
+
+    if (to_group) {
+        imageStore(u_rw_f16[nonuniformEXT(out_col_slot)], coord, out_col);
+        imageStore(u_rw_f16[nonuniformEXT(out_fg_slot)], coord, vec4(out_fg.x, out_fg.y, 0.0, 1.0));
+    } else {
+        imageStore(u_rw_targets[out_col_slot], coord, out_col);
+    }
 }

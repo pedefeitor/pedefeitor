@@ -1,4 +1,5 @@
-// Shared Vulkan 1.3/1.4 BDA + Push-Constant ABI and analytical Slug/SDF/Shading/Blend library.
+// Shared Vulkan 1.3/1.4 BDA + Push-Constant ABI and 1:1 CPU-parity analytical
+// Slug / DirectPathF32 / SDF / Image / TilingPattern / Shading / SoftMask / Blend library.
 //
 // Font and vector curve rendering uses the Slug Algorithm by Eric Lengyel
 // (https://jcgt.org/published/0006/02/02/), MIT License / Public Domain Patent Dedication.
@@ -11,14 +12,8 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #if USE_F16
 #extension GL_EXT_shader_explicit_arithmetic_types : require
-#define SCALAR_T float16_t
-#define VEC3_S f16vec3
-#define VEC4_S f16vec4
 #else
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-#define SCALAR_T float
-#define VEC3_S vec3
-#define VEC4_S vec4
 #endif
 
 const uint PRIM_SDF_RECT         = 0u;
@@ -30,6 +25,8 @@ const uint PRIM_CLIP_PUSH        = 5u;
 const uint PRIM_CLIP_POP         = 6u;
 const uint PRIM_GROUP_PUSH       = 7u;
 const uint PRIM_GROUP_POP        = 8u;
+const uint PRIM_DIRECT_PATH_F32  = 9u;
+const uint PRIM_TILING_PATTERN   = 10u;
 
 const uint FLAG_EVEN_ODD         = 1u << 0u;
 const uint FLAG_PAINT_INDIRECT   = 1u << 1u;
@@ -38,14 +35,25 @@ const uint FLAG_ISOLATED_GROUP   = 1u << 3u;
 const uint FLAG_KNOCKOUT_GROUP   = 1u << 4u;
 const uint FLAG_HAS_SMASK        = 1u << 5u;
 const uint FLAG_SMASK_LUMINOSITY = 1u << 6u;
+const uint FLAG_CLIP_F32         = 1u << 6u;
 const uint FLAG_STROKED_OR_MASK  = 1u << 7u;
+const uint FLAG_CLIP_INTERSECT   = 1u << 7u;
 
 const uint PAINT_SOLID           = 0u;
 const uint PAINT_AXIAL           = 1u;
 const uint PAINT_RADIAL          = 2u;
 const uint PAINT_IMAGE           = 3u;
 
+const uint IMAGE_FLAG_ONE_BPP     = 1u << 0u;
+const uint IMAGE_FLAG_STRAIGHT_16 = 1u << 1u;
+
+const uint TILING_MASK_RECT     = 0u;
+const uint TILING_MASK_SLUG     = 1u;
+const uint TILING_MASK_F32_PATH = 2u;
+
 // Exact 32-byte match to `pedefeitor_core::gpu_abi::PrimitiveInstance`.
+// Read `aux` as raw `u16vec4` / `uint` so `aux_f16[3]` (`smask_idx_plus1`) is NEVER
+// canonicalized by FP16 NaN hardware!
 struct PrimitiveInstance {
 #if USE_F16
     u16vec4 bbox_q12_4;
@@ -58,7 +66,7 @@ struct PrimitiveInstance {
     uint    payload_a;
     uint    paint_or_color;
 #if USE_F16
-    f16vec4 aux_f16;
+    u16vec4 aux_raw;
 #else
     uint    aux_01;
     uint    aux_23;
@@ -80,12 +88,19 @@ struct SlugBandHeader {
     uint curve_base;
 };
 
+struct ElemEval {
+    vec3  cs; // straight RGB in [0, 1]
+    float f;  // geometric shape coverage in [0, 1]
+    float q;  // effective opacity (including soft mask) in [0, 1]
+};
+
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer InstanceBuf  { PrimitiveInstance items[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TransformBuf { TransformEntry xforms[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer PaintBuf     { vec4 paints[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer HeaderBuf    { SlugBandHeader headers[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer ShadingBuf   { vec4 lut[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer TexMapBuf    { uint slots[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer AuxBuf       { uint words[]; };
 
 #if USE_F16
 layout(buffer_reference, scalar, buffer_reference_align = 8)  readonly buffer CurveBuf     { f16vec4 curves[]; };
@@ -97,76 +112,271 @@ layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer Ba
 layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer IndexBuf     { uint indices[]; };
 #endif
 
-// Universal 64-byte Push Constant block (fits inside Vulkan's 128-byte minimum guarantee).
+// Persistent single descriptor set (`set = 0`) bound once for the engine lifetime:
+// - binding 0: bindless RGBA8 / RGBA16_UNORM / clip-mask R8 / smask R8 `sampler2D` array (`UPDATE_AFTER_BIND`)
+// - binding 1: bindless packed 1-bpp `R8_UINT` `usampler2D` array (`UPDATE_AFTER_BIND`)
+// - binding 2: PLS layers (`rgba16f`) `[ring_slot*3 + 0=grp1, 1=grp2, 2=masks]`
+// - binding 3: RW root targets (`rgba8`) `[ring_slot*2 + 0=root, 1=root_copy]`
+// - binding 4: RW exact full-state layers (`rgba16f`) (`UPDATE_AFTER_BIND`)
+layout(set = 0, binding = 0) uniform sampler2D u_textures[];
+layout(set = 0, binding = 1) uniform usampler2D u_bitplanes[];
+layout(set = 0, binding = 2, rgba16f) coherent uniform image2D u_pls_layers[12];
+layout(set = 0, binding = 3, rgba8)   coherent uniform image2D u_rw_targets[8];
+layout(set = 0, binding = 4, rgba16f) coherent uniform image2D u_rw_f16[];
+
+// ---------------------------------------------------------------------------
+// SceneMeta helpers (stored in `paints[0..7]`, 128 bytes = 2 cache lines)
+//   paints[0] = zoom_pan
+//   paints[1] = (bbox_inv_scale.x, bbox_inv_scale.y, width_bits, height_bits)
+//   paints[2] = (headers_bda lo/hi, indices_bda lo/hi)
+//   paints[3] = (shading_lut_bda lo/hi, tex_map_bda lo/hi)
+//   paints[4] = (aux_u32_bda lo/hi, f32_headers_u32_offset, f32_bands_u32_offset)
+//   paints[5] = (f32_indices_u32_offset, f32_curves_u32_offset, tiling_records_u32_offset, smask_records_u32_offset)
+//   paints[6] = (aux_flags, 0, 0, 0)
+//   paints[7] = reserved
+//   paints[8 + 4*idx .. +4] = PaintShadingRecord[idx]
+// ---------------------------------------------------------------------------
+uint64_t pack_u64(uint lo, uint hi) {
+    return (uint64_t(hi) << 32ul) | uint64_t(lo);
+}
+
+vec4 meta_zoom_pan(uint64_t pbda) {
+    return PaintBuf(pbda).paints[0];
+}
+
+vec2 meta_bbox_inv_scale(uint64_t pbda) {
+    return PaintBuf(pbda).paints[1].xy;
+}
+
+uint64_t meta_headers_bda(uint64_t pbda) {
+    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[2]);
+    return pack_u64(w.x, w.y);
+}
+
+uint64_t meta_indices_bda(uint64_t pbda) {
+    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[2]);
+    return pack_u64(w.z, w.w);
+}
+
+uint64_t meta_shading_lut_bda(uint64_t pbda) {
+    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[3]);
+    return pack_u64(w.x, w.y);
+}
+
+uint64_t meta_tex_map_bda(uint64_t pbda) {
+    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[3]);
+    return pack_u64(w.z, w.w);
+}
+
+uint64_t meta_aux_u32_bda(uint64_t pbda) {
+    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[4]);
+    return pack_u64(w.x, w.y);
+}
+
+uvec2 meta_aux_off0(uint64_t pbda) {
+    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[4]);
+    return w.zw; // (f32_headers_u32_offset, f32_bands_u32_offset)
+}
+
+uvec4 meta_aux_off1(uint64_t pbda) {
+    return floatBitsToUint(PaintBuf(pbda).paints[5]); // (f32_indices, f32_curves, tiling_records, smask_records)
+}
+
+uint meta_aux_flags(uint64_t pbda) {
+    return floatBitsToUint(PaintBuf(pbda).paints[6]).x;
+}
+
+// ---------------------------------------------------------------------------
+// Exact `f32` Color / Premul / ISO 32000-1 Separable + Non-Separable Blend Math
+// ---------------------------------------------------------------------------
+vec4 premul_to_straight(vec4 p) {
+    float a = clamp(p.a, 0.0, 1.0);
+    if (a > 1e-6) {
+        return vec4(clamp(p.rgb / a, vec3(0.0), vec3(1.0)), a);
+    }
+    return vec4(0.0);
+}
+
+float pdf_lum(vec3 c) {
+    return 0.30 * c.r + 0.59 * c.g + 0.11 * c.b;
+}
+
+vec3 pdf_clip_color(vec3 c_in) {
+    vec3 c = c_in;
+    float l = pdf_lum(c);
+    float n = min(c.r, min(c.g, c.b));
+    float x = max(c.r, max(c.g, c.b));
+    if (n < 0.0) {
+        c = vec3(l) + ((c - vec3(l)) * l) / max(l - n, 1e-5);
+    }
+    if (x > 1.0) {
+        c = vec3(l) + ((c - vec3(l)) * (1.0 - l)) / max(x - l, 1e-5);
+    }
+    return clamp(c, vec3(0.0), vec3(1.0));
+}
+
+vec3 pdf_set_lum(vec3 c, float l) {
+    return pdf_clip_color(c + vec3(l - pdf_lum(c)));
+}
+
+float pdf_sat(vec3 c) {
+    return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+}
+
+vec3 pdf_set_sat(vec3 c, float s) {
+    float mn = min(c.r, min(c.g, c.b));
+    float mx = max(c.r, max(c.g, c.b));
+    if (mx <= mn) {
+        return vec3(0.0);
+    }
+    return clamp((c - vec3(mn)) * (s / (mx - mn)), vec3(0.0), vec3(1.0));
+}
+
+float pdf_blend_chan(float cb, float cs, uint mode) {
+    switch (mode) {
+        case 1u: return cb * cs;
+        case 2u: return cb + cs - cb * cs;
+        case 3u:
+            return (cb <= 0.5)
+                ? (2.0 * cb * cs)
+                : (1.0 - 2.0 * (1.0 - cb) * (1.0 - cs));
+        case 4u: return min(cb, cs);
+        case 5u: return max(cb, cs);
+        case 6u:
+            if (cb <= 0.0) return 0.0;
+            if (cs >= 1.0) return 1.0;
+            return min(1.0, cb / max(1.0 - cs, 1e-5));
+        case 7u:
+            if (cb >= 1.0) return 1.0;
+            if (cs <= 0.0) return 0.0;
+            return 1.0 - min(1.0, (1.0 - cb) / max(cs, 1e-5));
+        case 8u:
+            return (cs <= 0.5)
+                ? (2.0 * cb * cs)
+                : (1.0 - 2.0 * (1.0 - cb) * (1.0 - cs));
+        case 9u: {
+            if (cs <= 0.5) {
+                return cb - (1.0 - 2.0 * cs) * cb * (1.0 - cb);
+            }
+            float d = (cb <= 0.25)
+                ? (((16.0 * cb - 12.0) * cb + 4.0) * cb)
+                : sqrt(max(cb, 0.0));
+            return cb + (2.0 * cs - 1.0) * (d - cb);
+        }
+        case 10u: return abs(cb - cs);
+        case 11u: return cb + cs - 2.0 * cb * cs;
+        default:  return cs;
+    }
+}
+
+vec3 pdf_blend_rgb(vec3 cb, vec3 cs, uint mode) {
+    if (mode <= 11u) {
+        return vec3(
+            pdf_blend_chan(cb.r, cs.r, mode),
+            pdf_blend_chan(cb.g, cs.g, mode),
+            pdf_blend_chan(cb.b, cs.b, mode)
+        );
+    } else if (mode == 12u) {
+        return pdf_set_lum(pdf_set_sat(cs, pdf_sat(cb)), pdf_lum(cb));
+    } else if (mode == 13u) {
+        return pdf_set_lum(pdf_set_sat(cb, pdf_sat(cs)), pdf_lum(cb));
+    } else if (mode == 14u) {
+        return pdf_set_lum(cs, pdf_lum(cb));
+    } else {
+        return pdf_set_lum(cb, pdf_lum(cs));
+    }
+}
+
+vec4 pdf_composite_premul(vec4 dst, vec4 src, uint mode) {
+    if (src.a <= 0.0) {
+        return dst;
+    }
+    if (mode == 0u || dst.a <= 0.0) {
+        return clamp(src + dst * (1.0 - src.a), vec4(0.0), vec4(1.0));
+    }
+    vec3 cb = dst.rgb / max(dst.a, 1e-6);
+    vec3 cs = src.rgb / max(src.a, 1e-6);
+    vec3 b = pdf_blend_rgb(cb, cs, mode);
+    vec3 out_rgb = (1.0 - dst.a) * src.rgb + (1.0 - src.a) * dst.rgb + (dst.a * src.a) * b;
+    float out_a = src.a + dst.a * (1.0 - src.a);
+    return vec4(clamp(out_rgb, vec3(0.0), vec3(1.0)), clamp(out_a, 0.0, 1.0));
+}
+
+// ---------------------------------------------------------------------------
+// Bindless Clip-Mask & Soft-Mask Atlas Sampling (shared by graphics & compute)
+// ---------------------------------------------------------------------------
+float sample_rop_clip_mask(vec2 frag_xy, uint clip_tex_idx) {
+    if (clip_tex_idx == 0u) {
+        return 1.0;
+    }
+    ivec2 dims = textureSize(u_textures[nonuniformEXT(clip_tex_idx)], 0);
+    if (dims.x <= 1 && dims.y <= 1) {
+        return texelFetch(u_textures[nonuniformEXT(clip_tex_idx)], ivec2(0, 0), 0).r;
+    }
+    ivec2 p = clamp(ivec2(floor(frag_xy)), ivec2(0), dims - ivec2(1));
+    return texelFetch(u_textures[nonuniformEXT(clip_tex_idx)], p, 0).r;
+}
+
+float sample_soft_mask_from_meta(uint64_t pbda, vec2 page_px, uint smask_p1) {
+    if (smask_p1 == 0u || (meta_aux_flags(pbda) & 4u) == 0u) {
+        return 1.0;
+    }
+    uint64_t abda = meta_aux_u32_bda(pbda);
+    if (abda == 0ul) {
+        return 1.0;
+    }
+    AuxBuf aux = AuxBuf(abda);
+    uint sw = meta_aux_off1(pbda).w + (smask_p1 - 1u) * 8u;
+    int bx0 = int(aux.words[sw + 0u]);
+    int by0 = int(aux.words[sw + 1u]);
+    int bw  = int(aux.words[sw + 2u]);
+    int bh  = int(aux.words[sw + 3u]);
+    int ax0 = int(aux.words[sw + 4u]);
+    int ay0 = int(aux.words[sw + 5u]);
+    uint bindless_slot = aux.words[sw + 6u]; // Patched by host to u_textures[] R8_UNORM slot
+    uint def_o = aux.words[sw + 7u];
+
+    int lx = int(floor(page_px.x)) - bx0;
+    int ly = int(floor(page_px.y)) - by0;
+    if (lx >= 0 && ly >= 0 && lx < bw && ly < bh) {
+        return texelFetch(u_textures[nonuniformEXT(bindless_slot)], ivec2(ax0 + lx, ay0 + ly), 0).r;
+    }
+    return float(def_o) * (1.0 / 255.0);
+}
+
+#ifndef RESOLVE_COMPUTE_SHADER
+
+// Universal 64-byte Push Constant block for all graphics shaders.
 layout(push_constant, scalar) uniform PushConstants {
     uint64_t instances_bda;   // 8B
     uint64_t transforms_bda;  // 8B
     uint64_t curves_bda;      // 8B
     uint64_t bands_bda;       // 8B
-    uint64_t paints_bda;      // 8B: paints[0..3] = SceneMeta, paints[4 + 4*k..] = PaintShadingRecord[k]
+    uint64_t paints_bda;      // 8B: paints[0..7] = SceneMeta, paints[8 + 4*k..] = PaintShadingRecord[k]
     vec2     inv_viewport_px; // 8B: 2.0 / vec2(width_px, height_px)
-    vec2     tile_origin_px;  // 8B: pan/tile offset for >4096px pages
+    vec2     tile_origin_px;  // 8B: pan/tile offset
     uint     base_instance;   // 4B
     uint     render_flags;    // 4B
 } pc;
 
-// Persistent single descriptor set (`set = 0`) bound once for the engine lifetime:
-// - binding 0: bindless RGBA8 / clip-mask `sampler2D` array (`UPDATE_AFTER_BIND`)
-// - binding 1: bindless packed 1-bpp `R8_UINT` `usampler2D` array (`UPDATE_AFTER_BIND`)
-// - binding 2: PLS layers (`rgba16f`) `[ring_slot*3 + 0=grp1, 1=grp2, 2=masks]`
-// - binding 3: RW color targets (`rgba8`) `[ring_slot*8 + 0=root, 1=dst_copy, 2=src, 3..7=groups]`
-layout(set = 0, binding = 0) uniform sampler2D u_textures[];
-layout(set = 0, binding = 1) uniform usampler2D u_bitplanes[];
-layout(set = 0, binding = 2, rgba16f) coherent uniform image2D u_pls_layers[12];
-layout(set = 0, binding = 3, rgba8)   coherent uniform image2D u_rw_targets[32];
+vec4 scene_zoom_pan()        { return meta_zoom_pan(pc.paints_bda); }
+vec2 scene_bbox_inv_scale()  { return meta_bbox_inv_scale(pc.paints_bda); }
+uint64_t scene_headers_bda() { return meta_headers_bda(pc.paints_bda); }
+uint64_t scene_indices_bda() { return meta_indices_bda(pc.paints_bda); }
+uint64_t scene_shading_lut_bda() { return meta_shading_lut_bda(pc.paints_bda); }
+uint64_t scene_tex_map_bda() { return meta_tex_map_bda(pc.paints_bda); }
 
-// ---------------------------------------------------------------------------
-// SceneMeta helpers (stored in `paints[0..3]`, 64 bytes = 1 cache line)
-// ---------------------------------------------------------------------------
-vec4 scene_zoom_pan() {
-    return PaintBuf(pc.paints_bda).paints[0];
-}
-
-vec2 scene_bbox_inv_scale() {
-    return PaintBuf(pc.paints_bda).paints[1].xy;
-}
-
-uint64_t pack_u64(uint lo, uint hi) {
-    return (uint64_t(hi) << 32ul) | uint64_t(lo);
-}
-
-uint64_t scene_headers_bda() {
-    uvec4 w = floatBitsToUint(PaintBuf(pc.paints_bda).paints[2]);
-    return pack_u64(w.x, w.y);
-}
-
-uint64_t scene_indices_bda() {
-    uvec4 w = floatBitsToUint(PaintBuf(pc.paints_bda).paints[2]);
-    return pack_u64(w.z, w.w);
-}
-
-uint64_t scene_shading_lut_bda() {
-    uvec4 w = floatBitsToUint(PaintBuf(pc.paints_bda).paints[3]);
-    return pack_u64(w.x, w.y);
-}
-
-uint64_t scene_tex_map_bda() {
-    uvec4 w = floatBitsToUint(PaintBuf(pc.paints_bda).paints[3]);
-    return pack_u64(w.z, w.w);
-}
-
-// Read `PaintShadingRecord[idx]` from `paints[4 + 4*idx .. +4]`.
 uvec4 read_paint_header(uint idx) {
-    return floatBitsToUint(PaintBuf(pc.paints_bda).paints[4u + idx * 4u]);
+    return floatBitsToUint(PaintBuf(pc.paints_bda).paints[8u + idx * 4u]);
 }
 vec4 read_paint_params0(uint idx) {
-    return PaintBuf(pc.paints_bda).paints[4u + idx * 4u + 1u];
+    return PaintBuf(pc.paints_bda).paints[8u + idx * 4u + 1u];
 }
 vec4 read_paint_params1(uint idx) {
-    return PaintBuf(pc.paints_bda).paints[4u + idx * 4u + 2u];
+    return PaintBuf(pc.paints_bda).paints[8u + idx * 4u + 2u];
 }
 vec4 read_paint_params2(uint idx) {
-    return PaintBuf(pc.paints_bda).paints[4u + idx * 4u + 3u];
+    return PaintBuf(pc.paints_bda).paints[8u + idx * 4u + 3u];
 }
 
 uvec4 unpack_inst_bbox_u16(PrimitiveInstance inst) {
@@ -182,11 +392,25 @@ uvec4 unpack_inst_bbox_u16(PrimitiveInstance inst) {
 #endif
 }
 
-vec4 unpack_inst_aux(PrimitiveInstance inst) {
+vec3 unpack_inst_aux_f32(PrimitiveInstance inst) {
 #if USE_F16
-    return vec4(inst.aux_f16);
+    uint w01 = uint(inst.aux_raw.x) | (uint(inst.aux_raw.y) << 16u);
+    uint w23 = uint(inst.aux_raw.z);
+    vec2 a01 = unpackHalf2x16(w01);
+    vec2 a23 = unpackHalf2x16(w23);
+    return vec3(a01.x, a01.y, a23.x);
 #else
-    return vec4(unpackHalf2x16(inst.aux_01), unpackHalf2x16(inst.aux_23));
+    vec2 a01 = unpackHalf2x16(inst.aux_01);
+    vec2 a23 = unpackHalf2x16(inst.aux_23);
+    return vec3(a01.x, a01.y, a23.x);
+#endif
+}
+
+uint unpack_inst_smask_p1(PrimitiveInstance inst) {
+#if USE_F16
+    return uint(inst.aux_raw.w);
+#else
+    return inst.aux_23 >> 16u;
 #endif
 }
 
@@ -236,7 +460,7 @@ vec4 unpack_premul_rgba8(uint packed) {
 }
 
 // ---------------------------------------------------------------------------
-// Analytical SDF Rect & Line Capsule
+// Analytical SDF Rect & Line Capsule (with 4x4 sub-2px round discs)
 // ---------------------------------------------------------------------------
 float interval_cov_1d(float center, float lo, float hi) {
     return max(0.0, min(center + 0.5, hi) - max(center - 0.5, lo));
@@ -278,6 +502,25 @@ float eval_sdf_line_capsule(vec2 page_px, vec2 zoom, TransformEntry tr, uint cap
     } else if (cap_style == 2u) {
         return clamp(interval_cov_1d(lx, -hw, len_out + hw) * interval_cov_1d(ly, -hw, hw), 0.0, 1.0);
     } else {
+        if (len_out < 0.05 && hw < 2.0) {
+            if (abs(lx) > hw + 0.5 || abs(ly) > hw + 0.5) {
+                return 0.0;
+            }
+            float r2 = hw * hw;
+            uint hits = 0u;
+            const float off[4] = float[4](-0.375, -0.125, 0.125, 0.375);
+            for (int j = 0; j < 4; ++j) {
+                float dy = ly + off[j];
+                float dy2 = dy * dy;
+                for (int i = 0; i < 4; ++i) {
+                    float dx = lx + off[i];
+                    if (dx * dx + dy2 <= r2) {
+                        hits += 1u;
+                    }
+                }
+            }
+            return float(hits) * (1.0 / 16.0);
+        }
         float cx = clamp(lx, 0.0, len_out);
         float d = length(vec2(lx - cx, ly));
         float cov = clamp(hw + 0.5 - d, 0.0, 1.0);
@@ -289,13 +532,71 @@ float eval_sdf_line_capsule(vec2 page_px, vec2 zoom, TransformEntry tr, uint cap
 }
 
 // ---------------------------------------------------------------------------
-// Eric Lengyel Slug FP16 Curve-Band Evaluation (exact 0x2E74 + adaptive RGSS)
+// Eric Lengyel Slug Curve-Band Evaluation (<4px 8-subrow + <12px 4-tap RGSS)
 // ---------------------------------------------------------------------------
 uint slug_root_code(float y0, float y1, float y2) {
     uint s0 = (y0 > 0.0) ? 2u : 0u;
     uint s1 = (y1 > 0.0) ? 4u : 0u;
     uint s2 = (y2 > 0.0) ? 8u : 0u;
     return (0x2E74u >> (s0 | s1 | s2)) & 3u;
+}
+
+float eval_slug_horiz_only(float nx, float ny, float px_per_norm_x, SlugBandHeader hdr, bool even_odd) {
+    uint num_h = hdr.band_counts & 0xFFFFu;
+    if (num_h == 0u || ny < 0.0 || ny > 1.0) {
+        return 0.0;
+    }
+    float xcov = 0.0;
+    float x_exit = nx - 0.5 / px_per_norm_x;
+    uint h_idx = uint(clamp(int(floor(ny * float(num_h))), 0, int(num_h) - 1));
+    uvec2 hb = read_band_entry(hdr.h_band_offset + h_idx);
+    uint h_count = hb.x;
+    uint h_start = hdr.index_base + hb.y;
+
+    for (uint i = 0u; i < h_count; ++i) {
+        uint ci = hdr.curve_base + read_curve_index(h_start + i);
+        vec2 p0, p1, p2;
+        read_curve_pts(ci, p0, p1, p2);
+        if (max(max(p0.x, p1.x), p2.x) < x_exit) {
+            break;
+        }
+        float y0 = p0.y - ny; float y1 = p1.y - ny; float y2 = p2.y - ny;
+        uint code = slug_root_code(y0, y1, y2);
+        if (code == 0u) { continue; }
+        float x0 = p0.x - nx; float x1 = p1.x - nx; float x2 = p2.x - nx;
+        bool is_line = abs(p1.x - p2.x) < 1e-6 && abs(p1.y - p2.y) < 1e-6;
+        float rx1 = 0.0; float rx2 = 0.0;
+        if (is_line) {
+            float denom = y0 - y2;
+            float s = (abs(denom) > 1e-7) ? (y0 / denom) : 0.0;
+            float rx = (x0 + s * (x2 - x0)) * px_per_norm_x;
+            rx1 = rx; rx2 = rx;
+        } else {
+            float a = y0 - 2.0 * y1 + y2;
+            float b = y0 - y1;
+            float t1 = 0.0; float t2 = 0.0;
+            if (abs(a) < 1e-5) {
+                float t = (abs(b) > 1e-7) ? (y0 / (2.0 * b)) : 0.0;
+                t1 = t; t2 = t;
+            } else {
+                float d = sqrt(max(b * b - a * y0, 0.0));
+                t1 = (b - d) / a;
+                t2 = (b + d) / a;
+            }
+            float ax = x0 - 2.0 * x1 + x2;
+            float bx = 2.0 * (x1 - x0);
+            rx1 = ((ax * t1 + bx) * t1 + x0) * px_per_norm_x;
+            rx2 = ((ax * t2 + bx) * t2 + x0) * px_per_norm_x;
+        }
+        if ((code & 1u) != 0u) { xcov += clamp(rx1 + 0.5, 0.0, 1.0); }
+        if (code > 1u)         { xcov -= clamp(rx2 + 0.5, 0.0, 1.0); }
+    }
+    float cov = abs(xcov);
+    if (even_odd) {
+        float f = fract(cov * 0.5);
+        cov = 1.0 - abs(1.0 - 2.0 * f);
+    }
+    return clamp(cov, 0.0, 1.0);
 }
 
 float eval_slug_single_tap(
@@ -312,7 +613,6 @@ float eval_slug_single_tap(
         return 0.0;
     }
 
-    // Horizontal ray (+X)
     float xcov = 0.0;
     float xwgt = 0.0;
     float x_exit = nx - 0.5 / px_per_norm_x;
@@ -325,41 +625,26 @@ float eval_slug_single_tap(
         uint ci = hdr.curve_base + read_curve_index(h_start + i);
         vec2 p0, p1, p2;
         read_curve_pts(ci, p0, p1, p2);
-
-        if (max(max(p0.x, p1.x), p2.x) < x_exit) {
-            break;
-        }
-
-        float x0 = p0.x - nx;
-        float y0 = p0.y - ny;
-        float x1 = p1.x - nx;
-        float y1 = p1.y - ny;
-        float x2 = p2.x - nx;
-        float y2 = p2.y - ny;
-
+        if (max(max(p0.x, p1.x), p2.x) < x_exit) { break; }
+        float x0 = p0.x - nx; float y0 = p0.y - ny;
+        float x1 = p1.x - nx; float y1 = p1.y - ny;
+        float x2 = p2.x - nx; float y2 = p2.y - ny;
         uint code = slug_root_code(y0, y1, y2);
-        if (code == 0u) {
-            continue;
-        }
-
+        if (code == 0u) { continue; }
         bool is_line = abs(p1.x - p2.x) < 1e-6 && abs(p1.y - p2.y) < 1e-6;
-        float rx1 = 0.0;
-        float rx2 = 0.0;
+        float rx1 = 0.0; float rx2 = 0.0;
         if (is_line) {
             float denom = y0 - y2;
             float s = (abs(denom) > 1e-7) ? (y0 / denom) : 0.0;
             float rx = (x0 + s * (x2 - x0)) * px_per_norm_x;
-            rx1 = rx;
-            rx2 = rx;
+            rx1 = rx; rx2 = rx;
         } else {
             float a = y0 - 2.0 * y1 + y2;
             float b = y0 - y1;
-            float t1 = 0.0;
-            float t2 = 0.0;
+            float t1 = 0.0; float t2 = 0.0;
             if (abs(a) < 1e-5) {
                 float t = (abs(b) > 1e-7) ? (y0 / (2.0 * b)) : 0.0;
-                t1 = t;
-                t2 = t;
+                t1 = t; t2 = t;
             } else {
                 float d = sqrt(max(b * b - a * y0, 0.0));
                 t1 = (b - d) / a;
@@ -370,7 +655,6 @@ float eval_slug_single_tap(
             rx1 = ((ax * t1 + bx) * t1 + x0) * px_per_norm_x;
             rx2 = ((ax * t2 + bx) * t2 + x0) * px_per_norm_x;
         }
-
         if ((code & 1u) != 0u) {
             xcov += clamp(rx1 + 0.5, 0.0, 1.0);
             xwgt = max(xwgt, clamp(1.0 - abs(rx1) * 2.0, 0.0, 1.0));
@@ -381,7 +665,6 @@ float eval_slug_single_tap(
         }
     }
 
-    // Vertical ray (+Y)
     float ycov = 0.0;
     float ywgt = 0.0;
     float y_exit = ny - 0.5 / px_per_norm_y;
@@ -394,41 +677,26 @@ float eval_slug_single_tap(
         uint ci = hdr.curve_base + read_curve_index(v_start + i);
         vec2 p0, p1, p2;
         read_curve_pts(ci, p0, p1, p2);
-
-        if (max(max(p0.y, p1.y), p2.y) < y_exit) {
-            break;
-        }
-
-        float x0 = p0.x - nx;
-        float y0 = p0.y - ny;
-        float x1 = p1.x - nx;
-        float y1 = p1.y - ny;
-        float x2 = p2.x - nx;
-        float y2 = p2.y - ny;
-
+        if (max(max(p0.y, p1.y), p2.y) < y_exit) { break; }
+        float x0 = p0.x - nx; float y0 = p0.y - ny;
+        float x1 = p1.x - nx; float y1 = p1.y - ny;
+        float x2 = p2.x - nx; float y2 = p2.y - ny;
         uint code = slug_root_code(x0, x1, x2);
-        if (code == 0u) {
-            continue;
-        }
-
+        if (code == 0u) { continue; }
         bool is_line = abs(p1.x - p2.x) < 1e-6 && abs(p1.y - p2.y) < 1e-6;
-        float ry1 = 0.0;
-        float ry2 = 0.0;
+        float ry1 = 0.0; float ry2 = 0.0;
         if (is_line) {
             float denom = x0 - x2;
             float s = (abs(denom) > 1e-7) ? (x0 / denom) : 0.0;
             float ry = (y0 + s * (y2 - y0)) * px_per_norm_y;
-            ry1 = ry;
-            ry2 = ry;
+            ry1 = ry; ry2 = ry;
         } else {
             float a = x0 - 2.0 * x1 + x2;
             float b = x0 - x1;
-            float t1 = 0.0;
-            float t2 = 0.0;
+            float t1 = 0.0; float t2 = 0.0;
             if (abs(a) < 1e-5) {
                 float t = (abs(b) > 1e-7) ? (x0 / (2.0 * b)) : 0.0;
-                t1 = t;
-                t2 = t;
+                t1 = t; t2 = t;
             } else {
                 float d = sqrt(max(b * b - a * x0, 0.0));
                 t1 = (b - d) / a;
@@ -439,7 +707,6 @@ float eval_slug_single_tap(
             ry1 = ((ay * t1 + by) * t1 + y0) * px_per_norm_y;
             ry2 = ((ay * t2 + by) * t2 + y0) * px_per_norm_y;
         }
-
         if ((code & 1u) != 0u) {
             ycov -= clamp(ry1 + 0.5, 0.0, 1.0);
             ywgt = max(ywgt, clamp(1.0 - abs(ry1) * 2.0, 0.0, 1.0));
@@ -478,16 +745,25 @@ float eval_slug_adaptive(vec2 page_px, vec2 zoom, TransformEntry tr, SlugBandHea
         return 0.0;
     }
 
+    float inv_zx = 1.0 / max(zoom.x, 1e-4);
+    float inv_zy = 1.0 / max(zoom.y, 1e-4);
+    if (px_per_norm_x < 4.0 && px_per_norm_y < 4.0
+        && abs(tr.m[1]) <= 1e-4 * abs(tr.m[0]) && abs(tr.m[2]) <= 1e-4 * abs(tr.m[3])) {
+        float dny_dy = (tr.m[3] * inv_zy) / ext_y;
+        float sum = 0.0;
+        for (int r = 0; r < 8; ++r) {
+            float oy = (float(r) + 0.5) * 0.125 - 0.5;
+            sum += eval_slug_horiz_only(nx, ny + oy * dny_dy, px_per_norm_x, hdr, even_odd);
+        }
+        return clamp(sum * 0.125, 0.0, 1.0);
+    }
+
     float min_proj = min(px_per_norm_x, px_per_norm_y);
     if (min_proj < 12.0) {
-        float inv_zx = 1.0 / max(zoom.x, 1e-4);
-        float inv_zy = 1.0 / max(zoom.y, 1e-4);
         float dnx_dx = (tr.m[0] * inv_zx) / ext_x;
         float dny_dx = (tr.m[1] * inv_zx) / ext_y;
         float dnx_dy = (tr.m[2] * inv_zy) / ext_x;
         float dny_dy = (tr.m[3] * inv_zy) / ext_y;
-        // 4-tap Rotated-Grid Supersampling (RGSS) for micro & small body text (< 12 px):
-        // provides 4 unique X and 4 unique Y sub-pixel coordinates at 2.25x less cost than 3x3!
         const vec2 rgss[4] = vec2[4](
             vec2(-0.375, -0.125),
             vec2( 0.125, -0.375),
@@ -513,7 +789,216 @@ float eval_slug_adaptive(vec2 page_px, vec2 zoom, TransformEntry tr, SlugBandHea
 }
 
 // ---------------------------------------------------------------------------
-// Axial / Radial Shading LUT Evaluation
+// Pure-GPU Exact `f32` Device-Space Curve-Band Evaluator (`DirectPathF32`, `CLIP_F32`)
+// ---------------------------------------------------------------------------
+float eval_f32_path_single_tap(
+    float px,
+    float py,
+    float scale_x,
+    float scale_y,
+    vec4 bbox_dev,
+    uint h_band_off,
+    uint num_h,
+    uint num_v,
+    uint index_base,
+    uint curve_base,
+    bool even_odd,
+    AuxBuf aux,
+    uint f32_bands_off,
+    uint f32_indices_off,
+    uint f32_curves_off
+) {
+    float ext_x = max(bbox_dev.z - bbox_dev.x, 1e-6);
+    float ext_y = max(bbox_dev.w - bbox_dev.y, 1e-6);
+    float nx = (px - bbox_dev.x) / ext_x;
+    float ny = (py - bbox_dev.y) / ext_y;
+
+    float xcov = 0.0;
+    float xwgt = 0.0;
+    float x_cut = px - 0.5 / max(scale_x, 1e-4) - 1e-4;
+    uint h_idx = uint(clamp(int(floor(ny * float(num_h))), 0, int(num_h) - 1));
+    uint hb_word = f32_bands_off + (h_band_off + h_idx) * 2u;
+    uint h_count = aux.words[hb_word];
+    uint h_start = f32_indices_off + index_base + aux.words[hb_word + 1u];
+
+    for (uint i = 0u; i < h_count; ++i) {
+        uint ci = curve_base + aux.words[h_start + i];
+        uint cw = f32_curves_off + ci * 8u;
+        float c0x = uintBitsToFloat(aux.words[cw + 0u]);
+        float c0y = uintBitsToFloat(aux.words[cw + 1u]);
+        float c1x = uintBitsToFloat(aux.words[cw + 2u]);
+        float c1y = uintBitsToFloat(aux.words[cw + 3u]);
+        float c2x = uintBitsToFloat(aux.words[cw + 4u]);
+        float c2y = uintBitsToFloat(aux.words[cw + 5u]);
+        if (max(max(c0x, c1x), c2x) < x_cut) { break; }
+        float y0 = c0y - py; float y1 = c1y - py; float y2 = c2y - py;
+        uint code = slug_root_code(y0, y1, y2);
+        if (code == 0u) { continue; }
+        float x0 = c0x - px; float x1 = c1x - px; float x2 = c2x - px;
+        bool is_line = (aux.words[cw + 6u] & 1u) != 0u;
+        float rx1 = 0.0; float rx2 = 0.0;
+        if (is_line) {
+            float denom = y0 - y2;
+            float s = (abs(denom) > 1e-7) ? (y0 / denom) : 0.0;
+            float rx = (x0 + s * (x2 - x0)) * scale_x;
+            rx1 = rx; rx2 = rx;
+        } else {
+            float a = y0 - 2.0 * y1 + y2;
+            float b = y0 - y1;
+            float t1 = 0.0; float t2 = 0.0;
+            if (abs(a) < 1e-5) {
+                float t = (abs(b) > 1e-7) ? (y0 / (2.0 * b)) : 0.0;
+                t1 = t; t2 = t;
+            } else {
+                float d = sqrt(max(b * b - a * y0, 0.0));
+                t1 = (b - d) / a;
+                t2 = (b + d) / a;
+            }
+            float ax = x0 - 2.0 * x1 + x2;
+            float bx = 2.0 * (x1 - x0);
+            rx1 = ((ax * t1 + bx) * t1 + x0) * scale_x;
+            rx2 = ((ax * t2 + bx) * t2 + x0) * scale_x;
+        }
+        if ((code & 1u) != 0u) {
+            xcov += clamp(rx1 + 0.5, 0.0, 1.0);
+            xwgt = max(xwgt, clamp(1.0 - abs(rx1) * 2.0, 0.0, 1.0));
+        }
+        if (code > 1u) {
+            xcov -= clamp(rx2 + 0.5, 0.0, 1.0);
+            xwgt = max(xwgt, clamp(1.0 - abs(rx2) * 2.0, 0.0, 1.0));
+        }
+    }
+
+    float ycov = 0.0;
+    float ywgt = 0.0;
+    float y_cut = py - 0.5 / max(scale_y, 1e-4) - 1e-4;
+    uint v_idx = uint(clamp(int(floor(nx * float(num_v))), 0, int(num_v) - 1));
+    uint vb_word = f32_bands_off + (h_band_off + num_h + v_idx) * 2u;
+    uint v_count = aux.words[vb_word];
+    uint v_start = f32_indices_off + index_base + aux.words[vb_word + 1u];
+
+    for (uint i = 0u; i < v_count; ++i) {
+        uint ci = curve_base + aux.words[v_start + i];
+        uint cw = f32_curves_off + ci * 8u;
+        float c0x = uintBitsToFloat(aux.words[cw + 0u]);
+        float c0y = uintBitsToFloat(aux.words[cw + 1u]);
+        float c1x = uintBitsToFloat(aux.words[cw + 2u]);
+        float c1y = uintBitsToFloat(aux.words[cw + 3u]);
+        float c2x = uintBitsToFloat(aux.words[cw + 4u]);
+        float c2y = uintBitsToFloat(aux.words[cw + 5u]);
+        if (max(max(c0y, c1y), c2y) < y_cut) { break; }
+        float x0 = c0x - px; float x1 = c1x - px; float x2 = c2x - px;
+        uint code = slug_root_code(x0, x1, x2);
+        if (code == 0u) { continue; }
+        float y0 = c0y - py; float y1 = c1y - py; float y2 = c2y - py;
+        bool is_line = (aux.words[cw + 6u] & 1u) != 0u;
+        float ry1 = 0.0; float ry2 = 0.0;
+        if (is_line) {
+            float denom = x0 - x2;
+            float s = (abs(denom) > 1e-7) ? (x0 / denom) : 0.0;
+            float ry = (y0 + s * (y2 - y0)) * scale_y;
+            ry1 = ry; ry2 = ry;
+        } else {
+            float a = x0 - 2.0 * x1 + x2;
+            float b = x0 - x1;
+            float t1 = 0.0; float t2 = 0.0;
+            if (abs(a) < 1e-5) {
+                float t = (abs(b) > 1e-7) ? (x0 / (2.0 * b)) : 0.0;
+                t1 = t; t2 = t;
+            } else {
+                float d = sqrt(max(b * b - a * x0, 0.0));
+                t1 = (b - d) / a;
+                t2 = (b + d) / a;
+            }
+            float ay = y0 - 2.0 * y1 + y2;
+            float by = 2.0 * (y1 - y0);
+            ry1 = ((ay * t1 + by) * t1 + y0) * scale_y;
+            ry2 = ((ay * t2 + by) * t2 + y0) * scale_y;
+        }
+        if ((code & 1u) != 0u) {
+            ycov -= clamp(ry1 + 0.5, 0.0, 1.0);
+            ywgt = max(ywgt, clamp(1.0 - abs(ry1) * 2.0, 0.0, 1.0));
+        }
+        if (code > 1u) {
+            ycov += clamp(ry2 + 0.5, 0.0, 1.0);
+            ywgt = max(ywgt, clamp(1.0 - abs(ry2) * 2.0, 0.0, 1.0));
+        }
+    }
+
+    float weighted = (xcov * xwgt + ycov * ywgt) / max(xwgt + ywgt, 1.0 / 65536.0);
+    float cov = max(abs(weighted), min(abs(xcov), abs(ycov)));
+    if (even_odd) {
+        float f = fract(cov * 0.5);
+        cov = 1.0 - abs(1.0 - 2.0 * f);
+    }
+    return clamp(cov, 0.0, 1.0);
+}
+
+float eval_f32_path_adaptive(vec2 page_px, vec2 zoom, uint f32_hdr_idx, bool even_odd) {
+    uint64_t abda = meta_aux_u32_bda(pc.paints_bda);
+    if (abda == 0ul) {
+        return 0.0;
+    }
+    AuxBuf aux = AuxBuf(abda);
+    uvec2 off0 = meta_aux_off0(pc.paints_bda);
+    uvec4 off1 = meta_aux_off1(pc.paints_bda);
+    uint hw = off0.x + f32_hdr_idx * 8u;
+    vec4 bbox_dev = vec4(
+        uintBitsToFloat(aux.words[hw + 0u]),
+        uintBitsToFloat(aux.words[hw + 1u]),
+        uintBitsToFloat(aux.words[hw + 2u]),
+        uintBitsToFloat(aux.words[hw + 3u])
+    );
+    uint h_band_off  = aux.words[hw + 4u];
+    uint band_counts = aux.words[hw + 5u];
+    uint index_base  = aux.words[hw + 6u];
+    uint curve_base  = aux.words[hw + 7u];
+    uint num_h = band_counts & 0xFFFFu;
+    uint num_v = (band_counts >> 16u) & 0xFFFFu;
+    if (num_h == 0u || num_v == 0u) {
+        return 0.0;
+    }
+
+    float zx = max(zoom.x, 1e-4);
+    float zy = max(zoom.y, 1e-4);
+    float mx = 1.0 / zx;
+    float my = 1.0 / zy;
+    if (page_px.x < bbox_dev.x - mx || page_px.x > bbox_dev.z + mx ||
+        page_px.y < bbox_dev.y - my || page_px.y > bbox_dev.w + my) {
+        return 0.0;
+    }
+
+    float proj_w = (bbox_dev.z - bbox_dev.x) * zx;
+    float proj_h = (bbox_dev.w - bbox_dev.y) * zy;
+    if (min(proj_w, proj_h) < 12.0) {
+        const vec2 rgss[4] = vec2[4](
+            vec2(-0.375, -0.125),
+            vec2( 0.125, -0.375),
+            vec2( 0.375,  0.125),
+            vec2(-0.125,  0.375)
+        );
+        float sum = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            sum += eval_f32_path_single_tap(
+                page_px.x + rgss[k].x / zx,
+                page_px.y + rgss[k].y / zy,
+                zx * 2.0, zy * 2.0,
+                bbox_dev, h_band_off, num_h, num_v, index_base, curve_base, even_odd,
+                aux, off0.y, off1.x, off1.y
+            );
+        }
+        return clamp(sum * 0.25, 0.0, 1.0);
+    }
+
+    return eval_f32_path_single_tap(
+        page_px.x, page_px.y, zx, zy,
+        bbox_dev, h_band_off, num_h, num_v, index_base, curve_base, even_odd,
+        aux, off0.y, off1.x, off1.y
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Axial / Radial Shading LUT Evaluation & Shape Paint
 // ---------------------------------------------------------------------------
 vec4 sample_shading_lut(float u, uint offset, uint count) {
     if (count == 0u) {
@@ -569,8 +1054,7 @@ vec4 eval_shading(vec2 page_px, TransformEntry tr, uint paint_idx) {
             if (abs(b) > 1e-7) {
                 float s = -c / b;
                 if (r0 + s * dr >= 0.0) {
-                    u = s;
-                    valid = true;
+                    u = s; valid = true;
                 }
             }
         } else {
@@ -582,11 +1066,9 @@ vec4 eval_shading(vec2 page_px, TransformEntry tr, uint paint_idx) {
                 float hi = max(s0, s1);
                 float lo = min(s0, s1);
                 if (r0 + hi * dr >= 0.0 && (hi >= 0.0 || ext0) && (hi <= 1.0 || ext1)) {
-                    u = hi;
-                    valid = true;
+                    u = hi; valid = true;
                 } else if (r0 + lo * dr >= 0.0 && (lo >= 0.0 || ext0) && (lo <= 1.0 || ext1)) {
-                    u = lo;
-                    valid = true;
+                    u = lo; valid = true;
                 }
             }
         }
@@ -598,222 +1080,352 @@ vec4 eval_shading(vec2 page_px, TransformEntry tr, uint paint_idx) {
     return sample_shading_lut(u, offset, count);
 }
 
-// ---------------------------------------------------------------------------
-// Shared Bindless Clip-Mask & Analytical Primitive Color Evaluation
-// ---------------------------------------------------------------------------
-float sample_rop_clip_mask(vec2 frag_xy, uint clip_tex_idx) {
-    if (clip_tex_idx == 0u) {
-        return 1.0;
+vec4 eval_shape_paint(vec2 page_px, TransformEntry tr, PrimitiveInstance inst, uint flags) {
+    if ((flags & FLAG_PAINT_INDIRECT) == 0u) {
+        return unpack_premul_rgba8(inst.paint_or_color);
     }
-    ivec2 dims = textureSize(u_textures[nonuniformEXT(clip_tex_idx)], 0);
-    if (dims.x <= 1 && dims.y <= 1) {
-        return texelFetch(u_textures[nonuniformEXT(clip_tex_idx)], ivec2(0, 0), 0).r;
+    uvec4 hdr = read_paint_header(inst.paint_or_color);
+    if (hdr.x == PAINT_AXIAL || hdr.x == PAINT_RADIAL) {
+        return eval_shading(page_px, tr, inst.paint_or_color);
     }
-    ivec2 p = clamp(ivec2(floor(frag_xy)), ivec2(0), dims - ivec2(1));
-    return texelFetch(u_textures[nonuniformEXT(clip_tex_idx)], p, 0).r;
+    return read_paint_params0(inst.paint_or_color);
 }
 
-vec4 eval_primitive_src(PrimitiveInstance inst, vec2 frag_xy, vec4 zp) {
+// ---------------------------------------------------------------------------
+// Image Quad & Periodic Tiling Pattern Split Evaluators
+// ---------------------------------------------------------------------------
+ElemEval eval_image_quad_split(
+    vec2 page_px,
+    vec4 zp,
+    TransformEntry tr,
+    PrimitiveInstance inst,
+    uint flags,
+    float opacity,
+    float sm
+) {
+    ElemEval res = ElemEval(vec3(0.0), 0.0, 0.0);
+    float lx = tr.m[0] * page_px.x + tr.m[2] * page_px.y + tr.m[4];
+    float ly = tr.m[1] * page_px.x + tr.m[3] * page_px.y + tr.m[5];
+    float u = lx;
+    float v = 1.0 - ly;
+    bool is_mask = (flags & FLAG_STROKED_OR_MASK) != 0u;
+    bool inside_non_mask = !is_mask && (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0);
+    if (!inside_non_mask && !is_mask) {
+        return res;
+    }
+
+    float inv_zx = 1.0 / max(zp.x, 1e-4);
+    float inv_zy = 1.0 / max(zp.y, 1e-4);
+    float du_px = length(vec2(tr.m[0] * inv_zx, tr.m[2] * inv_zy));
+    float dv_px = length(vec2(tr.m[1] * inv_zx, tr.m[3] * inv_zy));
+    uvec4 hdr = read_paint_header(inst.paint_or_color);
+    vec4 params1 = read_paint_params1(inst.paint_or_color);
+    vec4 params2 = read_paint_params2(inst.paint_or_color);
+    uint bindless_slot = TexMapBuf(scene_tex_map_bda()).slots[inst.payload_a];
+
+    if ((flags & FLAG_ONE_BPP_BITPLANE) != 0u) {
+        int iw = max(int(params1.x), 1);
+        int ih = max(int(params1.y), 1);
+        float fw = float(iw);
+        float fh = float(ih);
+        float fp_x = du_px * fw;
+        float fp_y = dv_px * fh;
+        float edge = 1.0;
+        if (is_mask) {
+            if (fp_x > 1.05 || fp_y > 1.05) {
+                float x0_f = max(u * fw - 0.5 * fp_x, 0.0);
+                float x1_f = min(u * fw + 0.5 * fp_x, fw);
+                float y0_f = max(v * fh - 0.5 * fp_y, 0.0);
+                float y1_f = min(v * fh + 0.5 * fp_y, fh);
+                if (x1_f <= x0_f || y1_f <= y0_f) { return res; }
+                edge = clamp(((x1_f - x0_f) * (y1_f - y0_f)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
+            } else if (!(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0)) {
+                return res;
+            }
+        }
+        bool black_is_1 = params1.z > 0.5;
+        float uc = clamp(u, 0.0, 1.0);
+        float vc = clamp(v, 0.0, 1.0);
+        float ink_f = 0.0;
+        if (fp_x > 1.05 || fp_y > 1.05) {
+            int ix0 = clamp(int(floor(uc * fw - 0.5 * fp_x + 1e-4)), 0, iw - 1);
+            int ix1 = clamp(int(ceil(uc * fw + 0.5 * fp_x - 1e-4)), ix0 + 1, iw);
+            int iy0 = clamp(int(floor(vc * fh - 0.5 * fp_y + 1e-4)), 0, ih - 1);
+            int iy1 = clamp(int(ceil(vc * fh + 0.5 * fp_y - 1e-4)), iy0 + 1, ih);
+            int n_cols = ix1 - ix0;
+            int n_rows = iy1 - iy0;
+            int step_y = (n_rows > 64) ? max(n_rows / 32, 1) : 1;
+            int b0 = ix0 >> 3;
+            int b1 = (ix1 - 1) >> 3;
+            uint first_mask = 0xFFu >> uint(ix0 & 7);
+            uint last_mask = (0xFFu << (7u - uint((ix1 - 1) & 7))) & 0xFFu;
+            uint ones = 0u;
+            uint total = 0u;
+            for (int sy = iy0; sy < iy1; sy += step_y) {
+                if (b0 == b1) {
+                    uint bv = texelFetch(u_bitplanes[nonuniformEXT(bindless_slot)], ivec2(b0, sy), 0).r;
+                    ones += uint(bitCount(bv & first_mask & last_mask));
+                } else {
+                    ones += uint(bitCount(texelFetch(u_bitplanes[nonuniformEXT(bindless_slot)], ivec2(b0, sy), 0).r & first_mask));
+                    int b_step = ((b1 - b0) > 32) ? max((b1 - b0) / 16, 1) : 1;
+                    for (int b = b0 + 1; b < b1; b += b_step) {
+                        ones += uint(bitCount(texelFetch(u_bitplanes[nonuniformEXT(bindless_slot)], ivec2(b, sy), 0).r)) * uint(b_step);
+                    }
+                    ones += uint(bitCount(texelFetch(u_bitplanes[nonuniformEXT(bindless_slot)], ivec2(b1, sy), 0).r & last_mask));
+                }
+                total += uint(n_cols);
+            }
+            float frac_ones = (total > 0u) ? clamp(float(ones) / float(total), 0.0, 1.0) : 0.0;
+            ink_f = black_is_1 ? frac_ones : (1.0 - frac_ones);
+        } else {
+            int sx = min(int(floor(uc * fw)), iw - 1);
+            int sy = min(int(floor(vc * fh)), ih - 1);
+            uint bv = texelFetch(u_bitplanes[nonuniformEXT(bindless_slot)], ivec2(sx >> 3, sy), 0).r;
+            uint bit = (bv >> (7u - uint(sx & 7))) & 1u;
+            bool is_ink = black_is_1 ? (bit == 1u) : (bit == 0u);
+            ink_f = is_ink ? 1.0 : 0.0;
+        }
+        if (is_mask) {
+            vec4 st = premul_to_straight(params2);
+            res.cs = st.rgb;
+            res.f = ink_f * edge;
+            res.q = st.a * sm;
+        } else {
+            float luma = 1.0 - ink_f;
+            res.cs = vec3(luma);
+            res.f = edge;
+            res.q = opacity * sm;
+        }
+        return res;
+    }
+
+    ivec2 dims = textureSize(u_textures[nonuniformEXT(bindless_slot)], 0);
+    int iw = max(dims.x, 1);
+    int ih = max(dims.y, 1);
+    float fw = float(iw);
+    float fh = float(ih);
+    float fp_x = du_px * fw;
+    float fp_y = dv_px * fh;
+    float edge = 1.0;
+    if (is_mask) {
+        if (fp_x > 1.05 || fp_y > 1.05) {
+            float x0_f = max(u * fw - 0.5 * fp_x, 0.0);
+            float x1_f = min(u * fw + 0.5 * fp_x, fw);
+            float y0_f = max(v * fh - 0.5 * fp_y, 0.0);
+            float y1_f = min(v * fh + 0.5 * fp_y, fh);
+            if (x1_f <= x0_f || y1_f <= y0_f) { return res; }
+            edge = clamp(((x1_f - x0_f) * (y1_f - y0_f)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
+        } else if (!(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0)) {
+            return res;
+        }
+    }
+
+    bool is_straight_16 = (hdr.z & IMAGE_FLAG_STRAIGHT_16) != 0u;
+    uint mode_flag = hdr.w;
+    float uc = clamp(u, 0.0, 1.0);
+    float vc = clamp(v, 0.0, 1.0);
+    vec4 st = vec4(0.0);
+
+    if (mode_flag == 3u || (fp_x <= 1.05 && fp_y <= 1.05)) {
+        int sx = min(int(floor(uc * fw)), iw - 1);
+        int sy = min(int(floor(vc * fh)), ih - 1);
+        vec4 p = texelFetch(u_textures[nonuniformEXT(bindless_slot)], ivec2(sx, sy), 0);
+        st = is_straight_16 ? clamp(p, vec4(0.0), vec4(1.0)) : premul_to_straight(p);
+    } else {
+        float fx0 = clamp(uc * fw - 0.5 * fp_x, 0.0, fw);
+        float fx1 = clamp(uc * fw + 0.5 * fp_x, 0.0, fw);
+        float fy0 = clamp(vc * fh - 0.5 * fp_y, 0.0, fh);
+        float fy1 = clamp(vc * fh + 0.5 * fp_y, 0.0, fh);
+        int ix0 = min(int(floor(fx0)), iw - 1);
+        int ix1 = clamp(int(ceil(fx1)), ix0 + 1, iw);
+        int iy0 = min(int(floor(fy0)), ih - 1);
+        int iy1 = clamp(int(ceil(fy1)), iy0 + 1, ih);
+        int step_x = max((ix1 - ix0) / 12, 1);
+        int step_y = max((iy1 - iy0) / 12, 1);
+        vec4 acc = vec4(0.0);
+        float wsum = 0.0;
+        for (int sy = iy0; sy < iy1; sy += step_y) {
+            float wy = (step_y == 1) ? (min(float(sy + 1), fy1) - max(float(sy), fy0)) : 1.0;
+            for (int sx = ix0; sx < ix1; sx += step_x) {
+                float wx = (step_x == 1) ? (min(float(sx + 1), fx1) - max(float(sx), fx0)) : 1.0;
+                float w = wx * wy;
+                vec4 p = texelFetch(u_textures[nonuniformEXT(bindless_slot)], ivec2(sx, sy), 0);
+                if (is_straight_16) {
+                    p = vec4(p.rgb * p.a, p.a);
+                }
+                acc += p * w;
+                wsum += w;
+            }
+        }
+        vec4 avg = (wsum > 1e-6) ? (acc / wsum) : vec4(0.0);
+        st = premul_to_straight(avg);
+    }
+
+    if (mode_flag == 2u) {
+        st = vec4(params2.rgb, st.a);
+    }
+    res.cs = st.rgb;
+    res.f = edge;
+    res.q = st.a * opacity * sm;
+    return res;
+}
+
+ElemEval eval_tiling_pattern_split(
+    vec2 frag_xy,
+    vec2 page_px,
+    vec4 zp,
+    PrimitiveInstance inst,
+    float opacity,
+    float sm
+) {
+    ElemEval res = ElemEval(vec3(0.0), 0.0, 0.0);
+    uint64_t abda = meta_aux_u32_bda(pc.paints_bda);
+    if (abda == 0ul) {
+        return res;
+    }
+    AuxBuf aux = AuxBuf(abda);
+    uint tw_base = meta_aux_off1(pc.paints_bda).z + inst.payload_a * 16u;
+    float a = uintBitsToFloat(aux.words[tw_base + 0u]);
+    float b = uintBitsToFloat(aux.words[tw_base + 1u]);
+    float c = uintBitsToFloat(aux.words[tw_base + 2u]);
+    float d = uintBitsToFloat(aux.words[tw_base + 3u]);
+    float tx = uintBitsToFloat(aux.words[tw_base + 4u]);
+    float ty = uintBitsToFloat(aux.words[tw_base + 5u]);
+    float cell_px_x = uintBitsToFloat(aux.words[tw_base + 6u]);
+    float cell_px_y = uintBitsToFloat(aux.words[tw_base + 7u]);
+    vec4 avg_rgba = vec4(
+        uintBitsToFloat(aux.words[tw_base + 8u]),
+        uintBitsToFloat(aux.words[tw_base + 9u]),
+        uintBitsToFloat(aux.words[tw_base + 10u]),
+        uintBitsToFloat(aux.words[tw_base + 11u])
+    );
+    uint tile_img_id = aux.words[tw_base + 12u];
+    uint mask_kind   = aux.words[tw_base + 13u];
+    uint mask_idx    = aux.words[tw_base + 14u];
+    uint mask_flags  = aux.words[tw_base + 15u];
+    bool even_odd    = (mask_flags & 1u) != 0u;
+
+    float shape_cov = 0.0;
+    if (mask_kind == TILING_MASK_RECT) {
+        uvec4 qb = unpack_inst_bbox_u16(inst);
+        vec2 bscale = scene_bbox_inv_scale();
+        vec2 v0 = vec2(float(qb.x) * bscale.x, float(qb.y) * bscale.y) * zp.xy + zp.zw;
+        vec2 v1 = vec2(float(qb.z) * bscale.x, float(qb.w) * bscale.y) * zp.xy + zp.zw;
+        shape_cov = interval_cov_1d(frag_xy.x, v0.x, v1.x) * interval_cov_1d(frag_xy.y, v0.y, v1.y);
+    } else if (mask_kind == TILING_MASK_SLUG) {
+        TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
+        SlugBandHeader hdr = HeaderBuf(scene_headers_bda()).headers[mask_idx];
+        shape_cov = eval_slug_adaptive(page_px, zp.xy, tr, hdr, even_odd);
+    } else {
+        shape_cov = eval_f32_path_adaptive(page_px, zp.xy, mask_idx, even_odd);
+    }
+    if (shape_cov <= 0.0) {
+        return res;
+    }
+
+    float zx = max(zp.x, 1e-4);
+    float zy = max(zp.y, 1e-4);
+    uint bindless_slot = TexMapBuf(scene_tex_map_bda()).slots[tile_img_id];
+    ivec2 dims = textureSize(u_textures[nonuniformEXT(bindless_slot)], 0);
+    int tex_w = max(dims.x, 1);
+    int tex_h = max(dims.y, 1);
+    vec4 sample_premul = avg_rgba;
+
+    if (!(cell_px_x * zx < 0.5 && cell_px_y * zy < 0.5)) {
+        float tpp_x = float(tex_w) / max(cell_px_x * zx, 0.5);
+        float tpp_y = float(tex_h) / max(cell_px_y * zy, 0.5);
+        bool is_rot = abs(b) > 1e-6 || abs(c) > 1e-6;
+        int n = 1;
+        if (tpp_x >= 14.0 || tpp_y >= 14.0)      { n = 16; }
+        else if (tpp_x >= 10.0 || tpp_y >= 10.0) { n = 12; }
+        else if (tpp_x >= 6.0 || tpp_y >= 6.0)   { n = 8; }
+        else if (tpp_x >= 1.5 || tpp_y >= 1.5 || is_rot) { n = 4; }
+        vec4 acc = vec4(0.0);
+        float inv_n = 1.0 / float(n);
+        float inv_zx = 1.0 / zx;
+        float inv_zy = 1.0 / zy;
+        for (int j = 0; j < n; ++j) {
+            float oy = ((float(j) + 0.5) * inv_n - 0.5) * inv_zy;
+            float py = page_px.y + oy;
+            float bx = c * py + tx;
+            float by = d * py + ty;
+            for (int i = 0; i < n; ++i) {
+                float ox = ((float(i) + 0.5) * inv_n - 0.5) * inv_zx;
+                float px = page_px.x + ox;
+                float u = fract(a * px + bx);
+                float v = fract(b * px + by);
+                int wx = min(int(floor(u * float(tex_w))), tex_w - 1);
+                int wy = min(int(floor((1.0 - v) * float(tex_h))), tex_h - 1);
+                acc += texelFetch(u_textures[nonuniformEXT(bindless_slot)], ivec2(wx, wy), 0);
+            }
+        }
+        sample_premul = acc * (inv_n * inv_n);
+    }
+
+    vec4 st = premul_to_straight(sample_premul);
+    res.cs = st.rgb;
+    res.f = shape_cov;
+    res.q = st.a * opacity * sm;
+    return res;
+}
+
+ElemEval eval_primitive_split(PrimitiveInstance inst, vec2 frag_xy, vec4 zp) {
+    ElemEval res = ElemEval(vec3(0.0), 0.0, 0.0);
     uint kind = inst.kind_blend_meta & 0xFFu;
     uint flags = (inst.kind_blend_meta >> 24u) & 0xFFu;
-    vec4 aux = unpack_inst_aux(inst);
+    vec3 aux = unpack_inst_aux_f32(inst);
     float stroke_half_w = aux.x;
-    float opacity = aux.y;
+    float opacity = clamp(aux.y, 0.0, 1.0);
+    float shape_scale = (aux.z > 0.0) ? clamp(aux.z, 0.0, 1.0) : 1.0;
+    uint smask_p1 = unpack_inst_smask_p1(inst);
 
     vec2 page_px = (frag_xy - zp.zw) / max(zp.xy, vec2(1e-4));
-    TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
-    vec4 src = vec4(0.0);
+    float sm = sample_soft_mask_from_meta(pc.paints_bda, page_px, smask_p1);
 
     if (kind == PRIM_SDF_RECT) {
+        TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
         float cov = eval_sdf_rect(page_px, zp.xy, tr, stroke_half_w, (flags & FLAG_STROKED_OR_MASK) != 0u);
-        vec4 col = ((flags & FLAG_PAINT_INDIRECT) != 0u)
-            ? read_paint_params0(inst.paint_or_color)
-            : unpack_premul_rgba8(inst.paint_or_color);
-        src = col * cov;
+        if (cov <= 0.0) { return res; }
+        vec4 st = premul_to_straight(eval_shape_paint(page_px, tr, inst, flags));
+        res.cs = st.rgb; res.f = cov; res.q = st.a * sm;
     } else if (kind == PRIM_SDF_LINE_CAPSULE) {
+        TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
         float cov = eval_sdf_line_capsule(page_px, zp.xy, tr, inst.payload_a);
-        vec4 col = ((flags & FLAG_PAINT_INDIRECT) != 0u)
-            ? read_paint_params0(inst.paint_or_color)
-            : unpack_premul_rgba8(inst.paint_or_color);
-        src = col * cov;
+        if (cov <= 0.0) { return res; }
+        vec4 st = premul_to_straight(eval_shape_paint(page_px, tr, inst, flags));
+        res.cs = st.rgb; res.f = cov; res.q = st.a * sm;
     } else if (kind == PRIM_SLUG_SHAPE) {
+        TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
         SlugBandHeader hdr = HeaderBuf(scene_headers_bda()).headers[inst.payload_a];
         float cov = eval_slug_adaptive(page_px, zp.xy, tr, hdr, (flags & FLAG_EVEN_ODD) != 0u);
-        vec4 col = ((flags & FLAG_PAINT_INDIRECT) != 0u)
-            ? read_paint_params0(inst.paint_or_color)
-            : unpack_premul_rgba8(inst.paint_or_color);
-        src = col * cov;
+        if (cov <= 0.0) { return res; }
+        vec4 st = premul_to_straight(eval_shape_paint(page_px, tr, inst, flags));
+        res.cs = st.rgb; res.f = cov * shape_scale; res.q = st.a * sm;
+    } else if (kind == PRIM_DIRECT_PATH_F32) {
+        float cov = eval_f32_path_adaptive(page_px, zp.xy, inst.payload_a, (flags & FLAG_EVEN_ODD) != 0u);
+        if (cov <= 0.0) { return res; }
+        TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
+        vec4 st = premul_to_straight(eval_shape_paint(page_px, tr, inst, flags));
+        res.cs = st.rgb; res.f = cov * shape_scale; res.q = st.a * sm;
     } else if (kind == PRIM_IMAGE_QUAD) {
-        float lx = tr.m[0] * page_px.x + tr.m[2] * page_px.y + tr.m[4];
-        float ly = tr.m[1] * page_px.x + tr.m[3] * page_px.y + tr.m[5];
-        float u = lx;
-        float v = 1.0 - ly;
-        float edge_cov = eval_sdf_rect(page_px, zp.xy, tr, 0.0, false);
-        if (edge_cov > 0.0) {
-            uint bindless_slot = TexMapBuf(scene_tex_map_bda()).slots[inst.payload_a];
-            if ((flags & FLAG_ONE_BPP_BITPLANE) != 0u) {
-                vec4 params1 = read_paint_params1(inst.paint_or_color);
-                vec4 params2 = read_paint_params2(inst.paint_or_color);
-                int img_w = int(params1.x);
-                int img_h = int(params1.y);
-                bool black_is_1 = params1.z > 0.5;
-                float fx = u * float(img_w);
-                float fy = v * float(img_h);
-                float step_x = (tr.px_scale.x / max(zp.x, 1e-4)) * float(img_w);
-                float step_y = (tr.px_scale.y / max(zp.y, 1e-4)) * float(img_h);
-                float ink = 0.0;
-                if (step_x > 1.2 || step_y > 1.2) {
-                    float hx = step_x * 0.25;
-                    float hy = step_y * 0.25;
-                    const vec2 taps[4] = vec2[4](
-                        vec2(-hx, -hy), vec2(hx, -hy), vec2(-hx, hy), vec2(hx, hy)
-                    );
-                    for (int t = 0; t < 4; ++t) {
-                        int sx = clamp(int(floor(fx + taps[t].x)), 0, max(img_w - 1, 0));
-                        int sy = clamp(int(floor(fy + taps[t].y)), 0, max(img_h - 1, 0));
-                        uint byte_val = texelFetch(u_bitplanes[nonuniformEXT(bindless_slot)], ivec2(sx >> 3, sy), 0).r;
-                        uint bit = (byte_val >> (7u - uint(sx & 7))) & 1u;
-                        bool is_ink = black_is_1 ? (bit == 1u) : (bit == 0u);
-                        ink += is_ink ? 1.0 : 0.0;
-                    }
-                    ink *= 0.25;
-                } else {
-                    int sx = clamp(int(floor(fx)), 0, max(img_w - 1, 0));
-                    int sy = clamp(int(floor(fy)), 0, max(img_h - 1, 0));
-                    uint byte_val = texelFetch(u_bitplanes[nonuniformEXT(bindless_slot)], ivec2(sx >> 3, sy), 0).r;
-                    uint bit = (byte_val >> (7u - uint(sx & 7))) & 1u;
-                    bool is_ink = black_is_1 ? (bit == 1u) : (bit == 0u);
-                    ink = is_ink ? 1.0 : 0.0;
-                }
-                if ((flags & FLAG_STROKED_OR_MASK) != 0u) {
-                    src = params2 * (ink * edge_cov);
-                } else {
-                    float luma = 1.0 - ink;
-                    float a = opacity * edge_cov;
-                    src = vec4(luma * a, luma * a, luma * a, a);
-                }
-            } else {
-                vec2 uv = clamp(vec2(u, v), vec2(0.0), vec2(1.0));
-                vec4 rgba_sample = textureLod(u_textures[nonuniformEXT(bindless_slot)], uv, 0.0);
-                src = rgba_sample * (opacity * edge_cov);
-            }
-        }
+        TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
+        res = eval_image_quad_split(page_px, zp, tr, inst, flags, opacity, sm);
     } else if (kind == PRIM_SHADING_QUAD) {
+        uvec4 qb = unpack_inst_bbox_u16(inst);
+        vec2 bscale = scene_bbox_inv_scale();
+        vec2 v0 = vec2(float(qb.x) * bscale.x, float(qb.y) * bscale.y) * zp.xy + zp.zw;
+        vec2 v1 = vec2(float(qb.z) * bscale.x, float(qb.w) * bscale.y) * zp.xy + zp.zw;
+        float sc_cov = interval_cov_1d(frag_xy.x, v0.x, v1.x) * interval_cov_1d(frag_xy.y, v0.y, v1.y);
+        if (sc_cov <= 0.0) { return res; }
+        TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
         vec4 sh = eval_shading(page_px, tr, inst.paint_or_color);
-        src = sh * opacity;
+        vec4 st = premul_to_straight(sh);
+        res.cs = st.rgb; res.f = sc_cov; res.q = st.a * opacity * sm;
+    } else if (kind == PRIM_TILING_PATTERN) {
+        res = eval_tiling_pattern_split(frag_xy, page_px, zp, inst, opacity, sm);
     }
 
-    return src;
+    return res;
 }
 
-// ---------------------------------------------------------------------------
-// Complete PDF 1.4 Separable + Non-Separable Blend Equations (`f16` / `f32`)
-// ---------------------------------------------------------------------------
-SCALAR_T pdf_lum(VEC3_S c) {
-    return SCALAR_T(0.30) * c.r + SCALAR_T(0.59) * c.g + SCALAR_T(0.11) * c.b;
-}
-
-VEC3_S pdf_clip_color(VEC3_S c_in) {
-    VEC3_S c = c_in;
-    SCALAR_T l = pdf_lum(c);
-    SCALAR_T n = min(c.r, min(c.g, c.b));
-    SCALAR_T x = max(c.r, max(c.g, c.b));
-    if (n < SCALAR_T(0.0)) {
-        c = VEC3_S(l) + ((c - VEC3_S(l)) * l) / max(l - n, SCALAR_T(1e-4));
-    }
-    if (x > SCALAR_T(1.0)) {
-        c = VEC3_S(l) + ((c - VEC3_S(l)) * (SCALAR_T(1.0) - l)) / max(x - l, SCALAR_T(1e-4));
-    }
-    return clamp(c, VEC3_S(SCALAR_T(0.0)), VEC3_S(SCALAR_T(1.0)));
-}
-
-VEC3_S pdf_set_lum(VEC3_S c, SCALAR_T l) {
-    return pdf_clip_color(c + VEC3_S(l - pdf_lum(c)));
-}
-
-SCALAR_T pdf_sat(VEC3_S c) {
-    return max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
-}
-
-VEC3_S pdf_set_sat(VEC3_S c, SCALAR_T s) {
-    SCALAR_T mn = min(c.r, min(c.g, c.b));
-    SCALAR_T mx = max(c.r, max(c.g, c.b));
-    if (mx <= mn) {
-        return VEC3_S(SCALAR_T(0.0));
-    }
-    return clamp((c - VEC3_S(mn)) * (s / (mx - mn)), VEC3_S(SCALAR_T(0.0)), VEC3_S(SCALAR_T(1.0)));
-}
-
-SCALAR_T pdf_blend_chan(SCALAR_T cb, SCALAR_T cs, uint mode) {
-    switch (mode) {
-        case 1u: return cb * cs;
-        case 2u: return cb + cs - cb * cs;
-        case 3u:
-            return (cb <= SCALAR_T(0.5))
-                ? (SCALAR_T(2.0) * cb * cs)
-                : (SCALAR_T(1.0) - SCALAR_T(2.0) * (SCALAR_T(1.0) - cb) * (SCALAR_T(1.0) - cs));
-        case 4u: return min(cb, cs);
-        case 5u: return max(cb, cs);
-        case 6u:
-            if (cb == SCALAR_T(0.0)) return SCALAR_T(0.0);
-            if (cs >= SCALAR_T(1.0)) return SCALAR_T(1.0);
-            return min(SCALAR_T(1.0), cb / max(SCALAR_T(1.0) - cs, SCALAR_T(1e-4)));
-        case 7u:
-            if (cb >= SCALAR_T(1.0)) return SCALAR_T(1.0);
-            if (cs == SCALAR_T(0.0)) return SCALAR_T(0.0);
-            return SCALAR_T(1.0) - min(SCALAR_T(1.0), (SCALAR_T(1.0) - cb) / max(cs, SCALAR_T(1e-4)));
-        case 8u:
-            return (cs <= SCALAR_T(0.5))
-                ? (SCALAR_T(2.0) * cb * cs)
-                : (SCALAR_T(1.0) - SCALAR_T(2.0) * (SCALAR_T(1.0) - cb) * (SCALAR_T(1.0) - cs));
-        case 9u: {
-            if (cs <= SCALAR_T(0.5)) {
-                return cb - (SCALAR_T(1.0) - SCALAR_T(2.0) * cs) * cb * (SCALAR_T(1.0) - cb);
-            }
-            SCALAR_T d = (cb <= SCALAR_T(0.25))
-                ? (((SCALAR_T(16.0) * cb - SCALAR_T(12.0)) * cb + SCALAR_T(4.0)) * cb)
-                : SCALAR_T(sqrt(max(float(cb), 0.0)));
-            return cb + (SCALAR_T(2.0) * cs - SCALAR_T(1.0)) * (d - cb);
-        }
-        case 10u: return abs(cb - cs);
-        case 11u: return cb + cs - SCALAR_T(2.0) * cb * cs;
-        default:  return cs;
-    }
-}
-
-vec4 pdf_composite_premul(vec4 dst_f32, vec4 src_f32, uint mode) {
-    VEC4_S dst = VEC4_S(dst_f32);
-    VEC4_S src = VEC4_S(src_f32);
-    if (src.a <= SCALAR_T(0.0)) {
-        return dst_f32;
-    }
-    if (mode == 0u || dst.a <= SCALAR_T(0.0)) {
-        return vec4(src + dst * (SCALAR_T(1.0) - src.a));
-    }
-    VEC3_S cb = dst.rgb / max(dst.a, SCALAR_T(1e-4));
-    VEC3_S cs = src.rgb / max(src.a, SCALAR_T(1e-4));
-    VEC3_S b;
-    if (mode <= 11u) {
-        b = VEC3_S(
-            pdf_blend_chan(cb.r, cs.r, mode),
-            pdf_blend_chan(cb.g, cs.g, mode),
-            pdf_blend_chan(cb.b, cs.b, mode)
-        );
-    } else if (mode == 12u) {
-        b = pdf_set_lum(pdf_set_sat(cs, pdf_sat(cb)), pdf_lum(cb));
-    } else if (mode == 13u) {
-        b = pdf_set_lum(pdf_set_sat(cb, pdf_sat(cs)), pdf_lum(cb));
-    } else if (mode == 14u) {
-        b = pdf_set_lum(cs, pdf_lum(cb));
-    } else {
-        b = pdf_set_lum(cb, pdf_lum(cs));
-    }
-    VEC3_S out_rgb = (SCALAR_T(1.0) - dst.a) * src.rgb
-                   + (SCALAR_T(1.0) - src.a) * dst.rgb
-                   + (dst.a * src.a) * b;
-    SCALAR_T out_a = src.a + dst.a * (SCALAR_T(1.0) - src.a);
-    return vec4(
-        clamp(out_rgb, VEC3_S(SCALAR_T(0.0)), VEC3_S(SCALAR_T(1.0))),
-        clamp(out_a, SCALAR_T(0.0), SCALAR_T(1.0))
-    );
-}
+#endif // !RESOLVE_COMPUTE_SHADER

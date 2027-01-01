@@ -107,6 +107,7 @@ struct PreparedDirectPath {
 }
 
 impl PreparedDirectPath {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         dp: &DirectPathData,
         tiles_y: usize,
@@ -114,9 +115,18 @@ impl PreparedDirectPath {
         page_h: usize,
         is_clip: bool,
         unit_view: bool,
+        zoom: [f32; 2],
+        pan: [f32; 2],
     ) -> Self {
         let tiles_x = page_w.div_ceil(TILE_SIZE).max(1);
         let page_h_f = page_h as f32;
+        let map_pt = |x: f32, y: f32| -> (f32, f32) {
+            if unit_view {
+                (x, y)
+            } else {
+                (x * zoom[0] + pan[0], y * zoom[1] + pan[1])
+            }
+        };
         let mut raw_edges: Vec<ScanEdge> = Vec::with_capacity(dp.verbs.len());
         let mut push_seg = |ax: f32, ay: f32, bx: f32, by: f32| {
             if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
@@ -156,13 +166,13 @@ impl PreparedDirectPath {
                     if has_cur && (cur.0 != start.0 || cur.1 != start.1) {
                         push_seg(cur.0, cur.1, start.0, start.1);
                     }
-                    cur = (coords[ci], coords[ci + 1]);
+                    cur = map_pt(coords[ci], coords[ci + 1]);
                     start = cur;
                     has_cur = true;
                     ci += 2;
                 }
                 1 if ci + 1 < coords.len() => {
-                    let next = (coords[ci], coords[ci + 1]);
+                    let next = map_pt(coords[ci], coords[ci + 1]);
                     if has_cur {
                         push_seg(cur.0, cur.1, next.0, next.1);
                     } else {
@@ -174,8 +184,8 @@ impl PreparedDirectPath {
                 }
                 2 if ci + 3 < coords.len() => {
                     let p0 = cur;
-                    let p1 = (coords[ci], coords[ci + 1]);
-                    let p2 = (coords[ci + 2], coords[ci + 3]);
+                    let p1 = map_pt(coords[ci], coords[ci + 1]);
+                    let p2 = map_pt(coords[ci + 2], coords[ci + 3]);
                     ci += 4;
                     if !has_cur {
                         cur = p2;
@@ -199,9 +209,9 @@ impl PreparedDirectPath {
                 }
                 3 if ci + 5 < coords.len() => {
                     let p0 = cur;
-                    let p1 = (coords[ci], coords[ci + 1]);
-                    let p2 = (coords[ci + 2], coords[ci + 3]);
-                    let p3 = (coords[ci + 4], coords[ci + 5]);
+                    let p1 = map_pt(coords[ci], coords[ci + 1]);
+                    let p2 = map_pt(coords[ci + 2], coords[ci + 3]);
+                    let p3 = map_pt(coords[ci + 4], coords[ci + 5]);
                     ci += 6;
                     if !has_cur {
                         cur = p3;
@@ -2328,10 +2338,10 @@ fn sample_bilevel_1bpp(
     };
 
     if footprint_x > 1.05 || footprint_y > 1.05 {
-        let ix0 = ((u * fw - 0.5 * footprint_x).floor().max(0.0) as usize).min(iw - 1);
-        let ix1 = ((u * fw + 0.5 * footprint_x).ceil() as usize).clamp(ix0 + 1, iw);
-        let iy0 = ((v * fh - 0.5 * footprint_y).floor().max(0.0) as usize).min(ih - 1);
-        let iy1 = ((v * fh + 0.5 * footprint_y).ceil() as usize).clamp(iy0 + 1, ih);
+        let ix0 = ((u * fw - 0.5 * footprint_x + 1e-4).floor().max(0.0) as usize).min(iw - 1);
+        let ix1 = ((u * fw + 0.5 * footprint_x - 1e-4).ceil() as usize).clamp(ix0 + 1, iw);
+        let iy0 = ((v * fh - 0.5 * footprint_y + 1e-4).floor().max(0.0) as usize).min(ih - 1);
+        let iy1 = ((v * fh + 0.5 * footprint_y - 1e-4).ceil() as usize).clamp(iy0 + 1, ih);
         let n_cols = ix1 - ix0;
         let n_rows = iy1 - iy0;
         let step_y = if n_rows > 64 { (n_rows / 32).max(1) } else { 1 };
@@ -3890,7 +3900,9 @@ pub fn render_transduced_page_cpu_u16(
         .direct_paths
         .iter()
         .enumerate()
-        .map(|(i, dp)| PreparedDirectPath::build(dp, tiles_y, w, h, dp_is_clip[i], unit_view))
+        .map(|(i, dp)| {
+            PreparedDirectPath::build(dp, tiles_y, w, h, dp_is_clip[i], unit_view, zoom, pan)
+        })
         .collect();
 
     let mut inst_tile_rects: Vec<[u16; 4]> = Vec::with_capacity(instances.len());
@@ -5650,7 +5662,16 @@ pub fn render_transduced_page_cpu(
                 .par_iter()
                 .enumerate()
                 .map(|(i, dp)| {
-                    PreparedDirectPath::build(dp, tiles_y, w, h, dp_is_clip[i], unit_view)
+                    PreparedDirectPath::build(
+                        dp,
+                        tiles_y,
+                        w,
+                        h,
+                        dp_is_clip[i],
+                        unit_view,
+                        zoom,
+                        pan,
+                    )
                 })
                 .collect()
         })
@@ -5658,7 +5679,9 @@ pub fn render_transduced_page_cpu(
         page.direct_paths
             .iter()
             .enumerate()
-            .map(|(i, dp)| PreparedDirectPath::build(dp, tiles_y, w, h, dp_is_clip[i], unit_view))
+            .map(|(i, dp)| {
+                PreparedDirectPath::build(dp, tiles_y, w, h, dp_is_clip[i], unit_view, zoom, pan)
+            })
             .collect()
     };
     #[cfg(target_arch = "wasm32")]
@@ -5666,7 +5689,9 @@ pub fn render_transduced_page_cpu(
         .direct_paths
         .iter()
         .enumerate()
-        .map(|(i, dp)| PreparedDirectPath::build(dp, tiles_y, w, h, dp_is_clip[i], unit_view))
+        .map(|(i, dp)| {
+            PreparedDirectPath::build(dp, tiles_y, w, h, dp_is_clip[i], unit_view, zoom, pan)
+        })
         .collect();
 
     let bg = unpack_premul_rgba8(bg_u32);

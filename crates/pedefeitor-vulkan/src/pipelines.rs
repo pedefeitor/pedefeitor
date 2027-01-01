@@ -20,7 +20,7 @@ pub struct PushConstants {
     pub bands_bda: u64,
     pub paints_bda: u64,
     pub inv_viewport_px: [f32; 2], // 2.0 / vec2(width_px, height_px)
-    pub tile_origin_px: [f32; 2],  // pan/tile offset for >4096px pages
+    pub tile_origin_px: [f32; 2],  // pan/tile offset
     pub base_instance: u32,
     pub render_flags: u32,
 }
@@ -28,21 +28,40 @@ pub struct PushConstants {
 const _: () = assert!(core::mem::size_of::<PushConstants>() == 64);
 
 /// Exact 64-byte Push Constant block matching `shaders/pedefeitor_resolve.comp` (`ResolvePushConstants`).
+/// `bbox_px` sits at offset 0 (16B-aligned) and `paints_bda` at offset 16 (8B-aligned) so it satisfies
+/// both `scalar` and standard `std430` layout rules cleanly.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct ResolvePushConstants {
-    pub bbox_px: [u32; 4],
-    pub blend_mode: u32,
-    pub flags: u32,
-    pub opacity: f32,
-    pub dst_in_slot: u32,
-    pub src_in_slot: u32,
-    pub smask_slot: u32,
-    pub dst_out_slot: u32,
-    pub _pad: [u32; 5],
+    pub bbox_px: [u32; 4],      // 16B: [x0, y0, x1, y1]
+    pub paints_bda: u64,        // 8B: SceneMeta BDA
+    pub mode_op_flags: u32,     // 4B: [0..7]=blend, [8..11]=op_mode, [12..15]=flags, [16..31]=smask_p1
+    pub opacity: f32,           // 4B
+    pub dst_col_in_slot: u32,   // 4B: u_rw_targets (op 0/2) or u_rw_f16 (op 1/3)
+    pub dst_fg_in_slot: u32,    // 4B: u_rw_f16
+    pub dst_init_in_slot: u32,  // 4B: u_rw_f16
+    pub src_col_in_slot: u32,   // 4B: u_rw_f16
+    pub src_fg_in_slot: u32,    // 4B: u_rw_f16
+    pub src_init_in_slot: u32,  // 4B: u_rw_f16
+    pub out_slots_packed: u32,  // 4B: lo16 = out_col_slot, hi16 = out_fg_slot
+    pub clip_tex_slot: u32,     // 4B: bindless u_textures[] clip mask slot (0 = none)
 }
 
 const _: () = assert!(core::mem::size_of::<ResolvePushConstants>() == 64);
+
+/// Pack `ResolvePushConstants::mode_op_flags`.
+#[inline]
+pub const fn pack_resolve_mode_op_flags(
+    blend_mode: u32,
+    op_mode: u32,
+    flags: u32,
+    smask_p1: u32,
+) -> u32 {
+    (blend_mode & 0xFF)
+        | ((op_mode & 0xF) << 8)
+        | ((flags & 0xF) << 12)
+        | ((smask_p1 & 0xFFFF) << 16)
+}
 
 /// Pack `PushConstants::render_flags`.
 #[inline]
@@ -68,6 +87,8 @@ pub struct VulkanPipelines {
     pub pso_rop_multiply: vk::Pipeline,
     pub pso_rop_screen: vk::Pipeline,
     pub pso_clip_r8: vk::Pipeline,
+    pub pso_group_mrt: vk::Pipeline,
+    pub pso_elem_split: vk::Pipeline,
     pub pso_fsi_programmable: Option<vk::Pipeline>,
     pub pso_roaa_programmable: Option<vk::Pipeline>,
     pub pso_resolve_comp: vk::Pipeline,
@@ -81,6 +102,8 @@ impl VulkanPipelines {
         let vert_sm = create_shader_module(&ctx.device, spv.vert)?;
         let rop_sm = create_shader_module(&ctx.device, spv.rop_frag)?;
         let clip_sm = create_shader_module(&ctx.device, spv.clip_frag)?;
+        let group_mrt_sm = create_shader_module(&ctx.device, spv.group_mrt_frag)?;
+        let elem_split_sm = create_shader_module(&ctx.device, spv.elem_split_frag)?;
         let resolve_sm = create_shader_module(&ctx.device, spv.resolve_comp)?;
 
         let fsi_sm = if ctx.caps.supports_fsi {
@@ -217,7 +240,48 @@ impl VulkanPipelines {
             vk::PipelineColorBlendStateCreateFlags::empty(),
         )?;
 
-        // 3. `BlendPath::FragmentShaderInterlock` PSO (0 color attachments; pure imageLoad/imageStore!)
+        // 3. 2-MRT `RGBA16F` coalesced Normal group PSO (`col` SrcOver + `fg_ag` One/OneMinusSrcColor)
+        let f16_2mrt_fmts = [
+            vk::Format::R16G16B16A16_SFLOAT,
+            vk::Format::R16G16B16A16_SFLOAT,
+        ];
+        let blend_group_mrt = [
+            blend_srcover[0],
+            vk::PipelineColorBlendAttachmentState::default()
+                .blend_enable(true)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_COLOR)
+                .color_blend_op(vk::BlendOp::ADD)
+                .src_alpha_blend_factor(vk::BlendFactor::ONE)
+                .dst_alpha_blend_factor(vk::BlendFactor::ZERO)
+                .alpha_blend_op(vk::BlendOp::ADD)
+                .color_write_mask(vk::ColorComponentFlags::RGBA),
+        ];
+        let pso_group_mrt = create_graphics_pso(
+            &ctx,
+            main_layout,
+            vert_sm,
+            group_mrt_sm,
+            &f16_2mrt_fmts,
+            &blend_group_mrt,
+            vk::PipelineColorBlendStateCreateFlags::empty(),
+        )?;
+
+        // 4. 2-MRT `RGBA16F` split element PSO (`(cs*q, q)` + `(f_eff, 0, 0, 1)`, REPLACE)
+        let blend_replace_2mrt = [vk::PipelineColorBlendAttachmentState::default()
+            .blend_enable(false)
+            .color_write_mask(vk::ColorComponentFlags::RGBA); 2];
+        let pso_elem_split = create_graphics_pso(
+            &ctx,
+            main_layout,
+            vert_sm,
+            elem_split_sm,
+            &f16_2mrt_fmts,
+            &blend_replace_2mrt,
+            vk::PipelineColorBlendStateCreateFlags::empty(),
+        )?;
+
+        // 5. `BlendPath::FragmentShaderInterlock` PSO (0 color attachments; pure imageLoad/imageStore!)
         let pso_fsi_programmable = if let Some(fsm) = fsi_sm {
             Some(create_graphics_pso(
                 &ctx,
@@ -232,7 +296,7 @@ impl VulkanPipelines {
             None
         };
 
-        // 4. `BlendPath::TileLocalReadRoaa` PSO (4 local-read tile attachments + ROAA ordering!)
+        // 6. `BlendPath::TileLocalReadRoaa` PSO (4 local-read tile attachments + ROAA ordering!)
         let pso_roaa_programmable = if let (Some(rsm), Some(rlayout)) = (roaa_sm, roaa_layout) {
             let roaa_fmts = [
                 vk::Format::R8G8B8A8_UNORM,
@@ -256,7 +320,7 @@ impl VulkanPipelines {
             None
         };
 
-        // 5. `BlendPath::HybridComputeFallback` scissored `@workgroup_size(16, 16, 1)` resolve PSO
+        // 7. Scissored `@workgroup_size(16, 16, 1)` exact ISO 32000-1 compute resolve PSO
         let entry_name = c"main";
         let comp_stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
@@ -271,11 +335,12 @@ impl VulkanPipelines {
         }
         .map_err(|(_, e)| PdfError::Gpu(format!("create compute resolve PSO failed: {e}")))?[0];
 
-        // Shader modules are no longer needed once compiled into PSOs.
         unsafe {
             ctx.device.destroy_shader_module(vert_sm, None);
             ctx.device.destroy_shader_module(rop_sm, None);
             ctx.device.destroy_shader_module(clip_sm, None);
+            ctx.device.destroy_shader_module(group_mrt_sm, None);
+            ctx.device.destroy_shader_module(elem_split_sm, None);
             ctx.device.destroy_shader_module(resolve_sm, None);
             if let Some(m) = fsi_sm {
                 ctx.device.destroy_shader_module(m, None);
@@ -293,6 +358,8 @@ impl VulkanPipelines {
             pso_rop_multiply,
             pso_rop_screen,
             pso_clip_r8,
+            pso_group_mrt,
+            pso_elem_split,
             pso_fsi_programmable,
             pso_roaa_programmable,
             pso_resolve_comp,
@@ -311,6 +378,8 @@ impl Drop for VulkanPipelines {
                 .destroy_pipeline(self.pso_rop_multiply, None);
             self.ctx.device.destroy_pipeline(self.pso_rop_screen, None);
             self.ctx.device.destroy_pipeline(self.pso_clip_r8, None);
+            self.ctx.device.destroy_pipeline(self.pso_group_mrt, None);
+            self.ctx.device.destroy_pipeline(self.pso_elem_split, None);
             self.ctx
                 .device
                 .destroy_pipeline(self.pso_resolve_comp, None);

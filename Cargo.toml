@@ -59,7 +59,7 @@ objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
 objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
-objc2-metal = { version = "0.3.2", features = ["MTLAllocation", "MTLDataType", "MTLDevice", "MTLBuffer", "MTLFunctionConstantValues", "MTLResource", "MTLTexture", "MTLCommandQueue", "MTLCommandBuffer", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLLibrary", "MTLPixelFormat", "MTLTypes", "MTLCounters", "MTLCaptureManager", "MTLCaptureScope", "block2", "objc2-io-surface"] }
+objc2-metal = { version = "0.3.2", features = ["MTLAllocation", "MTLBlitCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline", "MTLDataType", "MTLDevice", "MTLBuffer", "MTLFunctionConstantValues", "MTLResource", "MTLTexture", "MTLCommandQueue", "MTLCommandBuffer", "MTLRenderCommandEncoder", "MTLRenderPass", "MTLRenderPipeline", "MTLLibrary", "MTLPixelFormat", "MTLTypes", "MTLCounters", "MTLCaptureManager", "MTLCaptureScope", "block2", "objc2-io-surface"] }
 objc2-io-surface = "0.3.2"
 objc2-image-io = "0.3.2"
 pollster = "1.0"

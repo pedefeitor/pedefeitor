@@ -24,6 +24,10 @@ pub enum PrimKind {
     ClipPop = 6,
     GroupPush = 7,
     GroupPop = 8,
+    /// Exact `f32` device-space curve-band path (`DirectPathData` compiled into `F32PathHeader`).
+    DirectPathF32 = 9,
+    /// Periodic `PatternType 1` tiling pattern (`TilingPatternRecord` with rect/Slug/F32 mask).
+    TilingPattern = 10,
 }
 
 impl PrimKind {
@@ -39,6 +43,8 @@ impl PrimKind {
             6 => Some(Self::ClipPop),
             7 => Some(Self::GroupPush),
             8 => Some(Self::GroupPop),
+            9 => Some(Self::DirectPathF32),
+            10 => Some(Self::TilingPattern),
             _ => None,
         }
     }
@@ -158,8 +164,11 @@ pub struct PrimitiveInstance {
     /// Premultiplied RGBA8 solid color (`[r, g, b, a]` packed little-endian) when `PAINT_INDIRECT == 0`,
     /// or index into `PaintShadingRecord` buffer when `PAINT_INDIRECT == 1`.
     pub paint_or_color: u32,
-    /// Four `IEEE 754 binary16` (`f16`) raw bit payloads:
-    /// `[stroke_half_w_f16, opacity_f16, smask_or_cap_f16, miter_f16]`.
+    /// Four `u16` auxiliary payloads:
+    /// - `[0]`: `stroke_half_w` (`IEEE 754 binary16`)
+    /// - `[1]`: `opacity` (`IEEE 754 binary16`)
+    /// - `[2]`: `shape_scale_or_cap` (`IEEE 754 binary16`, e.g., sub-pixel dash duty cycle)
+    /// - `[3]`: `smask_idx_plus1` (raw `u16`: `0` = no soft mask, `k + 1` = `SoftMaskRecord[k]`)
     pub aux_f16: [u16; 4],
 }
 
@@ -176,6 +185,11 @@ impl PrimitiveInstance {
     #[inline]
     pub const fn kind(self) -> Option<PrimKind> {
         PrimKind::from_u8((self.kind_blend_meta & 0xFF) as u8)
+    }
+
+    #[inline]
+    pub fn set_kind(&mut self, kind: PrimKind) {
+        self.kind_blend_meta = (self.kind_blend_meta & !0xFF) | (kind as u32);
     }
 
     #[inline]
@@ -196,6 +210,44 @@ impl PrimitiveInstance {
     #[inline]
     pub const fn flags(self) -> u8 {
         ((self.kind_blend_meta >> 24) & 0xFF) as u8
+    }
+
+    #[inline]
+    pub fn set_flags(&mut self, flags: u8) {
+        self.kind_blend_meta = (self.kind_blend_meta & !0xFF00_0000) | ((flags as u32) << 24);
+    }
+
+    /// 1-based soft mask index packed in `aux_f16[3]` (`0` = none, `k + 1` = `soft_masks[k]`).
+    #[inline]
+    pub const fn smask_idx_plus1(self) -> u16 {
+        self.aux_f16[3]
+    }
+
+    /// Optional 0-based soft mask index packed in `aux_f16[3]`.
+    #[inline]
+    pub const fn smask_idx(self) -> Option<u16> {
+        if self.aux_f16[3] == 0 {
+            None
+        } else {
+            Some(self.aux_f16[3] - 1)
+        }
+    }
+
+    /// Bind (or clear) a 0-based soft mask index in `aux_f16[3]` and synchronize `HAS_SMASK`.
+    #[inline]
+    pub fn set_smask_idx(&mut self, idx: Option<u16>) {
+        match idx {
+            Some(i) if i < u16::MAX => {
+                self.aux_f16[3] = i + 1;
+                let f = self.flags() | prim_flags::HAS_SMASK;
+                self.set_flags(f);
+            }
+            _ => {
+                self.aux_f16[3] = 0;
+                let f = self.flags() & !prim_flags::HAS_SMASK;
+                self.set_flags(f);
+            }
+        }
     }
 
     /// Pack four `f32` values into `aux_f16: [u16; 4]`.
@@ -361,6 +413,151 @@ pub mod paint_kind {
     pub const MESH_OR_TYPE4: u32 = 4;
 }
 
+/// Bitflags stored in `PaintShadingRecord::header[2]` when `header[0] == paint_kind::IMAGE`.
+pub mod image_flags {
+    /// Packed 1-bpp (`R8Uint`) bi-level bitplane.
+    pub const ONE_BPP: u32 = 1 << 0;
+    /// Texture stores straight (unpremultiplied) 16-bit RGBA (`Rgba16Straight` -> `RGBA16Unorm` / `Rgba16Float`).
+    pub const STRAIGHT_16: u32 = 1 << 1;
+}
+
+/// Shape mask kinds stored in `TilingPatternRecord::meta[1]`.
+pub mod tiling_mask_kind {
+    pub const RECT: u32 = 0;
+    pub const SLUG: u32 = 1;
+    pub const F32_PATH: u32 = 2;
+}
+
+/// 32-byte (`2 x vec4`) exact `f32` device-space curve-band path header for `DirectPathF32`,
+/// `ClipDirectPath`, `ClipF32`, and direct-path-masked `TilingPattern`s.
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct F32PathHeader {
+    /// Tight device-space bounding box `[min_x, min_y, max_x, max_y]`.
+    pub bbox_dev: [f32; 4],
+    /// Start index in `f32_bands` (`num_h` horizontal bands, immediately followed by `num_v` vertical bands).
+    pub h_band_offset: u32,
+    /// `[0..15]: num_h_bands`, `[16..31]: num_v_bands` (adaptive `4..=128`).
+    pub band_counts: u32,
+    /// Base offset into `f32_indices: [u32]` (`u32` indices -> zero 65,535 curve limit).
+    pub index_base: u32,
+    /// Base offset into `f32_curves: [F32QuadCurve]`.
+    pub curve_base: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<F32PathHeader>() == 32);
+const _: () = assert!(core::mem::align_of::<F32PathHeader>() == 16);
+
+impl F32PathHeader {
+    #[inline]
+    pub const fn pack_band_counts(num_h: u16, num_v: u16) -> u32 {
+        (num_h as u32) | ((num_v as u32) << 16)
+    }
+
+    #[inline]
+    pub const fn num_h_bands(self) -> u16 {
+        (self.band_counts & 0xFFFF) as u16
+    }
+
+    #[inline]
+    pub const fn num_v_bands(self) -> u16 {
+        ((self.band_counts >> 16) & 0xFFFF) as u16
+    }
+}
+
+/// 8-byte (`vec2<u32>`) band descriptor for `F32PathHeader`.
+#[repr(C, align(8))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct F32BandEntry {
+    pub count: u32,
+    pub offset: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<F32BandEntry>() == 8);
+const _: () = assert!(core::mem::align_of::<F32BandEntry>() == 8);
+
+/// 32-byte (`2 x vec4<f32>`) exact device-space `f32` line segment or quadratic Bézier curve.
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct F32QuadCurve {
+    /// `[p0.x, p0.y, p1.x, p1.y]` in device pixels (`f32`).
+    pub p01: [f32; 4],
+    /// `[p2.x, p2.y, f32::from_bits(flags), 0.0]` where `flags & 1 != 0` marks a straight line.
+    pub p2_meta: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<F32QuadCurve>() == 32);
+const _: () = assert!(core::mem::align_of::<F32QuadCurve>() == 16);
+
+impl F32QuadCurve {
+    #[inline]
+    pub fn new(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], is_line: bool) -> Self {
+        Self {
+            p01: [p0[0], p0[1], p1[0], p1[1]],
+            p2_meta: [p2[0], p2[1], f32::from_bits(u32::from(is_line)), 0.0],
+        }
+    }
+}
+
+/// 64-byte (`4 x vec4`) periodic `PatternType 1` tiling pattern descriptor.
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct TilingPatternRecord {
+    /// Pre-normalized device-to-tile-phase linear terms:
+    /// `[m0 / x_step, m1 / y_step, m2 / x_step, m3 / y_step]`.
+    pub mat_ab_cd: [f32; 4],
+    /// `[tx_norm (f64-reduced to [0, 1)), ty_norm (f64-reduced to [0, 1)), cell_px_x, cell_px_y]`.
+    pub origin_cell: [f32; 4],
+    /// Area-averaged premultiplied RGBA `[r, g, b, a]` for sub-pixel Nyquist fallback (`cell_px < 0.5`).
+    pub avg_rgba: [f32; 4],
+    /// `[tile_img_idx, mask_kind (tiling_mask_kind::*), mask_idx, mask_flags (bit0 = even_odd)]`.
+    pub meta: [u32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<TilingPatternRecord>() == 64);
+const _: () = assert!(core::mem::align_of::<TilingPatternRecord>() == 16);
+
+/// 32-byte (`2 x vec4`) soft-mask atlas descriptor (`R8Unorm` 2D texture array or bindless `R8Unorm`).
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct SoftMaskRecord {
+    /// `[x0, y0, width, height]` in device page pixels.
+    pub bounds_px: [i32; 4],
+    /// `[atlas_x0, atlas_y0, atlas_layer_or_bindless_slot, default_outside_u8]`.
+    pub atlas_loc: [u32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<SoftMaskRecord>() == 32);
+const _: () = assert!(core::mem::align_of::<SoftMaskRecord>() == 16);
+
+/// 64-byte (`4 x vec4<u32>`) auxiliary storage-buffer word-offset header shared by Metal, WGPU, and Vulkan.
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct GpuAuxHeader {
+    /// Word (`u32`) offset of `slug_indices` inside merged `slug_bands_indices` (used by WGPU).
+    pub slug_indices_u32_offset: u32,
+    /// Word (`u32`) offset of `F32PathHeader[]` inside `aux_u32`.
+    pub f32_headers_u32_offset: u32,
+    /// Word (`u32`) offset of `F32BandEntry[]` inside `aux_u32`.
+    pub f32_bands_u32_offset: u32,
+    /// Word (`u32`) offset of `f32_indices: [u32]` inside `aux_u32`.
+    pub f32_indices_u32_offset: u32,
+    /// Word (`u32`) offset of `F32QuadCurve[]` inside `aux_u32`.
+    pub f32_curves_u32_offset: u32,
+    /// Word (`u32`) offset of `TilingPatternRecord[]` inside `aux_u32`.
+    pub tiling_records_u32_offset: u32,
+    /// Word (`u32`) offset of `SoftMaskRecord[]` inside `aux_u32`.
+    pub smask_records_u32_offset: u32,
+    /// Feature bitmask (`bit0`: has f32 paths, `bit1`: has tiling, `bit2`: has smasks).
+    pub flags: u32,
+    /// Soft-mask atlas texture dimensions `[width, height, layers, reserved]`.
+    pub smask_atlas_info: [u32; 4],
+    pub _pad: [u32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<GpuAuxHeader>() == 64);
+const _: () = assert!(core::mem::align_of::<GpuAuxHeader>() == 16);
+
 /// 64-byte (`4 x vec4<u32>`) indirect paint, gradient shading, or image descriptor.
 #[repr(C, align(16))]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Pod, Zeroable)]
@@ -491,6 +688,18 @@ mod tests {
         assert_eq!(core::mem::align_of::<PaintShadingRecord>(), 16);
         assert_eq!(core::mem::size_of::<ViewportUniforms>(), 64);
         assert_eq!(core::mem::align_of::<ViewportUniforms>(), 16);
+        assert_eq!(core::mem::size_of::<F32PathHeader>(), 32);
+        assert_eq!(core::mem::align_of::<F32PathHeader>(), 16);
+        assert_eq!(core::mem::size_of::<F32BandEntry>(), 8);
+        assert_eq!(core::mem::align_of::<F32BandEntry>(), 8);
+        assert_eq!(core::mem::size_of::<F32QuadCurve>(), 32);
+        assert_eq!(core::mem::align_of::<F32QuadCurve>(), 16);
+        assert_eq!(core::mem::size_of::<TilingPatternRecord>(), 64);
+        assert_eq!(core::mem::align_of::<TilingPatternRecord>(), 16);
+        assert_eq!(core::mem::size_of::<SoftMaskRecord>(), 32);
+        assert_eq!(core::mem::align_of::<SoftMaskRecord>(), 16);
+        assert_eq!(core::mem::size_of::<GpuAuxHeader>(), 64);
+        assert_eq!(core::mem::align_of::<GpuAuxHeader>(), 16);
     }
 
     #[test]
@@ -518,5 +727,16 @@ mod tests {
         assert_eq!(inst.bbox_q12_4, [164, 328, 1612, 3202]);
         assert!((f16::from_bits(inst.aux_f16[0]).to_f32() - 1.5).abs() < 1e-3);
         assert!((f16::from_bits(inst.aux_f16[1]).to_f32() - 0.75).abs() < 1e-3);
+
+        let mut sm_inst = inst;
+        sm_inst.set_smask_idx(Some(17));
+        assert_eq!(sm_inst.smask_idx(), Some(17));
+        assert_eq!(sm_inst.smask_idx_plus1(), 18);
+        assert_ne!(sm_inst.flags() & prim_flags::HAS_SMASK, 0);
+        sm_inst.set_smask_idx(None);
+        assert_eq!(sm_inst.smask_idx(), None);
+        assert_eq!(sm_inst.flags() & prim_flags::HAS_SMASK, 0);
+        assert_eq!(PrimKind::from_u8(9), Some(PrimKind::DirectPathF32));
+        assert_eq!(PrimKind::from_u8(10), Some(PrimKind::TilingPattern));
     }
 }

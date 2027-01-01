@@ -10,10 +10,12 @@ pub mod color;
 pub mod cpu_render;
 pub mod eval_ref;
 pub mod function;
+pub mod gpu_prep;
 pub mod mesh;
 pub mod page;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod parallel_giant;
+pub mod parity_fixtures;
 pub mod path_emit;
 pub mod ps_reg;
 pub mod ps_simd;
@@ -27,6 +29,10 @@ pub use color::{ColorSpace, cmyk_to_srgb, srgb_f32_to_u8};
 pub use cpu_render::render_transduced_page_cpu;
 pub use eval_ref::eval_transduced_page_rgba;
 pub use function::{PdfFunction, PsOp, PsProgram};
+pub use gpu_prep::{
+    GpuSceneRequirements, PackedSoftMaskAtlas, PreparedGpuScene, ViewportTile,
+    compute_viewport_tiles,
+};
 pub use page::{
     build_page_ctm, page_pixel_dimensions, transduce_page, transduce_page_entry,
     transduce_page_entry_for_side_px_with_cache,

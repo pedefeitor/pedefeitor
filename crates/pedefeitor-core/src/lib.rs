@@ -13,8 +13,10 @@ pub use atom::{Atom, AtomInterner, STATIC_ATOM_COUNT, lookup_static_atom};
 pub use error::{PdfError, Result};
 pub use geom::{Affine2D, Affine2DF64, RectF32, ScissorRect};
 pub use gpu_abi::{
-    PaintShadingRecord, PdfBlendMode, PrimKind, PrimitiveInstance, ShadingColorEntry,
-    SlugBandHeader, TransformEntry, ViewportUniforms, paint_kind, prim_flags,
+    F32BandEntry, F32PathHeader, F32QuadCurve, GpuAuxHeader, PaintShadingRecord, PdfBlendMode,
+    PrimKind, PrimitiveInstance, ShadingColorEntry, SlugBandHeader, SoftMaskRecord,
+    TilingPatternRecord, TransformEntry, ViewportUniforms, image_flags, paint_kind, prim_flags,
+    tiling_mask_kind,
 };
 pub use limits::RenderLimits;
 #[cfg(not(target_arch = "wasm32"))]

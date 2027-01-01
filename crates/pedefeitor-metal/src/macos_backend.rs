@@ -1,15 +1,18 @@
-//! Native macOS (`aarch64-apple-darwin`) `Apple7` Metal TBDR Renderer using `objc2-metal 0.3.2`
-//! and `objc2-io-surface 0.3.2`.
+//! Native macOS (`aarch64-apple-darwin`) `Apple7` Metal TBDR + Full ISO 32000-1 Parity Renderer
+//! using `objc2-metal 0.3.2` and `objc2-io-surface 0.3.2`.
 //!
-//! Zero-Copy Architecture:
-//! - Wraps `TransducedPage` and `SlugAtlasSnapshot` `16 KiB`-aligned `PageAlignedSlab` buffers
-//!   directly into `MTLBuffer` via `newBufferWithBytesNoCopy_length_options_deallocator(..., StorageModeShared, None)`.
-//! - Allocates `color[1]` (`grp1`), `color[2]` (`grp2`), and `color[3]` (`masks`) as
-//!   `MTLStorageMode::Memoryless` `RGBA16Float` attachments (`LoadActionClear`, `StoreActionDontCare`)
-//!   staying strictly within `28,672 B` (`<= 28.6 KiB`) per `32x32` tile with **0 DRAM round-trips**.
-//! - Binds `IOSurface`-backed `AppleJPEG` textures directly via `newTextureWithDescriptor_iosurface_plane(..., 0)`.
-//! - Exposes `render_page_to_dlpack` returning `*mut DLManagedTensor` directly over the `16 KiB`-aligned
-//!   unified memory framebuffer with `0` byte copies!
+//! Three-Tier Zero-Copy Architecture:
+//! - **Tier 1 (Hardware ROP Fast Path):** 1-attachment `RGBA8Unorm` linear UMA target with
+//!   `MTLFunctionConstantValues`-specialized PSOs for simple `depth == 0`, `clip == 0` pages.
+//! - **Tier 2 (Single-Pass Apple7 TBDR `<= 28.6 KiB / 32×32` tile):** 3 `Memoryless` `RGBA16Float`
+//!   attachments (`grp1`, `grp2`, `masks`) with `[[raster_order_group(0)]]` for isolated groups
+//!   (`depth <= 2`), clips (`depth <= 2`, including `CLIP_F32` & `CLIP_INTERSECT`), soft masks,
+//!   `DirectPathF32`, `TilingPattern`, and all 16 PDF 1.4 blend modes with **0 DRAM round-trips**.
+//! - **Tier 3 (Exact Full-State ISO 32000-1):** Automatically activated for non-isolated backdrop
+//!   removal (§11.4.5), knockout groups (§11.4.6), deep nested groups (`depth > 2`), and deep
+//!   clips (`depth > 2`) using `RGBA16Float` group layers, `RG16Float` `(f_g, α_g)` accumulators,
+//!   unbounded `R8Unorm` clip stacks, 2-MRT `Normal` coalescing, and scissored compute resolves.
+//! - **Oversized Pages (`> maxTextureDimension2D`):** Automatic GPU tiled-viewport stitching.
 
 #![cfg(all(target_os = "macos", feature = "metal-apple7"))]
 
@@ -18,28 +21,35 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
+use bytemuck::{Pod, Zeroable};
+use half::f16;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
-    MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice,
-    MTLFunctionConstantValues, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer,
+    MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary,
+    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage,
+    MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLSize, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 use pedefeitor_core::{
-    DARWIN_VM_PAGE_SIZE, PageAlignedSlab, PdfBlendMode, PdfError, PrimKind, Result, prim_flags,
+    DARWIN_VM_PAGE_SIZE, GpuAuxHeader, PageAlignedSlab, PdfBlendMode, PdfError, PrimKind,
+    PrimitiveInstance, Result, ViewportUniforms, prim_flags,
 };
 use pedefeitor_glyph::SlugAtlasSnapshot;
-use pedefeitor_transduce::{TransducedImage, TransducedPage};
+use pedefeitor_transduce::{
+    PackedSoftMaskAtlas, PreparedGpuScene, TransducedImage, TransducedPage, compute_viewport_tiles,
+};
 
 use crate::SharedMetalBufferView;
 use crate::dlpack::{DLManagedTensor, export_slab_as_dlpack};
 use crate::tbdr::{
     Apple7RenderMetrics, Apple7RenderPlan, Apple7ZeroCopySceneViews, SLUG_TBDR_APPLE7_MSL,
+    view_from_page_aligned_slab,
 };
 use crate::tuning::DEFAULT_APPLE_SILICON_TUNING;
 
@@ -47,16 +57,39 @@ type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
 type MtlTex = Retained<ProtocolObject<dyn MTLTexture>>;
 type ImageCacheKey = (u64, u32, u32, u8);
 
+/// Maximum single-pass Metal render target dimension (Apple Silicon supports 16384; cap tiling
+/// chunks at 4096 when oversized so memory stays bounded).
+const APPLE7_MAX_TEX_DIM: u32 = 16_384;
+const OVERSIZED_TILE_DIM: u32 = 4096;
+
 /// Number of pre-mapped unified-memory ring slots (`scene_ring` and `rt_ring`).
 const METAL_RING_SLOTS: usize = DEFAULT_APPLE_SILICON_TUNING.metal_ring_slots;
-/// Maximum combined scene byte size packed into the persistent pre-mapped `MTLBuffer` ring;
-/// giant single-page CAD scenes above this threshold bind zero-copy directly to avoid memcpy.
+/// Maximum combined scene byte size packed into the persistent pre-mapped `MTLBuffer` ring.
 const SCENE_RING_INLINE_LIMIT: usize = DEFAULT_APPLE_SILICON_TUNING.scene_ring_inline_limit_bytes;
 /// Maximum cached GPU image textures retained across pages/frames (`content_hash`-keyed).
 const MAX_CACHED_IMAGE_TEXTURES: usize = DEFAULT_APPLE_SILICON_TUNING.max_cached_image_textures;
 
+/// Exact 64-byte compute resolve uniform struct matching `ResolveParams` in `slug_tbdr_apple7.metal`.
+#[repr(C, align(16))]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+struct ResolveParams {
+    bbox_px: [u32; 4],
+    op_mode: u32,
+    blend_mode: u32,
+    flags: u32,
+    smask_p1: u32,
+    opacity: f32,
+    zoom_x: f32,
+    zoom_y: f32,
+    pan_x: f32,
+    pan_y: f32,
+    _pad: [u32; 3],
+}
+
+const _: () = assert!(core::mem::size_of::<ResolveParams>() == 64);
+
 /// Persistent `16 KiB`-aligned unified-memory slab pre-mapped into a `StorageModeShared`
-/// `MTLBuffer` via `newBufferWithBytesNoCopy`, eliminating per-page kernel page-table pinning.
+/// `MTLBuffer` via `newBufferWithBytesNoCopy`.
 struct PreMappedBuffer {
     // SAFETY: `buf` MUST be declared before `slab` so Metal releases its no-copy pointer
     // before `PageAlignedSlab` frees the backing memory.
@@ -92,21 +125,19 @@ impl PreMappedBuffer {
     ) -> Result<()> {
         if needed > self.slab.len() {
             let next = Self::new(device, needed)?;
-            // Drop old Metal buffer before old slab (assignment drops old `buf` first).
             self.buf = next.buf;
             self.slab = next.slab;
         }
         Ok(())
     }
 
-    /// Pack 4 byte slices at 64-byte aligned offsets (reserving 64 zeroed bytes for empty slices
-    /// so every Metal buffer binding satisfies `sizeof(PaintShadingRecord) == 64` validation).
-    fn pack4(
+    /// Pack `N` byte slices at 64-byte aligned offsets (reserving 64 zeroed bytes for empty slices).
+    fn pack<const N: usize>(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
-        slices: [&[u8]; 4],
-    ) -> Result<[usize; 4]> {
-        let mut offsets = [0usize; 4];
+        slices: [&[u8]; N],
+    ) -> Result<[usize; N]> {
+        let mut offsets = [0usize; N];
         let mut cur = 0usize;
         for (i, s) in slices.iter().enumerate() {
             offsets[i] = cur;
@@ -127,6 +158,80 @@ impl PreMappedBuffer {
     }
 }
 
+struct FullStateGroupLayer {
+    col: MtlTex,   // RGBA16Float
+    fg_ag: MtlTex, // RG16Float
+    init: MtlTex,  // RGBA16Float
+}
+
+struct FullStateTargets {
+    w: usize,
+    h: usize,
+    root_rw: MtlTex,      // RGBA16Float (RenderTarget | ShaderRead | ShaderWrite)
+    dst_col_copy: MtlTex, // RGBA16Float
+    dst_fg_copy: MtlTex,  // RG16Float
+    src_col: MtlTex,      // RGBA16Float
+    src_shape: MtlTex,    // R16Float
+    clip_stack: Vec<MtlTex>,
+    clip_scratch: MtlTex,
+    groups: Vec<FullStateGroupLayer>,
+}
+
+impl FullStateTargets {
+    fn new(device: &ProtocolObject<dyn MTLDevice>, w: usize, h: usize) -> Result<Self> {
+        let rw_usage =
+            MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        let rt_read = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
+        Ok(Self {
+            w,
+            h,
+            root_rw: create_private_2d(device, MTLPixelFormat::RGBA16Float, w, h, rw_usage)?,
+            dst_col_copy: create_private_2d(device, MTLPixelFormat::RGBA16Float, w, h, rw_usage)?,
+            dst_fg_copy: create_private_2d(device, MTLPixelFormat::RG16Float, w, h, rw_usage)?,
+            src_col: create_private_2d(device, MTLPixelFormat::RGBA16Float, w, h, rt_read)?,
+            src_shape: create_private_2d(device, MTLPixelFormat::R16Float, w, h, rt_read)?,
+            clip_stack: Vec::new(),
+            clip_scratch: create_private_2d(device, MTLPixelFormat::R8Unorm, w, h, rt_read)?,
+            groups: Vec::new(),
+        })
+    }
+
+    fn ensure_clip_level(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        level: usize,
+    ) -> Result<()> {
+        let rt_read = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
+        while self.clip_stack.len() <= level {
+            self.clip_stack.push(create_private_2d(
+                device,
+                MTLPixelFormat::R8Unorm,
+                self.w,
+                self.h,
+                rt_read,
+            )?);
+        }
+        Ok(())
+    }
+
+    fn ensure_group_level(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        slot: usize,
+    ) -> Result<()> {
+        let rw_usage =
+            MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        while self.groups.len() < slot {
+            self.groups.push(FullStateGroupLayer {
+                col: create_private_2d(device, MTLPixelFormat::RGBA16Float, self.w, self.h, rw_usage)?,
+                fg_ag: create_private_2d(device, MTLPixelFormat::RG16Float, self.w, self.h, rw_usage)?,
+                init: create_private_2d(device, MTLPixelFormat::RGBA16Float, self.w, self.h, rw_usage)?,
+            });
+        }
+        Ok(())
+    }
+}
+
 struct RenderTargetSlot {
     w: usize,
     h: usize,
@@ -135,9 +240,9 @@ struct RenderTargetSlot {
     root_tex: Option<MtlTex>,
     root_buf: Option<Arc<PreMappedBuffer>>,
     memless: Option<[MtlTex; 3]>,
+    full_state: Option<FullStateTargets>,
 }
 
-// SAFETY: Access is serialized by `Mutex<MetalResourcePool>`.
 unsafe impl Send for RenderTargetSlot {}
 
 impl RenderTargetSlot {
@@ -149,6 +254,7 @@ impl RenderTargetSlot {
             root_tex: None,
             root_buf: None,
             memless: None,
+            full_state: None,
         }
     }
 
@@ -158,6 +264,7 @@ impl RenderTargetSlot {
         w: usize,
         h: usize,
         need_memless: bool,
+        need_full_state: bool,
     ) -> Result<()> {
         if self.w != w || self.h != h || self.root_tex.is_none() {
             let root_desc = unsafe {
@@ -171,16 +278,12 @@ impl RenderTargetSlot {
             root_desc.setStorageMode(MTLStorageMode::Shared);
             root_desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
 
-            // Prefer Apple Silicon zero-copy linear buffer-backed RenderTarget (`StorageModeShared`
-            // `PageAlignedSlab`) so CPU readback requires ZERO `getBytes` deswizzle copy and ZERO
-            // separate 8.4 MiB staging framebuffer!
             let lin_align = device
                 .minimumLinearTextureAlignmentForPixelFormat(MTLPixelFormat::RGBA8Unorm)
                 .max(16);
             let row_stride = (w * 4).next_multiple_of(lin_align);
             let total_bytes = row_stride.saturating_mul(h);
 
-            // Drop old texture before potentially reallocating/replacing backing buffer.
             self.root_tex = None;
             let linear_tex = if let Ok(pbuf) = PreMappedBuffer::new(device, total_bytes) {
                 let tex_opt = pbuf
@@ -210,6 +313,7 @@ impl RenderTargetSlot {
             };
             self.root_tex = Some(root_tex);
             self.memless = None;
+            self.full_state = None;
             self.w = w;
             self.h = h;
         }
@@ -219,6 +323,9 @@ impl RenderTargetSlot {
                 create_memoryless_rgba16f(device, w, h)?,
                 create_memoryless_rgba16f(device, w, h)?,
             ]);
+        }
+        if need_full_state && self.full_state.as_ref().is_none_or(|f| f.w != w || f.h != h) {
+            self.full_state = Some(FullStateTargets::new(device, w, h)?);
         }
         Ok(())
     }
@@ -256,8 +363,6 @@ struct MetalResourcePool {
 }
 
 /// In-flight asynchronous Metal render submission produced by [`Apple7MetalRenderer::submit_page_async`].
-/// Holds retained references to the command buffer, target texture, and scene/atlas buffers until
-/// [`Apple7MetalRenderer::collect_page_async_into`] waits for completion and reads back pixels.
 pub struct PendingMetalPage {
     cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     // SAFETY: `root_tex` MUST drop before `root_buf` when linear buffer-backed.
@@ -270,24 +375,40 @@ pub struct PendingMetalPage {
     metrics: Apple7RenderMetrics,
     active_capture_mgr: Option<Retained<objc2_metal::MTLCaptureManager>>,
     _atlas_keepalive: Arc<PreMappedBuffer>,
-    _scene_keepalive: [MtlBuf; 4],
+    _scene_keepalive: [MtlBuf; 5],
     _memless_keepalive: Option<[MtlTex; 3]>,
+    _extra_keepalive: Vec<MtlTex>,
 }
 
-// SAFETY: Access is serialized by `Mutex<MetalResourcePool>`.
 unsafe impl Send for MetalResourcePool {}
 
-/// Native `Apple7` (M1 / M1 Pro) single-pass TBDR + specialized hardware-ROP Metal renderer.
+/// Native `Apple7` (M1 / M1 Pro) Three-Tier Metal Renderer (`ROP` / `TBDR` / `Full ISO 32000-1`).
 pub struct Apple7MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// Full 4-attachment (`root`, `grp1`, `grp2`, `masks`) programmable-blending TBDR pipeline.
+    /// Tier 2: Full 4-attachment (`root`, `grp1`, `grp2`, `masks`) programmable-blending TBDR pipeline.
     pipeline_tbdr: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    /// Specialized 1-attachment hardware-ROP pipelines indexed by `[mode: 0=SDF, 1=Slug, 2=Image/Shading][blend: 0=Normal, 1=Multiply, 2=Screen]`.
+    /// Tier 1: Specialized 1-attachment hardware-ROP pipelines `[mode: 0=SDF, 1=Slug, 2=General][blend: 0=Normal, 1=Multiply, 2=Screen]`.
     rop_pipelines: [[Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 3]; 3],
+    /// Tier 3: Unbounded R8Unorm clip push/intersect pipeline.
+    pipeline_clip_r8: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Tier 3: Clipped `RGBA16Float` root ROP pipelines `[blend: 0=Normal, 1=Multiply, 2=Screen]`.
+    root_clipped_pipelines: [Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 3],
+    /// Tier 3: 2-MRT `Normal` group pipeline (`RT0=RGBA16Float SrcOver`, `RT1=RG16Float One/OneMinusSrcColor`).
+    pipeline_group_mrt: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Tier 3: 2-MRT split element pipeline (`RT0=RGBA16Float`, `RT1=R16Float`) for knockout/non-separable blends.
+    pipeline_elem_split: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Tier 3: Scissored ISO 32000-1 compute resolve kernel (`slug_resolve_cs`).
+    pipeline_resolve_cs: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Tier 3: Fullscreen `RGBA16Float -> RGBA8Unorm` blit pipeline.
+    pipeline_blit: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+
     dummy_buf: Retained<ProtocolObject<dyn MTLBuffer>>,
-    dummy_rgba_tex: Retained<ProtocolObject<dyn MTLTexture>>,
-    dummy_1bpp_tex: Retained<ProtocolObject<dyn MTLTexture>>,
+    dummy_rgba_tex: MtlTex,
+    dummy_1bpp_tex: MtlTex,
+    dummy_white_clip_tex: MtlTex,
+    dummy_smask_atlas_tex: MtlTex,
+    dummy_rgba16f_tex: MtlTex,
     pool: Mutex<MetalResourcePool>,
 }
 
@@ -309,29 +430,38 @@ fn kind_to_rop_mode(kind: Option<PrimKind>) -> usize {
     }
 }
 
-fn page_supports_rop_fast_path(page: &TransducedPage) -> bool {
-    if page.max_concurrent_group_depth > 0 || page.max_clip_depth > 0 || page.has_smask {
-        return false;
+#[inline]
+fn inst_texture_id(inst: PrimitiveInstance) -> Option<usize> {
+    match inst.kind() {
+        Some(PrimKind::ImageQuad) => Some(inst.payload_a as usize),
+        Some(PrimKind::TilingPattern) => Some(inst.paint_or_color as usize),
+        _ => None,
     }
-    let bg_opaque = page.viewport.bg_rgba8.to_le_bytes()[3] == 255;
-    page.instances.as_slice().iter().all(|inst| {
-        matches!(
-            inst.kind(),
-            Some(
-                PrimKind::SdfRect
-                    | PrimKind::SdfLineCapsule
-                    | PrimKind::SlugShape
-                    | PrimKind::ImageQuad
-                    | PrimKind::ShadingQuad
-            )
-        ) && inst.slot() == 0
-            && (inst.flags() & prim_flags::HAS_SMASK) == 0
-            && match inst.blend_mode() {
-                PdfBlendMode::Normal | PdfBlendMode::Screen => true,
-                PdfBlendMode::Multiply => bg_opaque,
-                _ => false,
-            }
-    })
+}
+
+fn configure_blend(
+    att: &objc2_metal::MTLRenderPipelineColorAttachmentDescriptor,
+    blend_idx: usize,
+) {
+    att.setBlendingEnabled(true);
+    att.setRgbBlendOperation(MTLBlendOperation::Add);
+    att.setAlphaBlendOperation(MTLBlendOperation::Add);
+    match blend_idx {
+        1 => {
+            att.setSourceRGBBlendFactor(MTLBlendFactor::DestinationColor);
+            att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        }
+        2 => {
+            att.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceColor);
+        }
+        _ => {
+            att.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        }
+    }
+    att.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
 }
 
 fn build_rop_pipeline(
@@ -359,32 +489,28 @@ fn build_rop_pipeline(
     desc.setFragmentFunction(Some(&fs_fn));
     let c0 = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
     c0.setPixelFormat(MTLPixelFormat::RGBA8Unorm);
-    c0.setBlendingEnabled(true);
-    c0.setRgbBlendOperation(MTLBlendOperation::Add);
-    c0.setAlphaBlendOperation(MTLBlendOperation::Add);
-    match blend_idx {
-        1 => {
-            // Premultiplied Multiply on opaque backdrop: src * dst + dst * (1 - src.a)
-            c0.setSourceRGBBlendFactor(MTLBlendFactor::DestinationColor);
-            c0.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-        }
-        2 => {
-            // Premultiplied Screen: src + dst * (1 - src)
-            c0.setSourceRGBBlendFactor(MTLBlendFactor::One);
-            c0.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceColor);
-        }
-        _ => {
-            // Premultiplied SrcOver: src + dst * (1 - src.a)
-            c0.setSourceRGBBlendFactor(MTLBlendFactor::One);
-            c0.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-        }
-    }
-    c0.setSourceAlphaBlendFactor(MTLBlendFactor::One);
-    c0.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    configure_blend(&c0, blend_idx);
 
     device
         .newRenderPipelineStateWithDescriptor_error(&desc)
         .map_err(|e| PdfError::Gpu(format!("Metal ROP PSO creation failed: {e:?}")))
+}
+
+fn build_root_clipped_pipeline(
+    device: &ProtocolObject<dyn MTLDevice>,
+    vs_fn: &ProtocolObject<dyn objc2_metal::MTLFunction>,
+    fs_fn: &ProtocolObject<dyn objc2_metal::MTLFunction>,
+    blend_idx: usize,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+    let desc = MTLRenderPipelineDescriptor::new();
+    desc.setVertexFunction(Some(vs_fn));
+    desc.setFragmentFunction(Some(fs_fn));
+    let c0 = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+    c0.setPixelFormat(MTLPixelFormat::RGBA16Float);
+    configure_blend(&c0, blend_idx);
+    device
+        .newRenderPipelineStateWithDescriptor_error(&desc)
+        .map_err(|e| PdfError::Gpu(format!("Metal root_clipped PSO creation failed: {e:?}")))
 }
 
 impl Apple7MetalRenderer {
@@ -401,23 +527,28 @@ impl Apple7MetalRenderer {
             .newLibraryWithSource_options_error(&src, None)
             .map_err(|e| PdfError::Gpu(format!("MSL compilation failed: {e:?}")))?;
 
-        let vs_name = NSString::from_str("slug_tbdr_vs");
-        let fs_name = NSString::from_str("slug_tbdr_fs");
-        let vs_fn = library
-            .newFunctionWithName(&vs_name)
-            .ok_or_else(|| PdfError::Gpu("missing slug_tbdr_vs in MSL library".to_string()))?;
-        let fs_fn = library
-            .newFunctionWithName(&fs_name)
-            .ok_or_else(|| PdfError::Gpu("missing slug_tbdr_fs in MSL library".to_string()))?;
+        let get_fn = |name: &str| {
+            library
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or_else(|| PdfError::Gpu(format!("missing {name} in MSL library")))
+        };
 
-        let desc = MTLRenderPipelineDescriptor::new();
-        desc.setVertexFunction(Some(&vs_fn));
-        desc.setFragmentFunction(Some(&fs_fn));
+        let vs_fn = get_fn("slug_tbdr_vs")?;
+        let tbdr_fs_fn = get_fn("slug_tbdr_fs")?;
+        let clip_fs_fn = get_fn("slug_clip_r8_fs")?;
+        let root_clipped_fs_fn = get_fn("slug_root_clipped_fs")?;
+        let group_mrt_fs_fn = get_fn("slug_group_mrt_fs")?;
+        let elem_split_fs_fn = get_fn("slug_elem_split_fs")?;
+        let resolve_cs_fn = get_fn("slug_resolve_cs")?;
+        let blit_vs_fn = get_fn("slug_blit_vs")?;
+        let blit_fs_fn = get_fn("slug_blit_fs")?;
 
-        // Single-pass 4-attachment on-chip TBDR layout (`<= 28.6 KiB / 32x32` tile):
-        // color[0] root: RGBA8Unorm, color[1..=3] grp1/grp2/masks: RGBA16Float (Memoryless!)
-        let ca = desc.colorAttachments();
+        // Tier 2: Single-pass 4-attachment on-chip TBDR layout (`<= 28.6 KiB / 32x32` tile)
+        let tbdr_desc = MTLRenderPipelineDescriptor::new();
+        tbdr_desc.setVertexFunction(Some(&vs_fn));
+        tbdr_desc.setFragmentFunction(Some(&tbdr_fs_fn));
         unsafe {
+            let ca = tbdr_desc.colorAttachments();
             ca.objectAtIndexedSubscript(0)
                 .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
             ca.objectAtIndexedSubscript(1)
@@ -427,11 +558,11 @@ impl Apple7MetalRenderer {
             ca.objectAtIndexedSubscript(3)
                 .setPixelFormat(MTLPixelFormat::RGBA16Float);
         }
-
         let pipeline_tbdr = device
-            .newRenderPipelineStateWithDescriptor_error(&desc)
-            .map_err(|e| PdfError::Gpu(format!("Metal pipeline creation failed: {e:?}")))?;
+            .newRenderPipelineStateWithDescriptor_error(&tbdr_desc)
+            .map_err(|e| PdfError::Gpu(format!("Metal TBDR PSO creation failed: {e:?}")))?;
 
+        // Tier 1: Specialized 1-attachment hardware-ROP PSOs
         let rop_pipelines = [
             [
                 build_rop_pipeline(&device, &library, &vs_fn, 1, 0)?,
@@ -450,13 +581,99 @@ impl Apple7MetalRenderer {
             ],
         ];
 
+        // Tier 3A: R8Unorm clip push/intersect PSO
+        let clip_desc = MTLRenderPipelineDescriptor::new();
+        clip_desc.setVertexFunction(Some(&vs_fn));
+        clip_desc.setFragmentFunction(Some(&clip_fs_fn));
+        unsafe {
+            clip_desc
+                .colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::R8Unorm);
+        }
+        let pipeline_clip_r8 = device
+            .newRenderPipelineStateWithDescriptor_error(&clip_desc)
+            .map_err(|e| PdfError::Gpu(format!("Metal clip_r8 PSO creation failed: {e:?}")))?;
+
+        // Tier 3B: Clipped RGBA16Float root ROP PSOs
+        let root_clipped_pipelines = [
+            build_root_clipped_pipeline(&device, &vs_fn, &root_clipped_fs_fn, 0)?,
+            build_root_clipped_pipeline(&device, &vs_fn, &root_clipped_fs_fn, 1)?,
+            build_root_clipped_pipeline(&device, &vs_fn, &root_clipped_fs_fn, 2)?,
+        ];
+
+        // Tier 3C: 2-MRT Normal group PSO (`RT0=RGBA16Float SrcOver`, `RT1=RG16Float One/OneMinusSrcColor`)
+        let mrt_desc = MTLRenderPipelineDescriptor::new();
+        mrt_desc.setVertexFunction(Some(&vs_fn));
+        mrt_desc.setFragmentFunction(Some(&group_mrt_fs_fn));
+        unsafe {
+            let ca = mrt_desc.colorAttachments();
+            let c0 = ca.objectAtIndexedSubscript(0);
+            c0.setPixelFormat(MTLPixelFormat::RGBA16Float);
+            configure_blend(&c0, 0);
+
+            let c1 = ca.objectAtIndexedSubscript(1);
+            c1.setPixelFormat(MTLPixelFormat::RG16Float);
+            c1.setBlendingEnabled(true);
+            c1.setRgbBlendOperation(MTLBlendOperation::Add);
+            c1.setAlphaBlendOperation(MTLBlendOperation::Add);
+            c1.setSourceRGBBlendFactor(MTLBlendFactor::One);
+            c1.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceColor);
+            c1.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            c1.setDestinationAlphaBlendFactor(MTLBlendFactor::Zero);
+        }
+        let pipeline_group_mrt = device
+            .newRenderPipelineStateWithDescriptor_error(&mrt_desc)
+            .map_err(|e| PdfError::Gpu(format!("Metal group_mrt PSO creation failed: {e:?}")))?;
+
+        // Tier 3D: 2-MRT split element PSO (`RT0=RGBA16Float`, `RT1=R16Float`, Replace)
+        let split_desc = MTLRenderPipelineDescriptor::new();
+        split_desc.setVertexFunction(Some(&vs_fn));
+        split_desc.setFragmentFunction(Some(&elem_split_fs_fn));
+        unsafe {
+            let ca = split_desc.colorAttachments();
+            ca.objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA16Float);
+            ca.objectAtIndexedSubscript(1)
+                .setPixelFormat(MTLPixelFormat::R16Float);
+        }
+        let pipeline_elem_split = device
+            .newRenderPipelineStateWithDescriptor_error(&split_desc)
+            .map_err(|e| PdfError::Gpu(format!("Metal elem_split PSO creation failed: {e:?}")))?;
+
+        // Tier 3E: Compute resolve PSO
+        let pipeline_resolve_cs = device
+            .newComputePipelineStateWithFunction_error(&resolve_cs_fn)
+            .map_err(|e| PdfError::Gpu(format!("Metal resolve compute PSO failed: {e:?}")))?;
+
+        // Tier 3F: Fullscreen blit RGBA16Float -> RGBA8Unorm PSO
+        let blit_desc = MTLRenderPipelineDescriptor::new();
+        blit_desc.setVertexFunction(Some(&blit_vs_fn));
+        blit_desc.setFragmentFunction(Some(&blit_fs_fn));
+        unsafe {
+            blit_desc
+                .colorAttachments()
+                .objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+        }
+        let pipeline_blit = device
+            .newRenderPipelineStateWithDescriptor_error(&blit_desc)
+            .map_err(|e| PdfError::Gpu(format!("Metal blit PSO creation failed: {e:?}")))?;
+
         let dummy_buf = device
             .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
-            .ok_or_else(|| {
-                PdfError::Gpu("failed to allocate 64-byte dummy MTLBuffer".to_string())
-            })?;
-        let dummy_rgba_tex = create_dummy_texture(&device, MTLPixelFormat::RGBA8Unorm)?;
-        let dummy_1bpp_tex = create_dummy_texture(&device, MTLPixelFormat::R8Uint)?;
+            .ok_or_else(|| PdfError::Gpu("failed to allocate 64-byte dummy MTLBuffer".into()))?;
+        let dummy_rgba_tex = create_dummy_texture(&device, MTLPixelFormat::RGBA8Unorm, &[0, 0, 0, 0])?;
+        let dummy_1bpp_tex = create_dummy_texture(&device, MTLPixelFormat::R8Uint, &[0])?;
+        let dummy_white_clip_tex = create_dummy_texture(&device, MTLPixelFormat::R8Unorm, &[255])?;
+        let dummy_smask_atlas_tex = create_smask_array_texture(&device, &PackedSoftMaskAtlas::empty())?;
+        let dummy_rgba16f_tex = create_private_2d(
+            &device,
+            MTLPixelFormat::RGBA16Float,
+            1,
+            1,
+            MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite,
+        )?;
 
         let mut scene_ring = Vec::with_capacity(METAL_RING_SLOTS);
         scene_ring.push(PreMappedBuffer::new(&device, 65_536)?);
@@ -470,9 +687,18 @@ impl Apple7MetalRenderer {
             queue,
             pipeline_tbdr,
             rop_pipelines,
+            pipeline_clip_r8,
+            root_clipped_pipelines,
+            pipeline_group_mrt,
+            pipeline_elem_split,
+            pipeline_resolve_cs,
+            pipeline_blit,
             dummy_buf,
             dummy_rgba_tex,
             dummy_1bpp_tex,
+            dummy_white_clip_tex,
+            dummy_smask_atlas_tex,
+            dummy_rgba16f_tex,
             pool: Mutex::new(MetalResourcePool {
                 scene_ring,
                 atlas_buf,
@@ -484,8 +710,7 @@ impl Apple7MetalRenderer {
         })
     }
 
-    /// Wrap a `16 KiB`-aligned `SharedMetalBufferView` into a zero-copy `MTLBuffer`
-    /// (`MTLResourceOptions::StorageModeShared`, zero CPU/GPU copy!).
+    /// Wrap a `16 KiB`-aligned `SharedMetalBufferView` into a zero-copy `MTLBuffer`.
     fn wrap_view_no_copy(
         &self,
         view: SharedMetalBufferView,
@@ -495,8 +720,6 @@ impl Apple7MetalRenderer {
         }
         let nn = NonNull::new(view.ptr as *mut c_void)
             .ok_or_else(|| PdfError::Gpu("null buffer pointer".to_string()))?;
-        // SAFETY: `view` is validated `16 KiB`-aligned & page-multiple; caller waits on
-        // `cmd_buf.waitUntilCompleted()` before releasing the backing `PageAlignedSlab`.
         unsafe {
             self.device
                 .newBufferWithBytesNoCopy_length_options_deallocator(
@@ -510,10 +733,6 @@ impl Apple7MetalRenderer {
     }
 
     /// Bind an `IOSurfaceRef`-backed `AppleJPEG` directly as a Metal texture with ZERO blit copies!
-    ///
-    /// Automatically selects `MTLPixelFormat::BGRA8Unorm` for `'BGRA'` IOSurfaces (the native
-    /// format produced by `pedefeitor_codec::decode_jpeg_to_iosurface`) and `RGBA8Unorm` otherwise,
-    /// avoiding R/B channel swaps on Apple Silicon Metal texture sampling.
     ///
     /// # Safety
     /// `iosurface` must be a valid `IOSurfaceRef` backing a 32-bpp `BGRA8` or `RGBA8` surface of `(width, height)`.
@@ -545,8 +764,7 @@ impl Apple7MetalRenderer {
             })
     }
 
-    /// Render a `TransducedPage` directly into a `16 KiB`-aligned `PageAlignedSlab<u8>`
-    /// (`RGBA8`, `width * height * 4` bytes) with zero staging copies on Apple Silicon UMA.
+    /// Render a `TransducedPage` directly into a `16 KiB`-aligned `PageAlignedSlab<u8>`.
     pub fn render_page_into_slab(
         &self,
         page: &TransducedPage,
@@ -558,9 +776,6 @@ impl Apple7MetalRenderer {
         Ok(plan)
     }
 
-    /// Render a `TransducedPage` and harvest hardware Metal GPU clock timestamps
-    /// (`(GPUEndTime - GPUStartTime) * 1e9`), optional `MTLCounterSampleBuffer` samples,
-    /// and optional `.gputrace` capture via `MTLCaptureManager` (`gpu_counters` or `PEDEFEITOR_MTL_CAPTURE=1`).
     #[profiling::function]
     pub fn render_page_into_slab_with_metrics(
         &self,
@@ -577,9 +792,8 @@ impl Apple7MetalRenderer {
         )
     }
 
-    /// Render a `TransducedPage` directly into caller-owned `RGBA8` pixel storage (`out_rgba`),
-    /// reusing persistent pre-mapped `MTLBuffer` ring slots, pooled render targets, and
-    /// `content_hash`-keyed GPU image textures inside an Objective-C `autoreleasepool`.
+    /// Render a `TransducedPage` into caller-owned `RGBA8` storage (`out_rgba`), automatically
+    /// switching to tiled-viewport stitching whenever the viewport exceeds `APPLE7_MAX_TEX_DIM`.
     #[profiling::function]
     pub fn render_page_into_bytes_with_metrics(
         &self,
@@ -588,12 +802,86 @@ impl Apple7MetalRenderer {
         out_rgba: &mut [u8],
         enable_gpu_counters: bool,
     ) -> Result<(Apple7RenderPlan, Apple7RenderMetrics)> {
+        let w = (page.viewport.viewport_size_px[0].round() as u32).max(1);
+        let h = (page.viewport.viewport_size_px[1].round() as u32).max(1);
+        if w > APPLE7_MAX_TEX_DIM || h > APPLE7_MAX_TEX_DIM {
+            return self.render_page_tiled_into_bytes(
+                page,
+                atlas,
+                out_rgba,
+                OVERSIZED_TILE_DIM,
+                enable_gpu_counters,
+            );
+        }
         let pending = self.submit_page_async(0, page, atlas, enable_gpu_counters)?;
         self.collect_page_async_into(pending, out_rgba)
     }
 
-    /// Encode and asynchronously commit a `TransducedPage` onto Metal ring slot `slot_idx`
-    /// (`0..4`) without blocking on GPU completion, enabling multi-page CPU/GPU pipelining.
+    /// Render a `TransducedPage` into `out_rgba` using explicit `max_tile_dim` viewport tiling
+    /// (supports arbitrarily large pages beyond `maxTextureDimension2D`).
+    pub fn render_page_tiled_into_bytes(
+        &self,
+        page: &TransducedPage,
+        atlas: &SlugAtlasSnapshot,
+        out_rgba: &mut [u8],
+        max_tile_dim: u32,
+        enable_gpu_counters: bool,
+    ) -> Result<(Apple7RenderPlan, Apple7RenderMetrics)> {
+        let full_w = (page.viewport.viewport_size_px[0].round() as usize).max(1);
+        let full_h = (page.viewport.viewport_size_px[1].round() as usize).max(1);
+        if out_rgba.len() < full_w * full_h * 4 {
+            return Err(PdfError::LimitExceeded("metal_output_slab_too_small"));
+        }
+        let tiles = compute_viewport_tiles(&page.viewport, max_tile_dim);
+        if tiles.len() == 1 && tiles[0].width as usize == full_w && tiles[0].height as usize == full_h {
+            let pending = self.submit_page_async(0, page, atlas, enable_gpu_counters)?;
+            return self.collect_page_async_into(pending, out_rgba);
+        }
+        let mut last_plan = Apple7RenderPlan::plan(page)?;
+        let mut agg = Apple7RenderMetrics::default();
+        let mut hw_total = 0u64;
+        let mut any_hw = false;
+        let prep = PreparedGpuScene::prepare(page, APPLE7_MAX_TEX_DIM);
+
+        for tile in tiles {
+            let pending = autoreleasepool(|_| {
+                self.submit_prepared_async_inner(
+                    0,
+                    page,
+                    &prep,
+                    &tile.viewport,
+                    atlas,
+                    enable_gpu_counters,
+                )
+            })?;
+            let (pl, m) = self.collect_page_async_view(pending, |pixels, tw, th, stride| {
+                let row_bytes = tw * 4;
+                for y in 0..th {
+                    let dst_y = (tile.y0 as usize) + y;
+                    let dst_off = (dst_y * full_w + (tile.x0 as usize)) * 4;
+                    let src_off = y * stride;
+                    out_rgba[dst_off..dst_off + row_bytes]
+                        .copy_from_slice(&pixels[src_off..src_off + row_bytes]);
+                }
+            })?;
+            last_plan = pl;
+            agg.gpu_encode_submit_ns += m.gpu_encode_submit_ns;
+            agg.coalesced_draw_calls += m.coalesced_draw_calls;
+            agg.rop_fast_path_instances += m.rop_fast_path_instances;
+            agg.programmable_blend_instances += m.programmable_blend_instances;
+            agg.offscreen_group_spills += m.offscreen_group_spills;
+            agg.gpu_slab_bytes_used = agg.gpu_slab_bytes_used.max(m.gpu_slab_bytes_used);
+            if let Some(hw) = m.gpu_hw_exec_ns {
+                hw_total += hw;
+                any_hw = true;
+            }
+        }
+        if any_hw {
+            agg.gpu_hw_exec_ns = Some(hw_total);
+        }
+        Ok((last_plan, agg))
+    }
+
     #[profiling::function]
     pub fn submit_page_async(
         &self,
@@ -603,17 +891,18 @@ impl Apple7MetalRenderer {
         enable_gpu_counters: bool,
     ) -> Result<PendingMetalPage> {
         autoreleasepool(|_| {
-            self.submit_page_async_inner(
+            let prep = PreparedGpuScene::prepare(page, APPLE7_MAX_TEX_DIM);
+            self.submit_prepared_async_inner(
                 slot_idx % METAL_RING_SLOTS,
                 page,
+                &prep,
+                &page.viewport,
                 atlas,
                 enable_gpu_counters,
             )
         })
     }
 
-    /// Wait for a previously submitted [`PendingMetalPage`] to complete on the Apple GPU, harvest
-    /// `GPUEndTime - GPUStartTime`, and copy `RGBA8` pixels into tightly-packed `out_rgba`.
     #[profiling::function]
     pub fn collect_page_async_into(
         &self,
@@ -638,10 +927,6 @@ impl Apple7MetalRenderer {
         })
     }
 
-    /// Wait for a previously submitted [`PendingMetalPage`] to complete on the Apple GPU and
-    /// invoke `visitor(rgba_bytes, width, height, row_stride_bytes)` directly over the unified-memory
-    /// linear `PageAlignedSlab` with **0 byte copies** (falling back to `getBytes` only if the
-    /// render target is non-linear).
     #[profiling::function]
     pub fn collect_page_async_view(
         &self,
@@ -670,9 +955,9 @@ impl Apple7MetalRenderer {
             } else {
                 let row_bytes = pending.w * 4;
                 let mut tmp = vec![0u8; row_bytes * pending.h];
-                let region = objc2_metal::MTLRegion {
-                    origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
-                    size: objc2_metal::MTLSize {
+                let region = MTLRegion {
+                    origin: MTLOrigin { x: 0, y: 0, z: 0 },
+                    size: MTLSize {
                         width: pending.w,
                         height: pending.h,
                         depth: 1,
@@ -694,7 +979,6 @@ impl Apple7MetalRenderer {
         Ok((pending.plan, pending.metrics))
     }
 
-    /// Synchronous zero-copy view render (submit on slot 0 + wait + direct unified-memory view).
     #[profiling::function]
     pub fn render_page_zero_copy_view(
         &self,
@@ -707,10 +991,12 @@ impl Apple7MetalRenderer {
         self.collect_page_async_view(pending, visitor)
     }
 
-    fn submit_page_async_inner(
+    fn submit_prepared_async_inner(
         &self,
         slot_idx: usize,
         page: &TransducedPage,
+        prep: &PreparedGpuScene<'_>,
+        vp: &ViewportUniforms,
         atlas: &SlugAtlasSnapshot,
         enable_gpu_counters: bool,
     ) -> Result<PendingMetalPage> {
@@ -723,11 +1009,11 @@ impl Apple7MetalRenderer {
             gpu_slab_bytes_used: views.instances.byte_len
                 + views.transforms.byte_len
                 + views.paints.byte_len
-                + views.shading_colors.byte_len,
+                + views.shading_colors.byte_len
+                + prep.aux_u32.backing_bytes_len(),
             ..Default::default()
         };
 
-        // Optional `.gputrace` single-page capture via `MTLCaptureManager` for Xcode Shader Profiler
         let capture_enabled = enable_gpu_counters
             || std::env::var("PEDEFEITOR_MTL_CAPTURE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -752,10 +1038,13 @@ impl Apple7MetalRenderer {
             }
         }
 
-        let w = (page.viewport.viewport_size_px[0].round() as usize).max(1);
-        let h = (page.viewport.viewport_size_px[1].round() as usize).max(1);
+        let w = (vp.viewport_size_px[0].round() as usize).max(1);
+        let h = (vp.viewport_size_px[1].round() as usize).max(1);
 
-        let use_rop = page_supports_rop_fast_path(page);
+        let use_rop = prep.reqs.can_use_rop_fast_path();
+        let use_full_state = !use_rop && prep.reqs.needs_full_state_pass();
+        let need_memless = !use_rop && !use_full_state;
+
         let mut pool = self
             .pool
             .lock()
@@ -765,7 +1054,7 @@ impl Apple7MetalRenderer {
                 .push(PreMappedBuffer::new(&self.device, 65_536)?);
         }
 
-        // 1. Pre-mapped persistent Slug atlas MTLBuffer (0 copies & 0 races with in-flight frames!)
+        // 1. Pre-mapped persistent Slug atlas MTLBuffer
         let atlas_slices: [&[u8]; 4] = [
             bytemuck::cast_slice(atlas.headers.as_slice()),
             bytemuck::cast_slice(atlas.bands.as_slice()),
@@ -775,12 +1064,10 @@ impl Apple7MetalRenderer {
         let fp = atlas_fingerprint(atlas_slices);
         if pool.atlas_key != Some(fp) {
             if let Some(ab) = Arc::get_mut(&mut pool.atlas_buf) {
-                pool.atlas_offsets = ab.pack4(&self.device, atlas_slices)?;
+                pool.atlas_offsets = ab.pack(&self.device, atlas_slices)?;
             } else {
-                // An earlier in-flight frame still references the previous atlas; allocate a fresh
-                // buffer so there is zero GPU data race!
                 let mut next = PreMappedBuffer::new(&self.device, 131_072)?;
-                pool.atlas_offsets = next.pack4(&self.device, atlas_slices)?;
+                pool.atlas_offsets = next.pack(&self.device, atlas_slices)?;
                 pool.atlas_buf = Arc::new(next);
             }
             pool.atlas_key = Some(fp);
@@ -789,82 +1076,42 @@ impl Apple7MetalRenderer {
         let atlas_mtl = atlas_keepalive.buf.clone();
         let atlas_offs = pool.atlas_offsets;
 
-        // 2. Scene buffers: pack <=2 MiB pages into pre-mapped ring slot (0 kernel pinning syscalls);
-        //    giant CAD pages (>2 MiB) wrap directly zero-copy to avoid multi-megabyte memcpy.
-        let scene_slices: [&[u8]; 4] = [
-            bytemuck::cast_slice(page.instances.as_slice()),
+        // 2. Scene + Aux buffers: pack <= 2 MiB pages into pre-mapped ring slot; wrap giant pages zero-copy.
+        let scene_slices: [&[u8]; 5] = [
+            bytemuck::cast_slice(prep.instances()),
             bytemuck::cast_slice(page.transforms.as_slice()),
-            bytemuck::cast_slice(page.paints.as_slice()),
+            bytemuck::cast_slice(prep.paints()),
             bytemuck::cast_slice(page.shading_colors.as_slice()),
+            bytemuck::cast_slice(prep.aux_u32.as_slice()),
         ];
         let total_scene_bytes: usize = scene_slices.iter().map(|s| s.len()).sum();
-        let (scene_bufs, scene_offs): ([MtlBuf; 4], [usize; 4]) =
+        let (scene_bufs, scene_offs): ([MtlBuf; 5], [usize; 5]) =
             if total_scene_bytes <= SCENE_RING_INLINE_LIMIT {
-                let offs = pool.scene_ring[slot_idx].pack4(&self.device, scene_slices)?;
+                let offs = pool.scene_ring[slot_idx].pack(&self.device, scene_slices)?;
                 let b = pool.scene_ring[slot_idx].buf.clone();
-                ([b.clone(), b.clone(), b.clone(), b], offs)
+                ([b.clone(), b.clone(), b.clone(), b.clone(), b], offs)
             } else {
+                let inst_view = view_from_page_aligned_slab(prep.instances_slab())?;
+                let paint_view = view_from_page_aligned_slab(prep.paints_slab())?;
+                let aux_view = view_from_page_aligned_slab(&prep.aux_u32)?;
                 (
                     [
-                        self.wrap_view_no_copy(views.instances)?,
+                        self.wrap_view_no_copy(inst_view)?,
                         self.wrap_view_no_copy(views.transforms)?,
-                        self.wrap_view_no_copy(views.paints)?,
+                        self.wrap_view_no_copy(paint_view)?,
                         self.wrap_view_no_copy(views.shading_colors)?,
+                        self.wrap_view_no_copy(aux_view)?,
                     ],
-                    [0; 4],
+                    [0; 5],
                 )
             };
 
-        // 3. Pooled root RGBA8Unorm + optional Memoryless RGBA16Float render targets
-        pool.rt_ring[slot_idx].ensure(&self.device, w, h, !use_rop)?;
-        let root_tex = pool.rt_ring[slot_idx].root_tex.as_ref().unwrap().clone();
-        let root_buf = pool.rt_ring[slot_idx].root_buf.clone();
-        let row_stride = pool.rt_ring[slot_idx].row_stride;
-        let memless_keepalive = if !use_rop {
-            pool.rt_ring[slot_idx].memless.clone()
-        } else {
-            None
-        };
-        let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
-        let cas = rpd.colorAttachments();
-        unsafe {
-            let c0 = cas.objectAtIndexedSubscript(0);
-            c0.setTexture(Some(&root_tex));
-            c0.setLoadAction(MTLLoadAction::Clear);
-            c0.setStoreAction(MTLStoreAction::Store);
-            let bg = page.viewport.bg_rgba8.to_le_bytes();
-            c0.setClearColor(objc2_metal::MTLClearColor {
-                red: bg[0] as f64 / 255.0,
-                green: bg[1] as f64 / 255.0,
-                blue: bg[2] as f64 / 255.0,
-                alpha: bg[3] as f64 / 255.0,
-            });
-            if let Some([ref g1, ref g2, ref mk]) = memless_keepalive {
-                for (slot, tex, clear_a) in [
-                    (1usize, g1, 0.0f64),
-                    (2usize, g2, 0.0f64),
-                    (3usize, mk, 1.0f64),
-                ] {
-                    let ca = cas.objectAtIndexedSubscript(slot);
-                    ca.setTexture(Some(tex));
-                    ca.setLoadAction(MTLLoadAction::Clear);
-                    ca.setStoreAction(MTLStoreAction::DontCare);
-                    ca.setClearColor(objc2_metal::MTLClearColor {
-                        red: clear_a,
-                        green: clear_a,
-                        blue: clear_a,
-                        alpha: clear_a,
-                    });
-                }
-            }
-        }
-
-        // 4. Content-hash-cached GPU image textures (eliminates redundant 12MP uploads across pages!)
-        let mut gpu_rgba_textures: Vec<Option<Retained<ProtocolObject<dyn MTLTexture>>>> =
-            Vec::with_capacity(page.images.len());
-        let mut gpu_1bpp_textures: Vec<Option<Retained<ProtocolObject<dyn MTLTexture>>>> =
-            Vec::with_capacity(page.images.len());
-        for img in &page.images {
+        // 3. Content-hash-cached GPU image textures (page images + periodic tiling tiles)
+        let mut gpu_rgba_textures: Vec<Option<MtlTex>> =
+            Vec::with_capacity(prep.total_image_count());
+        let mut gpu_1bpp_textures: Vec<Option<MtlTex>> =
+            Vec::with_capacity(prep.total_image_count());
+        for img in prep.all_images() {
             let key = match img {
                 TransducedImage::Rgba8 { width, height, .. } => {
                     (img.content_hash(), *width, *height, 0u8)
@@ -899,44 +1146,106 @@ impl Apple7MetalRenderer {
                 gpu_1bpp_textures.push(None);
             }
         }
-        drop(pool);
+
+        // 4. Soft-mask 2D array texture (dummy 1x1x1 white when empty)
+        let mut extra_keepalive: Vec<MtlTex> = Vec::new();
+        let smask_tex = if prep.smask_atlas.records.is_empty() {
+            self.dummy_smask_atlas_tex.clone()
+        } else {
+            let t = create_smask_array_texture(&self.device, &prep.smask_atlas)?;
+            extra_keepalive.push(t.clone());
+            t
+        };
+
+        // 5. Ensure pooled render targets
+        pool.rt_ring[slot_idx].ensure(&self.device, w, h, need_memless, use_full_state)?;
+        let root_tex = pool.rt_ring[slot_idx].root_tex.as_ref().unwrap().clone();
+        let root_buf = pool.rt_ring[slot_idx].root_buf.clone();
+        let row_stride = pool.rt_ring[slot_idx].row_stride;
+        let memless_keepalive = if need_memless {
+            pool.rt_ring[slot_idx].memless.clone()
+        } else {
+            None
+        };
 
         let cmd_buf = self
             .queue
             .commandBuffer()
             .ok_or_else(|| PdfError::Gpu("failed to create MTLCommandBuffer".to_string()))?;
         cmd_buf.enqueue();
-        let enc = cmd_buf
-            .renderCommandEncoderWithDescriptor(&rpd)
-            .ok_or_else(|| PdfError::Gpu("failed to create MTLRenderCommandEncoder".to_string()))?;
 
-        let vp_bytes = bytemuck::bytes_of(&page.viewport);
+        if use_full_state {
+            // Tier 3: Exact Full-State ISO 32000-1 Multi-Pass Metal!
+            let fs_targets = pool.rt_ring[slot_idx].full_state.as_mut().unwrap();
+            self.encode_full_state_metal(
+                &cmd_buf,
+                fs_targets,
+                &root_tex,
+                page,
+                prep,
+                vp,
+                &scene_bufs,
+                &scene_offs,
+                &atlas_mtl,
+                &atlas_offs,
+                &gpu_rgba_textures,
+                &gpu_1bpp_textures,
+                &smask_tex,
+                &mut metrics,
+            )?;
+            drop(pool);
+        } else {
+            drop(pool);
+            // Tier 1 (Hardware ROP) or Tier 2 (28.6 KiB Single-Pass Apple7 TBDR)
+            let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+            let cas = rpd.colorAttachments();
+            unsafe {
+                let c0 = cas.objectAtIndexedSubscript(0);
+                c0.setTexture(Some(&root_tex));
+                c0.setLoadAction(MTLLoadAction::Clear);
+                c0.setStoreAction(MTLStoreAction::Store);
+                let bg = vp.bg_rgba8.to_le_bytes();
+                c0.setClearColor(objc2_metal::MTLClearColor {
+                    red: bg[0] as f64 / 255.0,
+                    green: bg[1] as f64 / 255.0,
+                    blue: bg[2] as f64 / 255.0,
+                    alpha: bg[3] as f64 / 255.0,
+                });
+                if let Some([ref g1, ref g2, ref mk]) = memless_keepalive {
+                    for (slot, tex, clear_a) in [
+                        (1usize, g1, 0.0f64),
+                        (2usize, g2, 0.0f64),
+                        (3usize, mk, 1.0f64),
+                    ] {
+                        let ca = cas.objectAtIndexedSubscript(slot);
+                        ca.setTexture(Some(tex));
+                        ca.setLoadAction(MTLLoadAction::Clear);
+                        ca.setStoreAction(MTLStoreAction::DontCare);
+                        ca.setClearColor(objc2_metal::MTLClearColor {
+                            red: clear_a,
+                            green: clear_a,
+                            blue: clear_a,
+                            alpha: clear_a,
+                        });
+                    }
+                }
+            }
 
-        unsafe {
-            enc.setVertexBytes_length_atIndex(
-                NonNull::new_unchecked(vp_bytes.as_ptr() as *mut c_void),
-                vp_bytes.len(),
-                0,
+            let enc = cmd_buf
+                .renderCommandEncoderWithDescriptor(&rpd)
+                .ok_or_else(|| PdfError::Gpu("failed to create MTLRenderCommandEncoder".into()))?;
+            self.bind_common_scene_state(
+                &enc,
+                vp,
+                &prep.aux_header,
+                &scene_bufs,
+                &scene_offs,
+                &atlas_mtl,
+                &atlas_offs,
+                &smask_tex,
             );
-            enc.setVertexBuffer_offset_atIndex(Some(&scene_bufs[0]), scene_offs[0], 1);
 
-            enc.setFragmentBytes_length_atIndex(
-                NonNull::new_unchecked(vp_bytes.as_ptr() as *mut c_void),
-                vp_bytes.len(),
-                0,
-            );
-            enc.setFragmentBuffer_offset_atIndex(Some(&scene_bufs[0]), scene_offs[0], 1);
-            enc.setFragmentBuffer_offset_atIndex(Some(&scene_bufs[1]), scene_offs[1], 2);
-            enc.setFragmentBuffer_offset_atIndex(Some(&atlas_mtl), atlas_offs[0], 3);
-            enc.setFragmentBuffer_offset_atIndex(Some(&atlas_mtl), atlas_offs[1], 4);
-            enc.setFragmentBuffer_offset_atIndex(Some(&atlas_mtl), atlas_offs[2], 5);
-            enc.setFragmentBuffer_offset_atIndex(Some(&atlas_mtl), atlas_offs[3], 6);
-            enc.setFragmentBuffer_offset_atIndex(Some(&scene_bufs[2]), scene_offs[2], 8);
-            enc.setFragmentBuffer_offset_atIndex(Some(&scene_bufs[3]), scene_offs[3], 9);
-            enc.setFragmentTexture_atIndex(Some(&self.dummy_rgba_tex), 0);
-            enc.setFragmentTexture_atIndex(Some(&self.dummy_1bpp_tex), 1);
-
-            let insts = page.instances.as_slice();
+            let insts = prep.instances();
             if use_rop {
                 metrics.rop_fast_path_instances = insts.len() as u32;
             } else {
@@ -963,8 +1272,7 @@ impl Apple7MetalRenderer {
                             break;
                         }
                     }
-                    if inst.kind() == Some(PrimKind::ImageQuad) {
-                        let img_id = inst.payload_a as usize;
+                    if let Some(img_id) = inst_texture_id(inst) {
                         if let Some(cur) = active_img
                             && cur != img_id
                         {
@@ -980,31 +1288,35 @@ impl Apple7MetalRenderer {
                     cur_pso = Some((mode0, blend0));
                 }
                 if let Some(img_id) = active_img {
-                    if let Some(Some(t)) = gpu_rgba_textures.get(img_id) {
-                        enc.setFragmentTexture_atIndex(Some(t), 0);
-                    }
-                    if let Some(Some(t)) = gpu_1bpp_textures.get(img_id) {
-                        enc.setFragmentTexture_atIndex(Some(t), 1);
+                    unsafe {
+                        if let Some(Some(t)) = gpu_rgba_textures.get(img_id) {
+                            enc.setFragmentTexture_atIndex(Some(t), 0);
+                        }
+                        if let Some(Some(t)) = gpu_1bpp_textures.get(img_id) {
+                            enc.setFragmentTexture_atIndex(Some(t), 1);
+                        }
                     }
                 }
                 let base_inst = run_start as u32;
-                enc.setVertexBytes_length_atIndex(
-                    NonNull::new_unchecked((&base_inst as *const u32) as *mut c_void),
-                    4,
-                    7,
-                );
-                enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                    MTLPrimitiveType::TriangleStrip,
-                    0,
-                    4,
-                    run_end - run_start,
-                );
+                unsafe {
+                    enc.setVertexBytes_length_atIndex(
+                        NonNull::new_unchecked((&base_inst as *const u32) as *mut c_void),
+                        4,
+                        7,
+                    );
+                    enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                        MTLPrimitiveType::TriangleStrip,
+                        0,
+                        4,
+                        run_end - run_start,
+                    );
+                }
                 metrics.coalesced_draw_calls += 1;
                 run_start = run_end;
             }
+            enc.endEncoding();
         }
 
-        enc.endEncoding();
         cmd_buf.commit();
         metrics.gpu_encode_submit_ns = t_enc.elapsed().as_nanos() as u64;
 
@@ -1021,7 +1333,743 @@ impl Apple7MetalRenderer {
             _atlas_keepalive: atlas_keepalive,
             _scene_keepalive: scene_bufs,
             _memless_keepalive: memless_keepalive,
+            _extra_keepalive: extra_keepalive,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_common_scene_state(
+        &self,
+        enc: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        vp: &ViewportUniforms,
+        aux_hdr: &GpuAuxHeader,
+        scene_bufs: &[MtlBuf; 5],
+        scene_offs: &[usize; 5],
+        atlas_mtl: &MtlBuf,
+        atlas_offs: &[usize; 4],
+        smask_tex: &MtlTex,
+    ) {
+        let vp_bytes = bytemuck::bytes_of(vp);
+        let aux_bytes = bytemuck::bytes_of(aux_hdr);
+        unsafe {
+            enc.setVertexBytes_length_atIndex(
+                NonNull::new_unchecked(vp_bytes.as_ptr() as *mut c_void),
+                vp_bytes.len(),
+                0,
+            );
+            enc.setVertexBuffer_offset_atIndex(Some(&scene_bufs[0]), scene_offs[0], 1);
+
+            enc.setFragmentBytes_length_atIndex(
+                NonNull::new_unchecked(vp_bytes.as_ptr() as *mut c_void),
+                vp_bytes.len(),
+                0,
+            );
+            enc.setFragmentBuffer_offset_atIndex(Some(&scene_bufs[0]), scene_offs[0], 1);
+            enc.setFragmentBuffer_offset_atIndex(Some(&scene_bufs[1]), scene_offs[1], 2);
+            enc.setFragmentBuffer_offset_atIndex(Some(atlas_mtl), atlas_offs[0], 3);
+            enc.setFragmentBuffer_offset_atIndex(Some(atlas_mtl), atlas_offs[1], 4);
+            enc.setFragmentBuffer_offset_atIndex(Some(atlas_mtl), atlas_offs[2], 5);
+            enc.setFragmentBuffer_offset_atIndex(Some(atlas_mtl), atlas_offs[3], 6);
+            enc.setFragmentBuffer_offset_atIndex(Some(&scene_bufs[2]), scene_offs[2], 8);
+            enc.setFragmentBuffer_offset_atIndex(Some(&scene_bufs[3]), scene_offs[3], 9);
+            enc.setFragmentBuffer_offset_atIndex(Some(&scene_bufs[4]), scene_offs[4], 10);
+            enc.setFragmentBytes_length_atIndex(
+                NonNull::new_unchecked(aux_bytes.as_ptr() as *mut c_void),
+                aux_bytes.len(),
+                11,
+            );
+            enc.setFragmentTexture_atIndex(Some(&self.dummy_rgba_tex), 0);
+            enc.setFragmentTexture_atIndex(Some(&self.dummy_1bpp_tex), 1);
+            enc.setFragmentTexture_atIndex(Some(smask_tex), 2);
+        }
+    }
+
+    /// Tier 3: Exact Full-State ISO 32000-1 Metal Multi-Pass Renderer.
+    #[allow(clippy::too_many_arguments)]
+    fn encode_full_state_metal(
+        &self,
+        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+        fs: &mut FullStateTargets,
+        root_tex: &MtlTex,
+        page: &TransducedPage,
+        prep: &PreparedGpuScene<'_>,
+        vp: &ViewportUniforms,
+        scene_bufs: &[MtlBuf; 5],
+        scene_offs: &[usize; 5],
+        atlas_mtl: &MtlBuf,
+        atlas_offs: &[usize; 4],
+        gpu_rgba_textures: &[Option<MtlTex>],
+        gpu_1bpp_textures: &[Option<MtlTex>],
+        smask_tex: &MtlTex,
+        metrics: &mut Apple7RenderMetrics,
+    ) -> Result<()> {
+        let w = fs.w;
+        let h = fs.h;
+        let bg = vp.bg_rgba8.to_le_bytes();
+        let bg_opaque = bg[3] == 255;
+
+        // Clear `fs.root_rw` (`RGBA16Float`) to `vp.bg_rgba8`
+        {
+            let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+            unsafe {
+                let c0 = rpd.colorAttachments().objectAtIndexedSubscript(0);
+                c0.setTexture(Some(&fs.root_rw));
+                c0.setLoadAction(MTLLoadAction::Clear);
+                c0.setStoreAction(MTLStoreAction::Store);
+                c0.setClearColor(objc2_metal::MTLClearColor {
+                    red: bg[0] as f64 / 255.0,
+                    green: bg[1] as f64 / 255.0,
+                    blue: bg[2] as f64 / 255.0,
+                    alpha: bg[3] as f64 / 255.0,
+                });
+            }
+            let enc = cmd_buf
+                .renderCommandEncoderWithDescriptor(&rpd)
+                .ok_or_else(|| PdfError::Gpu("clear root_rw encoder failed".into()))?;
+            enc.endEncoding();
+        }
+
+        #[derive(Copy, Clone)]
+        struct GroupState {
+            slot: usize, // 1-based index into `fs.groups`
+            isolated: bool,
+            knockout: bool,
+        }
+
+        let mut clip_depth: usize = 0;
+        let mut group_stack: Vec<GroupState> = Vec::new();
+        let insts = prep.instances();
+        let mut i = 0usize;
+
+        while i < insts.len() {
+            let inst = insts[i];
+            let Some(kind) = inst.kind() else {
+                i += 1;
+                continue;
+            };
+
+            match kind {
+                PrimKind::ClipPush => {
+                    metrics.draw_break_reasons.clip_mask_push += 1;
+                    let is_intersect = (inst.flags() & prim_flags::CLIP_INTERSECT) != 0;
+                    if is_intersect && clip_depth > 0 {
+                        let top = clip_depth - 1;
+                        let parent_tex = fs.clip_stack[top].clone();
+                        let dst_tex = fs.clip_scratch.clone();
+                        self.encode_clip_pass(
+                            cmd_buf,
+                            &dst_tex,
+                            &parent_tex,
+                            i as u32,
+                            vp,
+                            &prep.aux_header,
+                            scene_bufs,
+                            scene_offs,
+                            atlas_mtl,
+                            atlas_offs,
+                            smask_tex,
+                        )?;
+                        std::mem::swap(&mut fs.clip_stack[top], &mut fs.clip_scratch);
+                    } else {
+                        fs.ensure_clip_level(&self.device, clip_depth)?;
+                        let parent_tex = if clip_depth == 0 {
+                            self.dummy_white_clip_tex.clone()
+                        } else {
+                            fs.clip_stack[clip_depth - 1].clone()
+                        };
+                        let dst_tex = fs.clip_stack[clip_depth].clone();
+                        self.encode_clip_pass(
+                            cmd_buf,
+                            &dst_tex,
+                            &parent_tex,
+                            i as u32,
+                            vp,
+                            &prep.aux_header,
+                            scene_bufs,
+                            scene_offs,
+                            atlas_mtl,
+                            atlas_offs,
+                            smask_tex,
+                        )?;
+                        clip_depth += 1;
+                    }
+                    metrics.coalesced_draw_calls += 1;
+                    i += 1;
+                }
+                PrimKind::ClipPop => {
+                    clip_depth = clip_depth.saturating_sub(1);
+                    i += 1;
+                }
+                PrimKind::GroupPush => {
+                    metrics.draw_break_reasons.group_push += 1;
+                    metrics.offscreen_group_spills += 1;
+                    let slot = group_stack.len() + 1;
+                    fs.ensure_group_level(&self.device, slot)?;
+                    let isolated = (inst.flags() & prim_flags::ISOLATED_GROUP) != 0;
+                    let knockout = (inst.flags() & prim_flags::KNOCKOUT_GROUP) != 0;
+                    let gidx = slot - 1;
+
+                    // Clear `fg_ag` to (0, 0), and clear `col` & `init` to 0 when isolated
+                    {
+                        let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+                        unsafe {
+                            let cas = rpd.colorAttachments();
+                            let c0 = cas.objectAtIndexedSubscript(0);
+                            c0.setTexture(Some(&fs.groups[gidx].fg_ag));
+                            c0.setLoadAction(MTLLoadAction::Clear);
+                            c0.setStoreAction(MTLStoreAction::Store);
+                            c0.setClearColor(objc2_metal::MTLClearColor {
+                                red: 0.0,
+                                green: 0.0,
+                                blue: 0.0,
+                                alpha: 0.0,
+                            });
+                            if isolated {
+                                let c1 = cas.objectAtIndexedSubscript(1);
+                                c1.setTexture(Some(&fs.groups[gidx].col));
+                                c1.setLoadAction(MTLLoadAction::Clear);
+                                c1.setStoreAction(MTLStoreAction::Store);
+                                c1.setClearColor(objc2_metal::MTLClearColor {
+                                    red: 0.0,
+                                    green: 0.0,
+                                    blue: 0.0,
+                                    alpha: 0.0,
+                                });
+                                let c2 = cas.objectAtIndexedSubscript(2);
+                                c2.setTexture(Some(&fs.groups[gidx].init));
+                                c2.setLoadAction(MTLLoadAction::Clear);
+                                c2.setStoreAction(MTLStoreAction::Store);
+                                c2.setClearColor(objc2_metal::MTLClearColor {
+                                    red: 0.0,
+                                    green: 0.0,
+                                    blue: 0.0,
+                                    alpha: 0.0,
+                                });
+                            }
+                        }
+                        let enc = cmd_buf
+                            .renderCommandEncoderWithDescriptor(&rpd)
+                            .ok_or_else(|| PdfError::Gpu("clear group encoder failed".into()))?;
+                        enc.endEncoding();
+                    }
+
+                    if !isolated {
+                        // ISO 32000-1 §11.4.6: non-isolated group inside knockout parent inherits
+                        // parent's INITIAL backdrop `(C_0, α_0)`!
+                        let src_backdrop: MtlTex = match group_stack.last() {
+                            None => fs.root_rw.clone(),
+                            Some(parent) if parent.knockout => fs.groups[parent.slot - 1].init.clone(),
+                            Some(parent) => fs.groups[parent.slot - 1].col.clone(),
+                        };
+                        let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w as u32, h as u32);
+                        let copy_box = if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                            bbox
+                        } else {
+                            [0, 0, w as u32, h as u32]
+                        };
+                        blit_copy_subrect(cmd_buf, &src_backdrop, &fs.groups[gidx].col, copy_box)?;
+                        blit_copy_subrect(cmd_buf, &src_backdrop, &fs.groups[gidx].init, copy_box)?;
+                    }
+
+                    group_stack.push(GroupState {
+                        slot,
+                        isolated,
+                        knockout,
+                    });
+                    i += 1;
+                }
+                PrimKind::GroupPop => {
+                    if let Some(child) = group_stack.pop() {
+                        let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w as u32, h as u32);
+                        if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                            let cidx = child.slot - 1;
+                            let parent_opt = group_stack.last().copied();
+                            let opacity = f16::from_bits(inst.aux_f16[1]).to_f32().clamp(0.0, 1.0);
+                            let smask_p1 = inst.smask_idx_plus1() as u32;
+                            let clip_tex = if clip_depth == 0 {
+                                self.dummy_white_clip_tex.clone()
+                            } else {
+                                fs.clip_stack[clip_depth - 1].clone()
+                            };
+
+                            let mut rp_flags = 0u32;
+                            if child.isolated {
+                                rp_flags |= 1 << 0;
+                            }
+                            if parent_opt.is_some_and(|p| p.knockout) {
+                                rp_flags |= 1 << 1;
+                            }
+                            if clip_depth > 0 {
+                                rp_flags |= 1 << 2;
+                            }
+                            if smask_p1 > 0 {
+                                rp_flags |= 1 << 3;
+                            }
+
+                            let (op_mode, dst_col_tex, dst_fg_tex, dst_init_tex) = match parent_opt {
+                                None => (
+                                    2u32,
+                                    fs.root_rw.clone(),
+                                    self.dummy_rgba16f_tex.clone(),
+                                    self.dummy_rgba16f_tex.clone(),
+                                ),
+                                Some(p) => {
+                                    let pidx = p.slot - 1;
+                                    (
+                                        3u32,
+                                        fs.groups[pidx].col.clone(),
+                                        fs.groups[pidx].fg_ag.clone(),
+                                        fs.groups[pidx].init.clone(),
+                                    )
+                                }
+                            };
+
+                            blit_copy_subrect(cmd_buf, &dst_col_tex, &fs.dst_col_copy, bbox)?;
+                            if parent_opt.is_some() {
+                                blit_copy_subrect(cmd_buf, &dst_fg_tex, &fs.dst_fg_copy, bbox)?;
+                            }
+
+                            let rp = ResolveParams {
+                                bbox_px: bbox,
+                                op_mode,
+                                blend_mode: inst.blend_mode() as u32,
+                                flags: rp_flags,
+                                smask_p1,
+                                opacity,
+                                zoom_x: vp.zoom_pan[0],
+                                zoom_y: vp.zoom_pan[1],
+                                pan_x: vp.zoom_pan[2],
+                                pan_y: vp.zoom_pan[3],
+                                _pad: [0; 3],
+                            };
+                            self.dispatch_resolve_cs(
+                                cmd_buf,
+                                &rp,
+                                &scene_bufs[4],
+                                scene_offs[4],
+                                &prep.aux_header,
+                                &fs.dst_col_copy,
+                                if parent_opt.is_some() {
+                                    &fs.dst_fg_copy
+                                } else {
+                                    &self.dummy_rgba16f_tex
+                                },
+                                &dst_init_tex,
+                                &fs.groups[cidx].col,
+                                &fs.groups[cidx].fg_ag,
+                                &fs.groups[cidx].init,
+                                &clip_tex,
+                                smask_tex,
+                                &dst_col_tex,
+                                &dst_fg_tex,
+                            )?;
+                        }
+                    }
+                    i += 1;
+                }
+                _ => {
+                    let cur_grp = group_stack.last().copied();
+                    let blend = inst.blend_mode();
+                    let clip_tex = if clip_depth == 0 {
+                        self.dummy_white_clip_tex.clone()
+                    } else {
+                        fs.clip_stack[clip_depth - 1].clone()
+                    };
+
+                    // Can we coalesce a contiguous hardware-blended run?
+                    let can_hw_root = cur_grp.is_none()
+                        && (blend == PdfBlendMode::Normal
+                            || blend == PdfBlendMode::Screen
+                            || (blend == PdfBlendMode::Multiply && bg_opaque));
+                    let can_hw_group = cur_grp.is_some_and(|g| !g.knockout)
+                        && blend == PdfBlendMode::Normal;
+
+                    if can_hw_root || can_hw_group {
+                        let run_start = i;
+                        let mut active_img: Option<usize> = None;
+                        let mut run_end = i;
+                        while run_end < insts.len() {
+                            let c = insts[run_end];
+                            let Some(ck) = c.kind() else {
+                                break;
+                            };
+                            if matches!(
+                                ck,
+                                PrimKind::ClipPush
+                                    | PrimKind::ClipPop
+                                    | PrimKind::GroupPush
+                                    | PrimKind::GroupPop
+                            ) {
+                                break;
+                            }
+                            if c.blend_mode() != blend {
+                                break;
+                            }
+                            if let Some(img_id) = inst_texture_id(c) {
+                                if let Some(prev) = active_img
+                                    && prev != img_id
+                                {
+                                    break;
+                                }
+                                active_img = Some(img_id);
+                            }
+                            run_end += 1;
+                        }
+
+                        let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+                        unsafe {
+                            let cas = rpd.colorAttachments();
+                            if let Some(g) = cur_grp {
+                                let gidx = g.slot - 1;
+                                let c0 = cas.objectAtIndexedSubscript(0);
+                                c0.setTexture(Some(&fs.groups[gidx].col));
+                                c0.setLoadAction(MTLLoadAction::Load);
+                                c0.setStoreAction(MTLStoreAction::Store);
+                                let c1 = cas.objectAtIndexedSubscript(1);
+                                c1.setTexture(Some(&fs.groups[gidx].fg_ag));
+                                c1.setLoadAction(MTLLoadAction::Load);
+                                c1.setStoreAction(MTLStoreAction::Store);
+                            } else {
+                                let c0 = cas.objectAtIndexedSubscript(0);
+                                c0.setTexture(Some(&fs.root_rw));
+                                c0.setLoadAction(MTLLoadAction::Load);
+                                c0.setStoreAction(MTLStoreAction::Store);
+                            }
+                        }
+
+                        let enc = cmd_buf
+                            .renderCommandEncoderWithDescriptor(&rpd)
+                            .ok_or_else(|| PdfError::Gpu("tier3 hw run encoder failed".into()))?;
+                        if can_hw_group {
+                            enc.setRenderPipelineState(&self.pipeline_group_mrt);
+                        } else {
+                            enc.setRenderPipelineState(
+                                &self.root_clipped_pipelines[blend_to_rop_idx(blend)],
+                            );
+                        }
+                        self.bind_common_scene_state(
+                            &enc,
+                            vp,
+                            &prep.aux_header,
+                            scene_bufs,
+                            scene_offs,
+                            atlas_mtl,
+                            atlas_offs,
+                            smask_tex,
+                        );
+                        unsafe {
+                            enc.setFragmentTexture_atIndex(Some(&clip_tex), 3);
+                            if let Some(img_id) = active_img {
+                                if let Some(Some(t)) = gpu_rgba_textures.get(img_id) {
+                                    enc.setFragmentTexture_atIndex(Some(t), 0);
+                                }
+                                if let Some(Some(t)) = gpu_1bpp_textures.get(img_id) {
+                                    enc.setFragmentTexture_atIndex(Some(t), 1);
+                                }
+                            }
+                            let base_inst = run_start as u32;
+                            enc.setVertexBytes_length_atIndex(
+                                NonNull::new_unchecked((&base_inst as *const u32) as *mut c_void),
+                                4,
+                                7,
+                            );
+                            enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                                MTLPrimitiveType::TriangleStrip,
+                                0,
+                                4,
+                                run_end - run_start,
+                            );
+                        }
+                        enc.endEncoding();
+                        metrics.coalesced_draw_calls += 1;
+                        metrics.rop_fast_path_instances += (run_end - run_start) as u32;
+                        i = run_end;
+                    } else {
+                        // Exact 2-MRT split element raster + scissored compute resolve!
+                        let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w as u32, h as u32);
+                        if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                            let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+                            unsafe {
+                                let cas = rpd.colorAttachments();
+                                let c0 = cas.objectAtIndexedSubscript(0);
+                                c0.setTexture(Some(&fs.src_col));
+                                c0.setLoadAction(MTLLoadAction::Clear);
+                                c0.setStoreAction(MTLStoreAction::Store);
+                                c0.setClearColor(objc2_metal::MTLClearColor {
+                                    red: 0.0,
+                                    green: 0.0,
+                                    blue: 0.0,
+                                    alpha: 0.0,
+                                });
+                                let c1 = cas.objectAtIndexedSubscript(1);
+                                c1.setTexture(Some(&fs.src_shape));
+                                c1.setLoadAction(MTLLoadAction::Clear);
+                                c1.setStoreAction(MTLStoreAction::Store);
+                                c1.setClearColor(objc2_metal::MTLClearColor {
+                                    red: 0.0,
+                                    green: 0.0,
+                                    blue: 0.0,
+                                    alpha: 0.0,
+                                });
+                            }
+                            let enc = cmd_buf
+                                .renderCommandEncoderWithDescriptor(&rpd)
+                                .ok_or_else(|| {
+                                    PdfError::Gpu("tier3 elem split encoder failed".into())
+                                })?;
+                            enc.setScissorRect(MTLScissorRect {
+                                x: bbox[0] as usize,
+                                y: bbox[1] as usize,
+                                width: (bbox[2] - bbox[0]) as usize,
+                                height: (bbox[3] - bbox[1]) as usize,
+                            });
+                            enc.setRenderPipelineState(&self.pipeline_elem_split);
+                            self.bind_common_scene_state(
+                                &enc,
+                                vp,
+                                &prep.aux_header,
+                                scene_bufs,
+                                scene_offs,
+                                atlas_mtl,
+                                atlas_offs,
+                                smask_tex,
+                            );
+                            unsafe {
+                                enc.setFragmentTexture_atIndex(Some(&clip_tex), 3);
+                                if let Some(img_id) = inst_texture_id(inst) {
+                                    if let Some(Some(t)) = gpu_rgba_textures.get(img_id) {
+                                        enc.setFragmentTexture_atIndex(Some(t), 0);
+                                    }
+                                    if let Some(Some(t)) = gpu_1bpp_textures.get(img_id) {
+                                        enc.setFragmentTexture_atIndex(Some(t), 1);
+                                    }
+                                }
+                                let base_inst = i as u32;
+                                enc.setVertexBytes_length_atIndex(
+                                    NonNull::new_unchecked(
+                                        (&base_inst as *const u32) as *mut c_void,
+                                    ),
+                                    4,
+                                    7,
+                                );
+                                enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                                    MTLPrimitiveType::TriangleStrip,
+                                    0,
+                                    4,
+                                    1,
+                                );
+                            }
+                            enc.endEncoding();
+
+                            let (op_mode, dst_col_tex, dst_fg_tex, dst_init_tex, dst_ko) =
+                                match cur_grp {
+                                    None => (
+                                        0u32,
+                                        fs.root_rw.clone(),
+                                        self.dummy_rgba16f_tex.clone(),
+                                        self.dummy_rgba16f_tex.clone(),
+                                        false,
+                                    ),
+                                    Some(g) => {
+                                        let gidx = g.slot - 1;
+                                        (
+                                            1u32,
+                                            fs.groups[gidx].col.clone(),
+                                            fs.groups[gidx].fg_ag.clone(),
+                                            fs.groups[gidx].init.clone(),
+                                            g.knockout,
+                                        )
+                                    }
+                                };
+                            blit_copy_subrect(cmd_buf, &dst_col_tex, &fs.dst_col_copy, bbox)?;
+                            if cur_grp.is_some() {
+                                blit_copy_subrect(cmd_buf, &dst_fg_tex, &fs.dst_fg_copy, bbox)?;
+                            }
+                            let rp = ResolveParams {
+                                bbox_px: bbox,
+                                op_mode,
+                                blend_mode: blend as u32,
+                                flags: u32::from(dst_ko) << 1,
+                                smask_p1: 0,
+                                opacity: 1.0,
+                                zoom_x: vp.zoom_pan[0],
+                                zoom_y: vp.zoom_pan[1],
+                                pan_x: vp.zoom_pan[2],
+                                pan_y: vp.zoom_pan[3],
+                                _pad: [0; 3],
+                            };
+                            self.dispatch_resolve_cs(
+                                cmd_buf,
+                                &rp,
+                                &scene_bufs[4],
+                                scene_offs[4],
+                                &prep.aux_header,
+                                &fs.dst_col_copy,
+                                if cur_grp.is_some() {
+                                    &fs.dst_fg_copy
+                                } else {
+                                    &self.dummy_rgba16f_tex
+                                },
+                                &dst_init_tex,
+                                &fs.src_col,
+                                &fs.src_shape,
+                                &self.dummy_rgba16f_tex,
+                                &self.dummy_white_clip_tex,
+                                smask_tex,
+                                &dst_col_tex,
+                                &dst_fg_tex,
+                            )?;
+                            metrics.coalesced_draw_calls += 1;
+                            metrics.programmable_blend_instances += 1;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+        }
+
+        // Final 1:1 fullscreen blit `fs.root_rw` (`RGBA16Float`) -> `root_tex` (`RGBA8Unorm`)
+        {
+            let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+            unsafe {
+                let c0 = rpd.colorAttachments().objectAtIndexedSubscript(0);
+                c0.setTexture(Some(root_tex));
+                c0.setLoadAction(MTLLoadAction::DontCare);
+                c0.setStoreAction(MTLStoreAction::Store);
+            }
+            let enc = cmd_buf
+                .renderCommandEncoderWithDescriptor(&rpd)
+                .ok_or_else(|| PdfError::Gpu("final blit encoder failed".into()))?;
+            enc.setRenderPipelineState(&self.pipeline_blit);
+            unsafe {
+                enc.setFragmentTexture_atIndex(Some(&fs.root_rw), 0);
+                enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+            enc.endEncoding();
+        }
+        let _ = page;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_clip_pass(
+        &self,
+        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+        dst_clip: &MtlTex,
+        parent_clip: &MtlTex,
+        inst_idx: u32,
+        vp: &ViewportUniforms,
+        aux_hdr: &GpuAuxHeader,
+        scene_bufs: &[MtlBuf; 5],
+        scene_offs: &[usize; 5],
+        atlas_mtl: &MtlBuf,
+        atlas_offs: &[usize; 4],
+        smask_tex: &MtlTex,
+    ) -> Result<()> {
+        let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+        unsafe {
+            let c0 = rpd.colorAttachments().objectAtIndexedSubscript(0);
+            c0.setTexture(Some(dst_clip));
+            c0.setLoadAction(MTLLoadAction::Clear);
+            c0.setStoreAction(MTLStoreAction::Store);
+            c0.setClearColor(objc2_metal::MTLClearColor {
+                red: 0.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            });
+        }
+        let enc = cmd_buf
+            .renderCommandEncoderWithDescriptor(&rpd)
+            .ok_or_else(|| PdfError::Gpu("clip pass encoder failed".into()))?;
+        enc.setRenderPipelineState(&self.pipeline_clip_r8);
+        self.bind_common_scene_state(
+            &enc, vp, aux_hdr, scene_bufs, scene_offs, atlas_mtl, atlas_offs, smask_tex,
+        );
+        unsafe {
+            enc.setFragmentTexture_atIndex(Some(parent_clip), 3);
+            enc.setVertexBytes_length_atIndex(
+                NonNull::new_unchecked((&inst_idx as *const u32) as *mut c_void),
+                4,
+                7,
+            );
+            enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::TriangleStrip,
+                0,
+                4,
+                1,
+            );
+        }
+        enc.endEncoding();
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_resolve_cs(
+        &self,
+        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+        rp: &ResolveParams,
+        aux_buf: &MtlBuf,
+        aux_off: usize,
+        aux_hdr: &GpuAuxHeader,
+        dst_col_in: &MtlTex,
+        dst_fg_in: &MtlTex,
+        dst_init_in: &MtlTex,
+        src_col_in: &MtlTex,
+        src_fg_in: &MtlTex,
+        src_init_in: &MtlTex,
+        clip_tex: &MtlTex,
+        smask_atlas: &MtlTex,
+        dst_col_out: &MtlTex,
+        dst_fg_out: &MtlTex,
+    ) -> Result<()> {
+        let bw = rp.bbox_px[2].saturating_sub(rp.bbox_px[0]);
+        let bh = rp.bbox_px[3].saturating_sub(rp.bbox_px[1]);
+        if bw == 0 || bh == 0 {
+            return Ok(());
+        }
+        let enc = cmd_buf
+            .computeCommandEncoder()
+            .ok_or_else(|| PdfError::Gpu("compute resolve encoder failed".into()))?;
+        enc.setComputePipelineState(&self.pipeline_resolve_cs);
+        let rp_bytes = bytemuck::bytes_of(rp);
+        let aux_bytes = bytemuck::bytes_of(aux_hdr);
+        unsafe {
+            enc.setBytes_length_atIndex(
+                NonNull::new_unchecked(rp_bytes.as_ptr() as *mut c_void),
+                rp_bytes.len(),
+                0,
+            );
+            enc.setBuffer_offset_atIndex(Some(aux_buf), aux_off, 1);
+            enc.setBytes_length_atIndex(
+                NonNull::new_unchecked(aux_bytes.as_ptr() as *mut c_void),
+                aux_bytes.len(),
+                2,
+            );
+            enc.setTexture_atIndex(Some(dst_col_in), 0);
+            enc.setTexture_atIndex(Some(dst_fg_in), 1);
+            enc.setTexture_atIndex(Some(dst_init_in), 2);
+            enc.setTexture_atIndex(Some(src_col_in), 3);
+            enc.setTexture_atIndex(Some(src_fg_in), 4);
+            enc.setTexture_atIndex(Some(src_init_in), 5);
+            enc.setTexture_atIndex(Some(clip_tex), 6);
+            enc.setTexture_atIndex(Some(smask_atlas), 7);
+            enc.setTexture_atIndex(Some(dst_col_out), 8);
+            enc.setTexture_atIndex(Some(dst_fg_out), 9);
+        }
+        let tg = MTLSize {
+            width: 16,
+            height: 16,
+            depth: 1,
+        };
+        let groups = MTLSize {
+            width: (bw as usize).div_ceil(16).max(1),
+            height: (bh as usize).div_ceil(16).max(1),
+            depth: 1,
+        };
+        enc.dispatchThreadgroups_threadsPerThreadgroup(groups, tg);
+        enc.endEncoding();
+        Ok(())
     }
 
     /// Render a `TransducedPage` directly into a `16 KiB`-aligned unified memory slab and return
@@ -1039,18 +2087,63 @@ impl Apple7MetalRenderer {
     }
 }
 
+fn blit_copy_subrect(
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    src: &MtlTex,
+    dst: &MtlTex,
+    bbox: [u32; 4],
+) -> Result<()> {
+    let bw = bbox[2].saturating_sub(bbox[0]) as usize;
+    let bh = bbox[3].saturating_sub(bbox[1]) as usize;
+    if bw == 0 || bh == 0 {
+        return Ok(());
+    }
+    let blit = cmd_buf
+        .blitCommandEncoder()
+        .ok_or_else(|| PdfError::Gpu("blitCommandEncoder failed".into()))?;
+    let origin = MTLOrigin {
+        x: bbox[0] as usize,
+        y: bbox[1] as usize,
+        z: 0,
+    };
+    let size = MTLSize {
+        width: bw,
+        height: bh,
+        depth: 1,
+    };
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            src, 0, 0, origin, size, dst, 0, 0, origin,
+        );
+    }
+    blit.endEncoding();
+    Ok(())
+}
+
+fn decode_bbox_px_vp(vp: &ViewportUniforms, q: [u16; 4], w: u32, h: u32) -> [u32; 4] {
+    let sx = vp.bbox_inv_scale[0];
+    let sy = vp.bbox_inv_scale[1];
+    let zp = vp.zoom_pan;
+    let x0 = ((q[0] as f32 * sx) * zp[0] + zp[2] - 1.0)
+        .floor()
+        .clamp(0.0, w as f32) as u32;
+    let y0 = ((q[1] as f32 * sy) * zp[1] + zp[3] - 1.0)
+        .floor()
+        .clamp(0.0, h as f32) as u32;
+    let x1 = ((q[2] as f32 * sx) * zp[0] + zp[2] + 1.0)
+        .ceil()
+        .clamp(x0 as f32, w as f32) as u32;
+    let y1 = ((q[3] as f32 * sy) * zp[1] + zp[3] + 1.0)
+        .ceil()
+        .clamp(y0 as f32, h as f32) as u32;
+    [x0, y0, x1, y1]
+}
+
 fn upload_image_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     img: &TransducedImage,
-) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
-    let (fmt, w, h, bpr, bytes_owned, bytes_ref): (
-        MTLPixelFormat,
-        usize,
-        usize,
-        usize,
-        Option<Vec<u8>>,
-        &[u8],
-    ) = match img {
+) -> Option<MtlTex> {
+    let (fmt, w, h, bpr, bytes_ref): (MTLPixelFormat, usize, usize, usize, &[u8]) = match img {
         TransducedImage::Rgba8 {
             width,
             height,
@@ -1061,7 +2154,6 @@ fn upload_image_texture(
             (*width as usize).max(1),
             (*height as usize).max(1),
             (*width as usize) * 4,
-            None,
             data.as_slice(),
         ),
         TransducedImage::Rgba16Straight {
@@ -1069,30 +2161,14 @@ fn upload_image_texture(
             height,
             data,
             ..
-        } => {
-            let sl = data.as_slice();
-            let mut rgba8 = vec![0u8; sl.len()];
-            for (dst, src) in rgba8
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(sl.as_chunks::<4>().0.iter())
-            {
-                let a = src[3] as f32 * (1.0 / 65535.0);
-                dst[0] = ((src[0] as f32 * (1.0 / 65535.0) * a) * 255.0 + 0.5) as u8;
-                dst[1] = ((src[1] as f32 * (1.0 / 65535.0) * a) * 255.0 + 0.5) as u8;
-                dst[2] = ((src[2] as f32 * (1.0 / 65535.0) * a) * 255.0 + 0.5) as u8;
-                dst[3] = (a * 255.0 + 0.5) as u8;
-            }
-            (
-                MTLPixelFormat::RGBA8Unorm,
-                (*width as usize).max(1),
-                (*height as usize).max(1),
-                (*width as usize) * 4,
-                Some(rgba8),
-                &[],
-            )
-        }
+        } => (
+            // Native 16-bit RGBA16Unorm preserves full precision for cached Form DAG bitmaps!
+            MTLPixelFormat::RGBA16Unorm,
+            (*width as usize).max(1),
+            (*height as usize).max(1),
+            (*width as usize) * 8,
+            bytemuck::cast_slice(data.as_slice()),
+        ),
         TransducedImage::Bilevel1Bpp {
             height,
             row_stride_bytes,
@@ -1103,7 +2179,6 @@ fn upload_image_texture(
             (*row_stride_bytes as usize).max(1),
             (*height as usize).max(1),
             *row_stride_bytes as usize,
-            None,
             data.as_slice(),
         ),
     };
@@ -1115,31 +2190,103 @@ fn upload_image_texture(
     td.setStorageMode(MTLStorageMode::Shared);
     td.setUsage(MTLTextureUsage::ShaderRead);
     let tex = device.newTextureWithDescriptor(&td)?;
-    let r = objc2_metal::MTLRegion {
-        origin: objc2_metal::MTLOrigin { x: 0, y: 0, z: 0 },
-        size: objc2_metal::MTLSize {
+    let r = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
             width: w,
             height: h,
             depth: 1,
         },
     };
-    let ptr = bytes_owned.as_deref().unwrap_or(bytes_ref).as_ptr();
-    unsafe {
-        tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
-            r,
-            0,
-            NonNull::new_unchecked(ptr as *mut c_void),
-            bpr,
-        );
+    if bytes_ref.len() >= bpr * h {
+        unsafe {
+            tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                r,
+                0,
+                NonNull::new_unchecked(bytes_ref.as_ptr() as *mut c_void),
+                bpr,
+            );
+        }
     }
     Some(tex)
+}
+
+fn create_smask_array_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    atlas: &PackedSoftMaskAtlas,
+) -> Result<MtlTex> {
+    let w = (atlas.width as usize).max(1);
+    let h = (atlas.height as usize).max(1);
+    let layers = (atlas.layers as usize).max(1);
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            MTLPixelFormat::R8Unorm,
+            w,
+            h,
+            false,
+        )
+    };
+    td.setTextureType(MTLTextureType::Type2DArray);
+    unsafe { td.setArrayLength(layers) };
+    td.setStorageMode(MTLStorageMode::Shared);
+    td.setUsage(MTLTextureUsage::ShaderRead);
+    let tex = device
+        .newTextureWithDescriptor(&td)
+        .ok_or_else(|| PdfError::Gpu("failed to create soft-mask 2DArray texture".into()))?;
+    let r = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
+            width: w,
+            height: h,
+            depth: 1,
+        },
+    };
+    let layer_bytes = w * h;
+    for l in 0..layers {
+        let off = l * layer_bytes;
+        if off + layer_bytes <= atlas.data.len() {
+            unsafe {
+                tex.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                    r,
+                    0,
+                    l,
+                    NonNull::new_unchecked(atlas.data[off..].as_ptr() as *mut c_void),
+                    w,
+                    layer_bytes,
+                );
+            }
+        }
+    }
+    Ok(tex)
+}
+
+fn create_private_2d(
+    device: &ProtocolObject<dyn MTLDevice>,
+    format: MTLPixelFormat,
+    w: usize,
+    h: usize,
+    usage: MTLTextureUsage,
+) -> Result<MtlTex> {
+    let td = unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format,
+            w.max(1),
+            h.max(1),
+            false,
+        )
+    };
+    td.setStorageMode(MTLStorageMode::Private);
+    td.setUsage(usage);
+    device
+        .newTextureWithDescriptor(&td)
+        .ok_or_else(|| PdfError::Gpu("failed to create private Metal texture".into()))
 }
 
 fn create_memoryless_rgba16f(
     device: &ProtocolObject<dyn MTLDevice>,
     w: usize,
     h: usize,
-) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+) -> Result<MtlTex> {
     let td = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
             MTLPixelFormat::RGBA16Float,
@@ -1158,7 +2305,8 @@ fn create_memoryless_rgba16f(
 fn create_dummy_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     format: MTLPixelFormat,
-) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    pixel: &[u8],
+) -> Result<MtlTex> {
     let td = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
             format, 1, 1, false,
@@ -1166,7 +2314,24 @@ fn create_dummy_texture(
     };
     td.setStorageMode(MTLStorageMode::Shared);
     td.setUsage(MTLTextureUsage::ShaderRead);
-    device
+    let tex = device
         .newTextureWithDescriptor(&td)
-        .ok_or_else(|| PdfError::Gpu("failed to create 1x1 dummy texture".to_string()))
+        .ok_or_else(|| PdfError::Gpu("failed to create 1x1 dummy texture".to_string()))?;
+    let r = MTLRegion {
+        origin: MTLOrigin { x: 0, y: 0, z: 0 },
+        size: MTLSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
+    };
+    unsafe {
+        tex.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+            r,
+            0,
+            NonNull::new_unchecked(pixel.as_ptr() as *mut c_void),
+            pixel.len(),
+        );
+    }
+    Ok(tex)
 }

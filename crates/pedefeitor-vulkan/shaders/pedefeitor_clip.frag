@@ -18,8 +18,13 @@ void main() {
     uint flags = (inst.kind_blend_meta >> 24u) & 0xFFu;
     vec4 zp = scene_zoom_pan();
     vec2 page_px = (frag_xy - zp.zw) / max(zp.xy, vec2(1e-4));
-    TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
-    SlugBandHeader hdr = HeaderBuf(scene_headers_bda()).headers[inst.payload_a];
-    float cov = eval_slug_adaptive(page_px, zp.xy, tr, hdr, (flags & FLAG_EVEN_ODD) != 0u);
+    float cov = 0.0;
+    if ((flags & FLAG_CLIP_F32) != 0u) {
+        cov = eval_f32_path_adaptive(page_px, zp.xy, inst.payload_a, (flags & FLAG_EVEN_ODD) != 0u);
+    } else {
+        TransformEntry tr = TransformBuf(pc.transforms_bda).xforms[inst.inv_ctm_idx];
+        SlugBandHeader hdr = HeaderBuf(scene_headers_bda()).headers[inst.payload_a];
+        cov = eval_slug_adaptive(page_px, zp.xy, tr, hdr, (flags & FLAG_EVEN_ODD) != 0u);
+    }
     out_clip = vec4(clamp(parent_clip * cov, 0.0, 1.0), 0.0, 0.0, 1.0);
 }

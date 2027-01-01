@@ -528,3 +528,74 @@ fn metal_apple7_dlpack_and_iosurface_zero_copy_bgra_binding() {
     assert_eq!(tex.width(), 16);
     assert_eq!(tex.height(), 16);
 }
+
+#[test]
+fn metal_full_1_to_1_cpu_parity_all_12_scenarios() {
+    let Some(metal) = init_metal_or_skip() else {
+        return;
+    };
+    let atlas = BandCurveAtlas::new();
+    let scenarios = pedefeitor_transduce::parity_fixtures::build_all_parity_scenarios(&atlas);
+    let snap = atlas.snapshot();
+
+    let mut failures = Vec::new();
+    for sc in &scenarios {
+        let w = sc.page.page_width_px();
+        let h = sc.page.page_height_px();
+        let mut cpu_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        pedefeitor_transduce::eval_transduced_page_rgba(&sc.page, &snap, &mut cpu_rgba);
+
+        let mut gpu_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        metal
+            .render_page_into_bytes_with_metrics(&sc.page, &snap, &mut gpu_rgba, false)
+            .unwrap_or_else(|e| panic!("Metal render failed on `{}`: {e}", sc.name));
+
+        let m = pedefeitor_transduce::parity_fixtures::compare_rgba(w, h, &gpu_rgba, &cpu_rgba);
+        eprintln!(
+            "  [Metal vs CPU] {:46} SSIM={:.6} mean_rgba={:.4} max_rgba={}",
+            sc.name, m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+        );
+        if m.ssim < sc.min_ssim || m.mean_abs_rgba > sc.max_mean_abs_rgba {
+            failures.push(format!(
+                "{}: SSIM={:.6} (min {:.4}), mean_rgba={:.4} (max {:.4}), max_d={}",
+                sc.name, m.ssim, sc.min_ssim, m.mean_abs_rgba, sc.max_mean_abs_rgba, m.max_abs_rgba
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "Metal 1:1 parity failures:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+#[test]
+fn metal_oversized_tiled_viewport_parity_with_cpu() {
+    let Some(metal) = init_metal_or_skip() else {
+        return;
+    };
+    let atlas = BandCurveAtlas::new();
+    let page = pedefeitor_transduce::parity_fixtures::build_oversized_tiling_scenario(&atlas);
+    let snap = atlas.snapshot();
+    let w = page.page_width_px();
+    let h = page.page_height_px();
+
+    let mut cpu_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    pedefeitor_transduce::eval_transduced_page_rgba(&page, &snap, &mut cpu_rgba);
+
+    let mut tiled_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    metal
+        .render_page_tiled_into_bytes(&page, &snap, &mut tiled_rgba, 128, false)
+        .expect("Metal tiled viewport render");
+
+    let m = pedefeitor_transduce::parity_fixtures::compare_rgba(w, h, &tiled_rgba, &cpu_rgba);
+    eprintln!(
+        "  [Metal Tiled 128px vs CPU] 300x300             SSIM={:.6} mean_rgba={:.4} max_rgba={}",
+        m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+    );
+    assert!(
+        m.ssim >= 0.998 && m.mean_abs_rgba <= 1.5,
+        "Metal tiled parity failure: SSIM={:.6}, mean_rgba={:.4}, max_d={}",
+        m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+    );
+}

@@ -6,6 +6,8 @@ const SHADERS: &[(&str, &str)] = &[
     ("pedefeitor.vert", "pedefeitor_vert"),
     ("pedefeitor_rop.frag", "pedefeitor_rop_frag"),
     ("pedefeitor_clip.frag", "pedefeitor_clip_frag"),
+    ("pedefeitor_group_mrt.frag", "pedefeitor_group_mrt_frag"),
+    ("pedefeitor_elem_split.frag", "pedefeitor_elem_split_frag"),
     ("pedefeitor_fsi.frag", "pedefeitor_fsi_frag"),
     ("pedefeitor_roaa.frag", "pedefeitor_roaa_frag"),
     ("pedefeitor_resolve.comp", "pedefeitor_resolve_comp"),

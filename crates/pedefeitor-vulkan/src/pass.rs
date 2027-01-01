@@ -1,18 +1,28 @@
-//! Draw coalescing & Hybrid ROP-First Dynamic Rendering command recorder supporting all
-//! three negotiated tiers (`TileLocalReadRoaa`, `FragmentShaderInterlock`, `HybridComputeFallback`)
-//! with strict Vulkan 1.3 `Synchronization2` barriers and zero `VkRenderPass`/`VkFramebuffer` objects.
+//! Draw coalescing & Hybrid ROP-First + Exact Full-State ISO 32000-1 Dynamic Rendering
+//! command recorder supporting all three negotiated tiers (`TileLocalReadRoaa`,
+//! `FragmentShaderInterlock`, `HybridComputeFallback`) with strict Vulkan 1.3
+//! `Synchronization2` barriers and zero `VkRenderPass`/`VkFramebuffer` objects.
 
 use ash::vk;
 use half::f16;
-use pedefeitor_core::{DrawBreakCounts, PdfBlendMode, PdfError, PrimKind, Result, prim_flags};
-use pedefeitor_transduce::TransducedPage;
+use pedefeitor_core::{
+    DrawBreakCounts, PdfBlendMode, PdfError, PrimKind, Result, ViewportUniforms, prim_flags,
+};
+use pedefeitor_transduce::PreparedGpuScene;
 
 use crate::context::{BlendPath, VulkanContext};
 use crate::memory::{
-    AllocatedImage, CLIP_LEVELS_PER_RING, CLIP_SLOTS_BASE, PLS_LAYERS_PER_SLOT,
+    AllocatedImage, CLIP_LEVELS_PER_RING, CLIP_SLOTS_BASE, CLIP_SLOTS_PER_RING,
+    MAX_GROUPS_PER_SLOT, PLS_LAYERS_PER_SLOT, RW_F16_PER_SLOT, RW_F16_SCRATCH_PER_SLOT,
     RW_TARGETS_PER_SLOT, VulkanMemory, WHITE_TEXTURE_SLOT, color_subresource_range,
 };
-use crate::pipelines::{PushConstants, ResolvePushConstants, VulkanPipelines, pack_render_flags};
+use crate::pipelines::{
+    PushConstants, ResolvePushConstants, VulkanPipelines, pack_render_flags,
+    pack_resolve_mode_op_flags,
+};
+
+const INITIAL_CLIP_LEVELS: usize = 4;
+const INITIAL_GROUP_LAYERS: usize = 2;
 
 /// Telemetry returned by each Vulkan page render (including hardware GPU clock timestamps
 /// and draw-coalescing break counters).
@@ -55,28 +65,46 @@ impl Default for VulkanRenderStats {
     }
 }
 
-/// Per-ring-slot GPU render targets (`root`, `grp1/grp2/masks` PLS/ROAA images, `R8` clip masks,
-/// and `HybridComputeFallback` resolve scratch layers). Resized lazily on dimension changes so
-/// steady-state rendering performs **0 descriptor set updates**!
+/// One exact ISO 32000-1 `RGBA16F` transparency group layer triple `(col, fg_ag, init)`.
+pub struct GroupLayerVk {
+    pub col: AllocatedImage,
+    pub fg: AllocatedImage,
+    pub init: AllocatedImage,
+}
+
+impl GroupLayerVk {
+    pub fn destroy(self, device: &ash::Device, allocator: &mut gpu_allocator::vulkan::Allocator) {
+        self.col.destroy(device, allocator);
+        self.fg.destroy(device, allocator);
+        self.init.destroy(device, allocator);
+    }
+}
+
+/// Per-ring-slot GPU render targets (`root`, `root_copy`, `grp1/grp2/masks` PLS/ROAA images,
+/// growable `R8` clip masks + `clip_scratch` for `CLIP_INTERSECT`, and growable `RGBA16F`
+/// full-state group layers). Resized lazily on dimension changes so steady-state rendering
+/// performs **0 descriptor set updates**!
 pub struct SlotTargets {
     pub ring_slot: u32,
     pub width: u32,
     pub height: u32,
 
     pub root: AllocatedImage,
+    pub root_copy: AllocatedImage,
     /// `RGBA16F` on-chip tile / PLS layers: `[0]=grp1, [1]=grp2, [2]=masks`.
     pub pls_layers: [AllocatedImage; 3],
-    /// `R8_UNORM` clip mask stack (`4` nested levels) bound into `u_textures[1 + ring_slot*4 ..]`.
-    pub clip_r8: [AllocatedImage; CLIP_LEVELS_PER_RING as usize],
+    /// Growable `R8_UNORM` clip mask stack (starts at 4, grows up to `CLIP_LEVELS_PER_RING = 32`).
+    pub clip_r8: Vec<AllocatedImage>,
+    /// `R8_UNORM` scratch target for zero-copy `CLIP_INTERSECT` ping-pong (`clip_base + 32`).
+    pub clip_scratch: AllocatedImage,
 
-    /// `RGBA8` scratch layers for `HybridComputeFallback` & `group_depth > 2` overflow:
-    /// `[0]=resolve_dst_copy`, `[1]=resolve_src_layer`, `[2..=6]=group_layers[0..5]`.
-    pub resolve_dst_copy: AllocatedImage,
-    pub resolve_src_layer: AllocatedImage,
-    pub group_layers: [AllocatedImage; 5],
+    /// `RGBA16F` scratch images for Tier 3 exact element split & compute resolve (`binding = 4`):
+    /// `[0]=src_col`, `[1]=src_shape`, `[2]=dst_col_copy`, `[3]=dst_fg_copy`.
+    pub f16_scratch: [AllocatedImage; 4],
+    /// Growable `RGBA16F` full-state group triples `(col, fg, init)` up to `MAX_GROUPS_PER_SLOT = 16`.
+    pub group_layers: Vec<GroupLayerVk>,
 
-    /// Pre-allocated `set = 1` descriptor pool + set for `TileLocalReadRoaa` `subpassInput`s
-    /// (written ONCE on slot creation/resize -> 0 updates during command recording!).
+    /// Pre-allocated `set = 1` descriptor pool + set for `TileLocalReadRoaa` `subpassInput`s.
     pub roaa_ds_pool: Option<vk::DescriptorPool>,
     pub roaa_set1: Option<vk::DescriptorSet>,
 }
@@ -105,6 +133,13 @@ impl SlotTargets {
             h,
             vk::Format::R8G8B8A8_UNORM,
             root_usage,
+        )?;
+        let root_copy = mem.create_optimal_image(
+            &format!("pedefeitor_slot{ring_slot}_root_copy"),
+            w,
+            h,
+            vk::Format::R8G8B8A8_UNORM,
+            vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST,
         )?;
 
         let pls_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
@@ -136,96 +171,66 @@ impl SlotTargets {
         ];
 
         let clip_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
-        let clip_r8 = [
-            mem.create_optimal_image(
-                &format!("pedefeitor_slot{ring_slot}_clip0"),
+        let mut clip_r8 = Vec::with_capacity(INITIAL_CLIP_LEVELS);
+        for i in 0..INITIAL_CLIP_LEVELS {
+            clip_r8.push(mem.create_optimal_image(
+                &format!("pedefeitor_slot{ring_slot}_clip{i}"),
                 w,
                 h,
                 vk::Format::R8_UNORM,
                 clip_usage,
-            )?,
-            mem.create_optimal_image(
-                &format!("pedefeitor_slot{ring_slot}_clip1"),
-                w,
-                h,
-                vk::Format::R8_UNORM,
-                clip_usage,
-            )?,
-            mem.create_optimal_image(
-                &format!("pedefeitor_slot{ring_slot}_clip2"),
-                w,
-                h,
-                vk::Format::R8_UNORM,
-                clip_usage,
-            )?,
-            mem.create_optimal_image(
-                &format!("pedefeitor_slot{ring_slot}_clip3"),
-                w,
-                h,
-                vk::Format::R8_UNORM,
-                clip_usage,
-            )?,
-        ];
+            )?);
+        }
+        let clip_scratch = mem.create_optimal_image(
+            &format!("pedefeitor_slot{ring_slot}_clip_scratch"),
+            w,
+            h,
+            vk::Format::R8_UNORM,
+            clip_usage,
+        )?;
 
-        let rw_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        let f16_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
             | vk::ImageUsageFlags::STORAGE
             | vk::ImageUsageFlags::TRANSFER_SRC
-            | vk::ImageUsageFlags::TRANSFER_DST
-            | vk::ImageUsageFlags::SAMPLED;
-        let resolve_dst_copy = mem.create_optimal_image(
-            &format!("pedefeitor_slot{ring_slot}_resolve_dst"),
-            w,
-            h,
-            vk::Format::R8G8B8A8_UNORM,
-            rw_usage,
-        )?;
-        let resolve_src_layer = mem.create_optimal_image(
-            &format!("pedefeitor_slot{ring_slot}_resolve_src"),
-            w,
-            h,
-            vk::Format::R8G8B8A8_UNORM,
-            rw_usage,
-        )?;
-        let group_layers = [
+            | vk::ImageUsageFlags::TRANSFER_DST;
+        let f16_scratch = [
             mem.create_optimal_image(
-                &format!("pedefeitor_slot{ring_slot}_grp0"),
+                &format!("pedefeitor_slot{ring_slot}_src_col"),
                 w,
                 h,
-                vk::Format::R8G8B8A8_UNORM,
-                rw_usage,
+                vk::Format::R16G16B16A16_SFLOAT,
+                f16_usage,
             )?,
             mem.create_optimal_image(
-                &format!("pedefeitor_slot{ring_slot}_grp1"),
+                &format!("pedefeitor_slot{ring_slot}_src_shape"),
                 w,
                 h,
-                vk::Format::R8G8B8A8_UNORM,
-                rw_usage,
+                vk::Format::R16G16B16A16_SFLOAT,
+                f16_usage,
             )?,
             mem.create_optimal_image(
-                &format!("pedefeitor_slot{ring_slot}_grp2"),
+                &format!("pedefeitor_slot{ring_slot}_dst_col_cp"),
                 w,
                 h,
-                vk::Format::R8G8B8A8_UNORM,
-                rw_usage,
+                vk::Format::R16G16B16A16_SFLOAT,
+                f16_usage,
             )?,
             mem.create_optimal_image(
-                &format!("pedefeitor_slot{ring_slot}_grp3"),
+                &format!("pedefeitor_slot{ring_slot}_dst_fg_cp"),
                 w,
                 h,
-                vk::Format::R8G8B8A8_UNORM,
-                rw_usage,
-            )?,
-            mem.create_optimal_image(
-                &format!("pedefeitor_slot{ring_slot}_grp4"),
-                w,
-                h,
-                vk::Format::R8G8B8A8_UNORM,
-                rw_usage,
+                vk::Format::R16G16B16A16_SFLOAT,
+                f16_usage,
             )?,
         ];
 
+        let mut group_layers = Vec::with_capacity(INITIAL_GROUP_LAYERS);
+        for g in 0..INITIAL_GROUP_LAYERS {
+            group_layers.push(create_group_layer_vk(mem, ring_slot, g, w, h)?);
+        }
+
         // Wire persistent `set = 0` slots ONCE on target creation/resize (ZERO updates per draw!):
-        let clip_base = CLIP_SLOTS_BASE + ring_slot * CLIP_LEVELS_PER_RING;
+        let clip_base = CLIP_SLOTS_BASE + ring_slot * CLIP_SLOTS_PER_RING;
         for (i, c) in clip_r8.iter().enumerate() {
             mem.write_bindless_sampled_image(
                 0,
@@ -234,6 +239,12 @@ impl SlotTargets {
                 mem.bindless.nearest_sampler,
             );
         }
+        mem.write_bindless_sampled_image(
+            0,
+            clip_base + CLIP_LEVELS_PER_RING,
+            clip_scratch.view,
+            mem.bindless.nearest_sampler,
+        );
 
         let pls_base = ring_slot * PLS_LAYERS_PER_SLOT;
         for (i, p) in pls_layers.iter().enumerate() {
@@ -242,10 +253,17 @@ impl SlotTargets {
 
         let rw_base = ring_slot * RW_TARGETS_PER_SLOT;
         mem.write_bindless_storage_image(3, rw_base, root.view);
-        mem.write_bindless_storage_image(3, rw_base + 1, resolve_dst_copy.view);
-        mem.write_bindless_storage_image(3, rw_base + 2, resolve_src_layer.view);
-        for (i, g) in group_layers.iter().enumerate() {
-            mem.write_bindless_storage_image(3, rw_base + 3 + i as u32, g.view);
+        mem.write_bindless_storage_image(3, rw_base + 1, root_copy.view);
+
+        let f16_base = ring_slot * RW_F16_PER_SLOT;
+        for (i, s) in f16_scratch.iter().enumerate() {
+            mem.write_bindless_storage_image(4, f16_base + i as u32, s.view);
+        }
+        for (g, grp) in group_layers.iter().enumerate() {
+            let gb = f16_base + RW_F16_SCRATCH_PER_SLOT + (g as u32) * 3;
+            mem.write_bindless_storage_image(4, gb, grp.col.view);
+            mem.write_bindless_storage_image(4, gb + 1, grp.fg.view);
+            mem.write_bindless_storage_image(4, gb + 2, grp.init.view);
         }
 
         // Pre-allocate static `set = 1` input attachment set for `TileLocalReadRoaa`
@@ -301,14 +319,58 @@ impl SlotTargets {
             width: w,
             height: h,
             root,
+            root_copy,
             pls_layers,
             clip_r8,
-            resolve_dst_copy,
-            resolve_src_layer,
+            clip_scratch,
+            f16_scratch,
             group_layers,
             roaa_ds_pool,
             roaa_set1,
         })
+    }
+
+    /// Lazily grow clip & group layer pools to accommodate deeply nested PDF pages without
+    /// touching descriptor sets on normal pages (`needed_clips <= 4`, `needed_groups <= 2`).
+    pub fn ensure_capacity(
+        &mut self,
+        mem: &mut VulkanMemory,
+        needed_clips: usize,
+        needed_groups: usize,
+    ) -> Result<()> {
+        let target_clips = needed_clips.min(CLIP_LEVELS_PER_RING as usize);
+        let clip_usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
+        let clip_base = CLIP_SLOTS_BASE + self.ring_slot * CLIP_SLOTS_PER_RING;
+        while self.clip_r8.len() < target_clips {
+            let idx = self.clip_r8.len();
+            let img = mem.create_optimal_image(
+                &format!("pedefeitor_slot{}_clip{idx}", self.ring_slot),
+                self.width,
+                self.height,
+                vk::Format::R8_UNORM,
+                clip_usage,
+            )?;
+            mem.write_bindless_sampled_image(
+                0,
+                clip_base + idx as u32,
+                img.view,
+                mem.bindless.nearest_sampler,
+            );
+            self.clip_r8.push(img);
+        }
+
+        let target_groups = needed_groups.min(MAX_GROUPS_PER_SLOT as usize);
+        let f16_base = self.ring_slot * RW_F16_PER_SLOT;
+        while self.group_layers.len() < target_groups {
+            let g = self.group_layers.len();
+            let grp = create_group_layer_vk(mem, self.ring_slot, g, self.width, self.height)?;
+            let gb = f16_base + RW_F16_SCRATCH_PER_SLOT + (g as u32) * 3;
+            mem.write_bindless_storage_image(4, gb, grp.col.view);
+            mem.write_bindless_storage_image(4, gb + 1, grp.fg.view);
+            mem.write_bindless_storage_image(4, gb + 2, grp.init.view);
+            self.group_layers.push(grp);
+        }
+        Ok(())
     }
 
     pub fn destroy(self, device: &ash::Device, allocator: &mut gpu_allocator::vulkan::Allocator) {
@@ -316,22 +378,39 @@ impl SlotTargets {
             unsafe { device.destroy_descriptor_pool(dp, None) };
         }
         self.root.destroy(device, allocator);
+        self.root_copy.destroy(device, allocator);
         for p in self.pls_layers {
             p.destroy(device, allocator);
         }
         for c in self.clip_r8 {
             c.destroy(device, allocator);
         }
-        self.resolve_dst_copy.destroy(device, allocator);
-        self.resolve_src_layer.destroy(device, allocator);
+        self.clip_scratch.destroy(device, allocator);
+        for s in self.f16_scratch {
+            s.destroy(device, allocator);
+        }
         for g in self.group_layers {
             g.destroy(device, allocator);
         }
     }
 
     #[inline]
-    pub fn clip_bindless_slot(&self, depth_idx: usize) -> u32 {
-        CLIP_SLOTS_BASE + self.ring_slot * CLIP_LEVELS_PER_RING + (depth_idx as u32)
+    pub fn clip_img_by_idx(&self, idx: usize) -> &AllocatedImage {
+        if idx >= CLIP_LEVELS_PER_RING as usize {
+            &self.clip_scratch
+        } else {
+            &self.clip_r8[idx.min(self.clip_r8.len() - 1)]
+        }
+    }
+
+    #[inline]
+    pub fn clip_bindless_slot(&self, idx: usize) -> u32 {
+        let clamped = if idx >= CLIP_LEVELS_PER_RING as usize {
+            CLIP_LEVELS_PER_RING
+        } else {
+            (idx.min(self.clip_r8.len() - 1)) as u32
+        };
+        CLIP_SLOTS_BASE + self.ring_slot * CLIP_SLOTS_PER_RING + clamped
     }
 
     #[inline]
@@ -340,19 +419,79 @@ impl SlotTargets {
     }
 
     #[inline]
-    pub fn rw_dst_copy_slot(&self) -> u32 {
+    pub fn rw_root_copy_slot(&self) -> u32 {
         self.ring_slot * RW_TARGETS_PER_SLOT + 1
     }
 
     #[inline]
-    pub fn rw_src_layer_slot(&self) -> u32 {
-        self.ring_slot * RW_TARGETS_PER_SLOT + 2
+    pub fn f16_src_col_slot(&self) -> u32 {
+        self.ring_slot * RW_F16_PER_SLOT
     }
 
     #[inline]
-    pub fn rw_group_slot(&self, group_idx: usize) -> u32 {
-        self.ring_slot * RW_TARGETS_PER_SLOT + 3 + (group_idx.min(4) as u32)
+    pub fn f16_src_shape_slot(&self) -> u32 {
+        self.ring_slot * RW_F16_PER_SLOT + 1
     }
+
+    #[inline]
+    pub fn f16_dst_col_copy_slot(&self) -> u32 {
+        self.ring_slot * RW_F16_PER_SLOT + 2
+    }
+
+    #[inline]
+    pub fn f16_dst_fg_copy_slot(&self) -> u32 {
+        self.ring_slot * RW_F16_PER_SLOT + 3
+    }
+
+    #[inline]
+    pub fn f16_group_col_slot(&self, g: usize) -> u32 {
+        self.ring_slot * RW_F16_PER_SLOT + RW_F16_SCRATCH_PER_SLOT + (g as u32) * 3
+    }
+
+    #[inline]
+    pub fn f16_group_fg_slot(&self, g: usize) -> u32 {
+        self.ring_slot * RW_F16_PER_SLOT + RW_F16_SCRATCH_PER_SLOT + (g as u32) * 3 + 1
+    }
+
+    #[inline]
+    pub fn f16_group_init_slot(&self, g: usize) -> u32 {
+        self.ring_slot * RW_F16_PER_SLOT + RW_F16_SCRATCH_PER_SLOT + (g as u32) * 3 + 2
+    }
+}
+
+fn create_group_layer_vk(
+    mem: &mut VulkanMemory,
+    ring_slot: u32,
+    g: usize,
+    w: u32,
+    h: u32,
+) -> Result<GroupLayerVk> {
+    let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT
+        | vk::ImageUsageFlags::STORAGE
+        | vk::ImageUsageFlags::TRANSFER_SRC
+        | vk::ImageUsageFlags::TRANSFER_DST;
+    let col = mem.create_optimal_image(
+        &format!("pedefeitor_slot{ring_slot}_grp{g}_col"),
+        w,
+        h,
+        vk::Format::R16G16B16A16_SFLOAT,
+        usage,
+    )?;
+    let fg = mem.create_optimal_image(
+        &format!("pedefeitor_slot{ring_slot}_grp{g}_fg"),
+        w,
+        h,
+        vk::Format::R16G16B16A16_SFLOAT,
+        usage,
+    )?;
+    let init = mem.create_optimal_image(
+        &format!("pedefeitor_slot{ring_slot}_grp{g}_init"),
+        w,
+        h,
+        vk::Format::R16G16B16A16_SFLOAT,
+        usage,
+    )?;
+    Ok(GroupLayerVk { col, fg, init })
 }
 
 /// GPU device addresses uploaded for a single page render.
@@ -365,6 +504,13 @@ pub struct FrameBdas {
     pub paints_bda: u64,
 }
 
+#[derive(Copy, Clone)]
+struct GroupStackEntry {
+    gidx: usize,
+    isolated: bool,
+    knockout: bool,
+}
+
 /// Record the complete page rendering command stream into `cmd` using Dynamic Rendering +
 /// `Synchronization2`, leaving `targets.root` in `vk::ImageLayout::TRANSFER_SRC_OPTIMAL` ready
 /// for host staging copy or swapchain blit!
@@ -375,7 +521,8 @@ pub fn record_page_render(
     pipes: &VulkanPipelines,
     set0: vk::DescriptorSet,
     targets: &SlotTargets,
-    page: &TransducedPage,
+    prep: &PreparedGpuScene<'_>,
+    vp: &ViewportUniforms,
     bdas: FrameBdas,
     blend_path: BlendPath,
     cmd: vk::CommandBuffer,
@@ -384,9 +531,10 @@ pub fn record_page_render(
     let device = &ctx.device;
     let w = targets.width;
     let h = targets.height;
+    let insts = prep.instances();
 
     let mut stats = VulkanRenderStats {
-        total_instances: page.instances.len() as u32,
+        total_instances: insts.len() as u32,
         vk_cmd_draws: 0,
         compute_resolve_dispatches: 0,
         clip_mask_passes: 0,
@@ -434,7 +582,8 @@ pub fn record_page_render(
         );
     }
 
-    let bg = page.viewport.bg_rgba8.to_le_bytes();
+    let bg = vp.bg_rgba8.to_le_bytes();
+    let bg_opaque = bg[3] == 255;
     let clear_bg = vk::ClearValue {
         color: vk::ClearColorValue {
             float32: [
@@ -446,7 +595,7 @@ pub fn record_page_render(
         },
     };
 
-    // Transition `root`: UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL and clear to page background.
+    // Transition `root`: UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL.
     barrier_image(
         device,
         cmd,
@@ -459,7 +608,6 @@ pub fn record_page_render(
         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
     );
 
-    let insts = page.instances.as_slice();
     if insts.is_empty() {
         begin_single_color_rendering(device, cmd, targets.root.view, w, h, Some(clear_bg));
         unsafe { device.cmd_end_rendering(cmd) };
@@ -477,27 +625,38 @@ pub fn record_page_render(
         return stats;
     }
 
-    // Track whether `root` still needs its initial clear (so the very first ROP pass can fuse
-    // LOAD_OP_CLEAR with the first draw call = zero wasted clear pass!).
     let mut root_cleared = false;
     let mut root_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-    let mut clip_depth: usize = 0;
+    let mut root_copy_layout = vk::ImageLayout::UNDEFINED;
 
-    // For `HybridComputeFallback` / deep group overflow:
-    let mut active_group_slot: usize = 0;
-    let mut group_layouts = [vk::ImageLayout::UNDEFINED; 5];
-    let mut dst_copy_layout = vk::ImageLayout::UNDEFINED;
-    let mut src_layer_layout = vk::ImageLayout::UNDEFINED;
+    // Zero-copy clip stack with `CLIP_INTERSECT` ping-pong slot index tracking!
+    // Indices `0..clip_r8.len()` refer to `targets.clip_r8[idx]`; index `CLIP_LEVELS_PER_RING` = `clip_scratch`.
+    let mut clip_stack: Vec<usize> = Vec::new();
+    let mut free_clip_scratch: usize = CLIP_LEVELS_PER_RING as usize;
+    let mut clip_layouts = vec![vk::ImageLayout::UNDEFINED; CLIP_SLOTS_PER_RING as usize];
 
-    // Check if the entire page has `max_concurrent_group_depth <= 2 && max_clip_depth <= 2`
-    // for on-chip ROAA / FSI programmable complex scopes.
+    // Exact Tier 3 group stack & image layout tracking
+    let mut group_stack: Vec<GroupStackEntry> = Vec::new();
+    let mut grp_layouts: Vec<[vk::ImageLayout; 3]> =
+        vec![[vk::ImageLayout::UNDEFINED; 3]; targets.group_layers.len()];
+    let mut f16_scratch_layouts = [vk::ImageLayout::UNDEFINED; 4];
+
+    // Tier 2 single-pass ROAA/FSI is provably exact ONLY when there are no non-isolated or
+    // knockout groups and nesting fits inside the 2-slot on-chip PLS attachments!
+    let single_pass_exact = !prep.reqs.has_non_isolated_group
+        && !prep.reqs.has_knockout_group
+        && prep.reqs.effective_max_group_depth <= 2;
     let can_use_roaa = blend_path == BlendPath::TileLocalReadRoaa
         && pipes.pso_roaa_programmable.is_some()
         && targets.roaa_set1.is_some()
-        && page.max_concurrent_group_depth <= 2;
+        && single_pass_exact;
     let can_use_fsi = blend_path == BlendPath::FragmentShaderInterlock
         && pipes.pso_fsi_programmable.is_some()
-        && page.max_concurrent_group_depth <= 2;
+        && single_pass_exact;
+
+    let all_stages = vk::ShaderStageFlags::VERTEX
+        | vk::ShaderStageFlags::FRAGMENT
+        | vk::ShaderStageFlags::COMPUTE;
 
     let mut i = 0usize;
     while i < insts.len() {
@@ -508,56 +667,31 @@ pub fn record_page_render(
         };
 
         // -------------------------------------------------------------------
-        // 1. FAST PATH: Fixed-Function Hardware ROP Pipeline (`Normal`, `Multiply`, `Screen`)
-        //    at `active_group_slot == 0` — coalesces ALL contiguous primitives (including
-        //    multiple bindless images!) into ONE `vkCmdDraw(4, run_len, 0, run_start)`!
+        // 1. TIER 1 FAST PATH: Fixed-Function Hardware ROP Pipeline
+        //    (`Normal`, `Screen`, or `Multiply` when `bg_opaque`) at root level!
+        //    Coalesces ALL contiguous renderables (including DirectPathF32, TilingPattern,
+        //    multiple bindless images, and soft-masked primitives) into ONE `vkCmdDraw`!
         // -------------------------------------------------------------------
-        let is_renderable = matches!(
-            kind,
-            PrimKind::SdfRect
-                | PrimKind::SdfLineCapsule
-                | PrimKind::SlugShape
-                | PrimKind::ImageQuad
-                | PrimKind::ShadingQuad
-        );
         let blend = inst.blend_mode();
-        let rop_eligible = is_renderable
-            && active_group_slot == 0
-            && (inst.slot() == 0)
-            && matches!(
-                blend,
-                PdfBlendMode::Normal | PdfBlendMode::Multiply | PdfBlendMode::Screen
-            );
-
-        if rop_eligible {
+        let rop_blend_ok = blend == PdfBlendMode::Normal
+            || blend == PdfBlendMode::Screen
+            || (blend == PdfBlendMode::Multiply && bg_opaque);
+        if group_stack.is_empty() && is_renderable_kind(kind) && rop_blend_ok {
             let run_start = i;
             let mut run_end = i;
             while run_end < insts.len() {
                 let c = insts[run_end];
-                let Some(ck) = c.kind() else {
-                    break;
-                };
-                if !matches!(
-                    ck,
-                    PrimKind::SdfRect
-                        | PrimKind::SdfLineCapsule
-                        | PrimKind::SlugShape
-                        | PrimKind::ImageQuad
-                        | PrimKind::ShadingQuad
-                ) {
-                    break;
-                }
-                if c.blend_mode() != blend || c.slot() != 0 {
+                let Some(ck) = c.kind() else { break };
+                if !is_renderable_kind(ck) || c.blend_mode() != blend {
                     break;
                 }
                 run_end += 1;
             }
 
             if root_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
-                transition_root_to_color_attachment(device, cmd, targets.root.image, root_layout);
+                transition_for_color_attachment(device, cmd, targets.root.image, root_layout);
                 root_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
             }
-
             let clear_opt = if !root_cleared {
                 root_cleared = true;
                 Some(clear_bg)
@@ -570,11 +704,7 @@ pub fn record_page_render(
                 PdfBlendMode::Screen => pipes.pso_rop_screen,
                 _ => pipes.pso_rop_srcover,
             };
-            let clip_tex = if clip_depth == 0 {
-                WHITE_TEXTURE_SLOT
-            } else {
-                targets.clip_bindless_slot((clip_depth - 1).min(CLIP_LEVELS_PER_RING as usize - 1))
-            };
+            let clip_tex = active_clip_bindless_slot(targets, &clip_stack);
             let mut pc = base_pc;
             pc.render_flags = pack_render_flags(clip_tex, targets.ring_slot, 0, false);
 
@@ -585,15 +715,13 @@ pub fn record_page_render(
                 device.cmd_push_constants(
                     cmd,
                     pipes.main_layout,
-                    vk::ShaderStageFlags::VERTEX
-                        | vk::ShaderStageFlags::FRAGMENT
-                        | vk::ShaderStageFlags::COMPUTE,
+                    all_stages,
                     0,
                     bytemuck::bytes_of(&pc),
                 );
                 device.cmd_draw(cmd, 4, (run_end - run_start) as u32, 0, run_start as u32);
+                device.cmd_end_rendering(cmd);
             }
-            unsafe { device.cmd_end_rendering(cmd) };
             stats.vk_cmd_draws += 1;
             stats.rop_fast_path_instances += (run_end - run_start) as u32;
             if run_end < insts.len() {
@@ -611,75 +739,35 @@ pub fn record_page_render(
         // -------------------------------------------------------------------
         // 2. Top-Level `ClipPush` / `ClipPop` (outside groups -> fast `R8_UNORM` bindless mask)
         // -------------------------------------------------------------------
-        if active_group_slot == 0 && kind == PrimKind::ClipPush {
-            let level = clip_depth.min(CLIP_LEVELS_PER_RING as usize - 1);
-            let parent_slot = if clip_depth == 0 {
-                WHITE_TEXTURE_SLOT
-            } else {
-                targets.clip_bindless_slot((clip_depth - 1).min(CLIP_LEVELS_PER_RING as usize - 1))
-            };
-            let child_img = &targets.clip_r8[level];
-            barrier_image(
+        if group_stack.is_empty() && kind == PrimKind::ClipPush {
+            record_clip_push_r8(
                 device,
                 cmd,
-                child_img.image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+                pipes,
+                targets,
+                inst,
+                i,
+                base_pc,
+                w,
+                h,
+                &mut clip_stack,
+                &mut free_clip_scratch,
+                &mut clip_layouts,
+                &mut stats,
             );
-            let clear_zero = vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 1.0],
-                },
-            };
-            let mut pc = base_pc;
-            pc.render_flags = pack_render_flags(parent_slot, targets.ring_slot, 0, false);
-
-            begin_single_color_rendering(device, cmd, child_img.view, w, h, Some(clear_zero));
-            set_viewport_scissor(device, cmd, w, h, [0, 0, w, h]);
-            unsafe {
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.pso_clip_r8);
-                device.cmd_push_constants(
-                    cmd,
-                    pipes.main_layout,
-                    vk::ShaderStageFlags::VERTEX
-                        | vk::ShaderStageFlags::FRAGMENT
-                        | vk::ShaderStageFlags::COMPUTE,
-                    0,
-                    bytemuck::bytes_of(&pc),
-                );
-                device.cmd_draw(cmd, 4, 1, 0, i as u32);
-                device.cmd_end_rendering(cmd);
-            }
-            barrier_image(
-                device,
-                cmd,
-                child_img.image,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-            );
-            clip_depth += 1;
-            stats.clip_mask_passes += 1;
             i += 1;
             continue;
         }
-        if active_group_slot == 0 && kind == PrimKind::ClipPop {
-            clip_depth = clip_depth.saturating_sub(1);
+        if group_stack.is_empty() && kind == PrimKind::ClipPop {
+            clip_stack.pop();
             i += 1;
             continue;
         }
 
-        // Ensure `root` is cleared before any complex scope reads from `root`!
+        // Ensure `root` is cleared before any complex scope or group reads from `root`!
         if !root_cleared {
             if root_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
-                transition_root_to_color_attachment(device, cmd, targets.root.image, root_layout);
+                transition_for_color_attachment(device, cmd, targets.root.image, root_layout);
                 root_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
             }
             begin_single_color_rendering(device, cmd, targets.root.view, w, h, Some(clear_bg));
@@ -688,20 +776,14 @@ pub fn record_page_render(
         }
 
         // -------------------------------------------------------------------
-        // 3. Complex PDF 1.4 Scope (`GroupPush..GroupPop`, non-separable blend, `/SMask`)
-        //    Determine scope end `scope_end` when starting at `active_group_slot == 0`
-        //    so `ROAA` or `FSI` can execute the ENTIRE nested group in ONE scope!
+        // 3. TIER 2 FAST PATH: Single-Pass On-Chip ROAA / FSI Complex Scope
+        //    (provably exact: isolated-only, non-knockout, group_depth <= 2, local_clips <= 2)
         // -------------------------------------------------------------------
-        if active_group_slot == 0 && (can_use_roaa || can_use_fsi) {
-            let (scope_end, max_local_clips, scope_bbox) = find_complex_scope(page, insts, i, w, h);
+        if group_stack.is_empty() && (can_use_roaa || can_use_fsi) {
+            let (scope_end, max_local_clips, scope_bbox) =
+                find_complex_scope(vp, insts, i, w, h, bg_opaque);
             if max_local_clips <= 2 {
-                let outer_clip_slot = if clip_depth == 0 {
-                    WHITE_TEXTURE_SLOT
-                } else {
-                    targets
-                        .clip_bindless_slot((clip_depth - 1).min(CLIP_LEVELS_PER_RING as usize - 1))
-                };
-
+                let outer_clip_slot = active_clip_bindless_slot(targets, &clip_stack);
                 if can_use_roaa {
                     record_roaa_scope(
                         device,
@@ -746,54 +828,641 @@ pub fn record_page_render(
         }
 
         // -------------------------------------------------------------------
-        // 4. `BlendPath::HybridComputeFallback` (and deep `group_depth > 2` overflow)
+        // 4. TIER 3: Exact Full-State ISO 32000-1 GPU Path
+        //    (unbounded clips + CLIP_INTERSECT, unbounded RGBA16F groups with
+        //     non-isolated backdrop removal §11.4.5 & knockout §11.4.6, 2-MRT Normal
+        //     coalescing, and exact f32 scissored compute resolves!)
         // -------------------------------------------------------------------
-        if root_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
-            transition_root_to_color_attachment(device, cmd, targets.root.image, root_layout);
-            root_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        match kind {
+            PrimKind::ClipPush => {
+                record_clip_push_r8(
+                    device,
+                    cmd,
+                    pipes,
+                    targets,
+                    inst,
+                    i,
+                    base_pc,
+                    w,
+                    h,
+                    &mut clip_stack,
+                    &mut free_clip_scratch,
+                    &mut clip_layouts,
+                    &mut stats,
+                );
+                i += 1;
+            }
+            PrimKind::ClipPop => {
+                clip_stack.pop();
+                i += 1;
+            }
+            PrimKind::GroupPush => {
+                stats.draw_break_reasons.group_push += 1;
+                stats.offscreen_group_spills += 1;
+                let gidx = group_stack.len().min(targets.group_layers.len() - 1);
+                let isolated = (inst.flags() & prim_flags::ISOLATED_GROUP) != 0;
+                let knockout = (inst.flags() & prim_flags::KNOCKOUT_GROUP) != 0;
+                let grp = &targets.group_layers[gidx];
+
+                let clear_zero = vk::ClearValue {
+                    color: vk::ClearColorValue {
+                        float32: [0.0, 0.0, 0.0, 0.0],
+                    },
+                };
+
+                // Clear `col`, `fg`, `init` to transparent black in ONE 3-MRT render pass so
+                // even pixels outside `copy_box` are well-defined!
+                transition_for_color_attachment(device, cmd, grp.col.image, grp_layouts[gidx][0]);
+                transition_for_color_attachment(device, cmd, grp.fg.image, grp_layouts[gidx][1]);
+                transition_for_color_attachment(device, cmd, grp.init.image, grp_layouts[gidx][2]);
+                let clear_atts = [
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(grp.col.view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(clear_zero),
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(grp.fg.view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(clear_zero),
+                    vk::RenderingAttachmentInfo::default()
+                        .image_view(grp.init.view)
+                        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                        .load_op(vk::AttachmentLoadOp::CLEAR)
+                        .store_op(vk::AttachmentStoreOp::STORE)
+                        .clear_value(clear_zero),
+                ];
+                let ri = vk::RenderingInfo::default()
+                    .render_area(vk::Rect2D {
+                        offset: vk::Offset2D { x: 0, y: 0 },
+                        extent: vk::Extent2D {
+                            width: w,
+                            height: h,
+                        },
+                    })
+                    .layer_count(1)
+                    .color_attachments(&clear_atts);
+                unsafe {
+                    device.cmd_begin_rendering(cmd, &ri);
+                    device.cmd_end_rendering(cmd);
+                }
+                grp_layouts[gidx] = [vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL; 3];
+
+                if !isolated {
+                    let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w, h);
+                    let copy_box = if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                        bbox
+                    } else {
+                        [0, 0, w, h]
+                    };
+
+                    if let Some(parent) = group_stack.last().copied() {
+                        // ISO 32000-1 §11.4.6: non-isolated group inside knockout parent inherits
+                        // parent's initial backdrop `(C_0, α_0)` (`parent.init`)!
+                        let p_layer = &targets.group_layers[parent.gidx];
+                        let (src_img, src_slot_idx) = if parent.knockout {
+                            (p_layer.init.image, 2usize)
+                        } else {
+                            (p_layer.col.image, 0usize)
+                        };
+                        let src_old = grp_layouts[parent.gidx][src_slot_idx];
+                        copy_image_to_two_dsts(
+                            device,
+                            cmd,
+                            src_img,
+                            src_old,
+                            grp.col.image,
+                            grp_layouts[gidx][0],
+                            grp.init.image,
+                            grp_layouts[gidx][2],
+                            copy_box,
+                        );
+                        grp_layouts[parent.gidx][src_slot_idx] =
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                        grp_layouts[gidx][0] = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                        grp_layouts[gidx][2] = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                    } else {
+                        // Parent is `root` (`RGBA8_UNORM`) -> hardware `vkCmdBlitImage` converts
+                        // `RGBA8 -> RGBA16F` natively into both `grp.col` and `grp.init`!
+                        blit_image_to_two_dsts(
+                            device,
+                            cmd,
+                            targets.root.image,
+                            root_layout,
+                            grp.col.image,
+                            grp_layouts[gidx][0],
+                            grp.init.image,
+                            grp_layouts[gidx][2],
+                            copy_box,
+                        );
+                        root_layout = vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+                        grp_layouts[gidx][0] = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                        grp_layouts[gidx][2] = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
+                    }
+                }
+
+                group_stack.push(GroupStackEntry {
+                    gidx,
+                    isolated,
+                    knockout,
+                });
+                i += 1;
+            }
+            PrimKind::GroupPop => {
+                if let Some(child) = group_stack.pop() {
+                    let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w, h);
+                    if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                        let parent_opt = group_stack.last().copied();
+                        let opacity = f16::from_bits(inst.aux_f16[1]).to_f32().clamp(0.0, 1.0);
+                        let smask_p1 = inst.smask_idx_plus1() as u32;
+                        let clip_tex = active_clip_bindless_slot(targets, &clip_stack);
+
+                        let mut rp_flags = 0u32;
+                        if child.isolated {
+                            rp_flags |= 1 << 0;
+                        }
+                        if parent_opt.is_some_and(|p| p.knockout) {
+                            rp_flags |= 1 << 1;
+                        }
+                        if !clip_stack.is_empty() {
+                            rp_flags |= 1 << 2;
+                        }
+                        if smask_p1 > 0 {
+                            rp_flags |= 1 << 3;
+                        }
+
+                        // Transition child group layers -> GENERAL for compute reads
+                        let cg = &targets.group_layers[child.gidx];
+                        transition_for_compute_rw(
+                            device,
+                            cmd,
+                            cg.col.image,
+                            grp_layouts[child.gidx][0],
+                        );
+                        transition_for_compute_rw(
+                            device,
+                            cmd,
+                            cg.fg.image,
+                            grp_layouts[child.gidx][1],
+                        );
+                        grp_layouts[child.gidx][0] = vk::ImageLayout::GENERAL;
+                        grp_layouts[child.gidx][1] = vk::ImageLayout::GENERAL;
+                        if !child.isolated {
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                cg.init.image,
+                                grp_layouts[child.gidx][2],
+                            );
+                            grp_layouts[child.gidx][2] = vk::ImageLayout::GENERAL;
+                        }
+
+                        if let Some(p) = parent_opt {
+                            let pg = &targets.group_layers[p.gidx];
+                            copy_image_subrect(
+                                device,
+                                cmd,
+                                pg.col.image,
+                                grp_layouts[p.gidx][0],
+                                targets.f16_scratch[2].image,
+                                f16_scratch_layouts[2],
+                                bbox,
+                            );
+                            copy_image_subrect(
+                                device,
+                                cmd,
+                                pg.fg.image,
+                                grp_layouts[p.gidx][1],
+                                targets.f16_scratch[3].image,
+                                f16_scratch_layouts[3],
+                                bbox,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                targets.f16_scratch[2].image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                targets.f16_scratch[3].image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                pg.col.image,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                pg.fg.image,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            );
+                            f16_scratch_layouts[2] = vk::ImageLayout::GENERAL;
+                            f16_scratch_layouts[3] = vk::ImageLayout::GENERAL;
+                            grp_layouts[p.gidx][0] = vk::ImageLayout::GENERAL;
+                            grp_layouts[p.gidx][1] = vk::ImageLayout::GENERAL;
+                            if p.knockout {
+                                transition_for_compute_rw(
+                                    device,
+                                    cmd,
+                                    pg.init.image,
+                                    grp_layouts[p.gidx][2],
+                                );
+                                grp_layouts[p.gidx][2] = vk::ImageLayout::GENERAL;
+                            }
+
+                            let rpc = ResolvePushConstants {
+                                bbox_px: bbox,
+                                paints_bda: bdas.paints_bda,
+                                mode_op_flags: pack_resolve_mode_op_flags(
+                                    inst.blend_mode() as u32,
+                                    3,
+                                    rp_flags,
+                                    smask_p1,
+                                ),
+                                opacity,
+                                dst_col_in_slot: targets.f16_dst_col_copy_slot(),
+                                dst_fg_in_slot: targets.f16_dst_fg_copy_slot(),
+                                dst_init_in_slot: targets.f16_group_init_slot(p.gidx),
+                                src_col_in_slot: targets.f16_group_col_slot(child.gidx),
+                                src_fg_in_slot: targets.f16_group_fg_slot(child.gidx),
+                                src_init_in_slot: targets.f16_group_init_slot(child.gidx),
+                                out_slots_packed: targets.f16_group_col_slot(p.gidx)
+                                    | (targets.f16_group_fg_slot(p.gidx) << 16),
+                                clip_tex_slot: clip_tex,
+                            };
+                            dispatch_resolve(device, cmd, pipes, &rpc);
+                        } else {
+                            copy_image_subrect(
+                                device,
+                                cmd,
+                                targets.root.image,
+                                root_layout,
+                                targets.root_copy.image,
+                                root_copy_layout,
+                                bbox,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                targets.root_copy.image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                targets.root.image,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            );
+                            root_copy_layout = vk::ImageLayout::GENERAL;
+                            root_layout = vk::ImageLayout::GENERAL;
+
+                            let rpc = ResolvePushConstants {
+                                bbox_px: bbox,
+                                paints_bda: bdas.paints_bda,
+                                mode_op_flags: pack_resolve_mode_op_flags(
+                                    inst.blend_mode() as u32,
+                                    2,
+                                    rp_flags,
+                                    smask_p1,
+                                ),
+                                opacity,
+                                dst_col_in_slot: targets.rw_root_copy_slot(),
+                                dst_fg_in_slot: targets.f16_dst_fg_copy_slot(),
+                                dst_init_in_slot: targets.f16_dst_fg_copy_slot(),
+                                src_col_in_slot: targets.f16_group_col_slot(child.gidx),
+                                src_fg_in_slot: targets.f16_group_fg_slot(child.gidx),
+                                src_init_in_slot: targets.f16_group_init_slot(child.gidx),
+                                out_slots_packed: targets.rw_root_slot(),
+                                clip_tex_slot: clip_tex,
+                            };
+                            dispatch_resolve(device, cmd, pipes, &rpc);
+                        }
+                        stats.compute_resolve_dispatches += 1;
+                    }
+                }
+                i += 1;
+            }
+            _ => {
+                let cur_grp = group_stack.last().copied();
+                let clip_tex = active_clip_bindless_slot(targets, &clip_stack);
+
+                // Coalesced 2-MRT hardware Normal blend inside any non-knockout group!
+                if let Some(g) = cur_grp
+                    && !g.knockout
+                    && blend == PdfBlendMode::Normal
+                {
+                    let run_start = i;
+                    let mut run_end = i;
+                    while run_end < insts.len() {
+                        let c = insts[run_end];
+                        let Some(ck) = c.kind() else { break };
+                        if !is_renderable_kind(ck) || c.blend_mode() != PdfBlendMode::Normal {
+                            break;
+                        }
+                        run_end += 1;
+                    }
+
+                    let gl = &targets.group_layers[g.gidx];
+                    if grp_layouts[g.gidx][0] != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+                        transition_for_color_attachment(
+                            device,
+                            cmd,
+                            gl.col.image,
+                            grp_layouts[g.gidx][0],
+                        );
+                        grp_layouts[g.gidx][0] = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                    }
+                    if grp_layouts[g.gidx][1] != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+                        transition_for_color_attachment(
+                            device,
+                            cmd,
+                            gl.fg.image,
+                            grp_layouts[g.gidx][1],
+                        );
+                        grp_layouts[g.gidx][1] = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+                    }
+
+                    let atts = [
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(gl.col.view)
+                            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::LOAD)
+                            .store_op(vk::AttachmentStoreOp::STORE),
+                        vk::RenderingAttachmentInfo::default()
+                            .image_view(gl.fg.view)
+                            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::LOAD)
+                            .store_op(vk::AttachmentStoreOp::STORE),
+                    ];
+                    let ri = vk::RenderingInfo::default()
+                        .render_area(vk::Rect2D {
+                            offset: vk::Offset2D { x: 0, y: 0 },
+                            extent: vk::Extent2D {
+                                width: w,
+                                height: h,
+                            },
+                        })
+                        .layer_count(1)
+                        .color_attachments(&atts);
+                    let mut pc = base_pc;
+                    pc.render_flags = pack_render_flags(clip_tex, targets.ring_slot, 0, false);
+                    unsafe {
+                        device.cmd_begin_rendering(cmd, &ri);
+                        set_viewport_scissor(device, cmd, w, h, [0, 0, w, h]);
+                        device.cmd_bind_pipeline(
+                            cmd,
+                            vk::PipelineBindPoint::GRAPHICS,
+                            pipes.pso_group_mrt,
+                        );
+                        device.cmd_push_constants(
+                            cmd,
+                            pipes.main_layout,
+                            all_stages,
+                            0,
+                            bytemuck::bytes_of(&pc),
+                        );
+                        device.cmd_draw(cmd, 4, (run_end - run_start) as u32, 0, run_start as u32);
+                        device.cmd_end_rendering(cmd);
+                    }
+                    stats.vk_cmd_draws += 1;
+                    stats.rop_fast_path_instances += (run_end - run_start) as u32;
+                    i = run_end;
+                } else {
+                    // Exact 2-MRT split element raster (`(cs*q, q)` + `(f_eff, 0, 0, 1)`)
+                    // followed by scissored ISO 32000-1 compute resolve!
+                    let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w, h);
+                    if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                        transition_for_color_attachment(
+                            device,
+                            cmd,
+                            targets.f16_scratch[0].image,
+                            f16_scratch_layouts[0],
+                        );
+                        transition_for_color_attachment(
+                            device,
+                            cmd,
+                            targets.f16_scratch[1].image,
+                            f16_scratch_layouts[1],
+                        );
+                        let clear_zero = vk::ClearValue {
+                            color: vk::ClearColorValue {
+                                float32: [0.0, 0.0, 0.0, 0.0],
+                            },
+                        };
+                        let atts = [
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(targets.f16_scratch[0].view)
+                                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                                .load_op(vk::AttachmentLoadOp::CLEAR)
+                                .store_op(vk::AttachmentStoreOp::STORE)
+                                .clear_value(clear_zero),
+                            vk::RenderingAttachmentInfo::default()
+                                .image_view(targets.f16_scratch[1].view)
+                                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                                .load_op(vk::AttachmentLoadOp::CLEAR)
+                                .store_op(vk::AttachmentStoreOp::STORE)
+                                .clear_value(clear_zero),
+                        ];
+                        let ri = vk::RenderingInfo::default()
+                            .render_area(vk::Rect2D {
+                                offset: vk::Offset2D {
+                                    x: bbox[0] as i32,
+                                    y: bbox[1] as i32,
+                                },
+                                extent: vk::Extent2D {
+                                    width: (bbox[2] - bbox[0]).max(1),
+                                    height: (bbox[3] - bbox[1]).max(1),
+                                },
+                            })
+                            .layer_count(1)
+                            .color_attachments(&atts);
+                        let mut pc = base_pc;
+                        pc.render_flags = pack_render_flags(clip_tex, targets.ring_slot, 0, false);
+                        unsafe {
+                            device.cmd_begin_rendering(cmd, &ri);
+                            set_viewport_scissor(device, cmd, w, h, bbox);
+                            device.cmd_bind_pipeline(
+                                cmd,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                pipes.pso_elem_split,
+                            );
+                            device.cmd_push_constants(
+                                cmd,
+                                pipes.main_layout,
+                                all_stages,
+                                0,
+                                bytemuck::bytes_of(&pc),
+                            );
+                            device.cmd_draw(cmd, 4, 1, 0, i as u32);
+                            device.cmd_end_rendering(cmd);
+                        }
+                        stats.vk_cmd_draws += 1;
+
+                        transition_for_compute_rw(
+                            device,
+                            cmd,
+                            targets.f16_scratch[0].image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        );
+                        transition_for_compute_rw(
+                            device,
+                            cmd,
+                            targets.f16_scratch[1].image,
+                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+                        );
+                        f16_scratch_layouts[0] = vk::ImageLayout::GENERAL;
+                        f16_scratch_layouts[1] = vk::ImageLayout::GENERAL;
+
+                        if let Some(g) = cur_grp {
+                            let gl = &targets.group_layers[g.gidx];
+                            copy_image_subrect(
+                                device,
+                                cmd,
+                                gl.col.image,
+                                grp_layouts[g.gidx][0],
+                                targets.f16_scratch[2].image,
+                                f16_scratch_layouts[2],
+                                bbox,
+                            );
+                            copy_image_subrect(
+                                device,
+                                cmd,
+                                gl.fg.image,
+                                grp_layouts[g.gidx][1],
+                                targets.f16_scratch[3].image,
+                                f16_scratch_layouts[3],
+                                bbox,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                targets.f16_scratch[2].image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                targets.f16_scratch[3].image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                gl.col.image,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                gl.fg.image,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            );
+                            f16_scratch_layouts[2] = vk::ImageLayout::GENERAL;
+                            f16_scratch_layouts[3] = vk::ImageLayout::GENERAL;
+                            grp_layouts[g.gidx][0] = vk::ImageLayout::GENERAL;
+                            grp_layouts[g.gidx][1] = vk::ImageLayout::GENERAL;
+                            if g.knockout {
+                                transition_for_compute_rw(
+                                    device,
+                                    cmd,
+                                    gl.init.image,
+                                    grp_layouts[g.gidx][2],
+                                );
+                                grp_layouts[g.gidx][2] = vk::ImageLayout::GENERAL;
+                            }
+
+                            let rpc = ResolvePushConstants {
+                                bbox_px: bbox,
+                                paints_bda: bdas.paints_bda,
+                                mode_op_flags: pack_resolve_mode_op_flags(
+                                    blend as u32,
+                                    1,
+                                    u32::from(g.knockout) << 1,
+                                    0,
+                                ),
+                                opacity: 1.0,
+                                dst_col_in_slot: targets.f16_dst_col_copy_slot(),
+                                dst_fg_in_slot: targets.f16_dst_fg_copy_slot(),
+                                dst_init_in_slot: targets.f16_group_init_slot(g.gidx),
+                                src_col_in_slot: targets.f16_src_col_slot(),
+                                src_fg_in_slot: targets.f16_src_shape_slot(),
+                                src_init_in_slot: targets.f16_src_shape_slot(),
+                                out_slots_packed: targets.f16_group_col_slot(g.gidx)
+                                    | (targets.f16_group_fg_slot(g.gidx) << 16),
+                                clip_tex_slot: WHITE_TEXTURE_SLOT,
+                            };
+                            dispatch_resolve(device, cmd, pipes, &rpc);
+                        } else {
+                            copy_image_subrect(
+                                device,
+                                cmd,
+                                targets.root.image,
+                                root_layout,
+                                targets.root_copy.image,
+                                root_copy_layout,
+                                bbox,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                targets.root_copy.image,
+                                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                            );
+                            transition_for_compute_rw(
+                                device,
+                                cmd,
+                                targets.root.image,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            );
+                            root_copy_layout = vk::ImageLayout::GENERAL;
+                            root_layout = vk::ImageLayout::GENERAL;
+
+                            let rpc = ResolvePushConstants {
+                                bbox_px: bbox,
+                                paints_bda: bdas.paints_bda,
+                                mode_op_flags: pack_resolve_mode_op_flags(blend as u32, 0, 0, 0),
+                                opacity: 1.0,
+                                dst_col_in_slot: targets.rw_root_copy_slot(),
+                                dst_fg_in_slot: targets.f16_dst_fg_copy_slot(),
+                                dst_init_in_slot: targets.f16_dst_fg_copy_slot(),
+                                src_col_in_slot: targets.f16_src_col_slot(),
+                                src_fg_in_slot: targets.f16_src_shape_slot(),
+                                src_init_in_slot: targets.f16_src_shape_slot(),
+                                out_slots_packed: targets.rw_root_slot(),
+                                clip_tex_slot: WHITE_TEXTURE_SLOT,
+                            };
+                            dispatch_resolve(device, cmd, pipes, &rpc);
+                        }
+
+                        stats.compute_resolve_dispatches += 1;
+                        stats.programmable_blend_instances += 1;
+                        stats.draw_break_reasons.blend_change += 1;
+                    }
+                    i += 1;
+                }
+            }
         }
-        i = record_hybrid_compute_step(
-            device,
-            cmd,
-            pipes,
-            targets,
-            page,
-            insts,
-            i,
-            base_pc,
-            w,
-            h,
-            &mut clip_depth,
-            &mut active_group_slot,
-            &mut root_layout,
-            &mut group_layouts,
-            &mut dst_copy_layout,
-            &mut src_layer_layout,
-            &mut stats,
-        );
     }
 
-    // Ensure `root` is cleared if loop skipped everything
     if !root_cleared {
+        if root_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
+            transition_for_color_attachment(device, cmd, targets.root.image, root_layout);
+            root_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
+        }
         begin_single_color_rendering(device, cmd, targets.root.view, w, h, Some(clear_bg));
         unsafe { device.cmd_end_rendering(cmd) };
     }
 
     // Final barrier: transition `root` -> `TRANSFER_SRC_OPTIMAL` for staging copy / blit.
-    let (src_stage, src_access) = match root_layout {
-        vk::ImageLayout::GENERAL => (
-            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        ),
-        vk::ImageLayout::RENDERING_LOCAL_READ_KHR => (
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        ),
-        _ => (
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        ),
-    };
+    let (src_stage, src_access) = layout_src_sync(root_layout);
     barrier_image(
         device,
         cmd,
@@ -809,13 +1478,126 @@ pub fn record_page_render(
     stats
 }
 
+#[inline]
+fn is_renderable_kind(kind: PrimKind) -> bool {
+    matches!(
+        kind,
+        PrimKind::SdfRect
+            | PrimKind::SdfLineCapsule
+            | PrimKind::SlugShape
+            | PrimKind::DirectPathF32
+            | PrimKind::ImageQuad
+            | PrimKind::ShadingQuad
+            | PrimKind::TilingPattern
+    )
+}
+
+#[inline]
+fn active_clip_bindless_slot(targets: &SlotTargets, clip_stack: &[usize]) -> u32 {
+    match clip_stack.last() {
+        None => WHITE_TEXTURE_SLOT,
+        Some(&idx) => targets.clip_bindless_slot(idx),
+    }
+}
+
+/// Record a single `R8_UNORM` analytical clip push (or zero-copy `CLIP_INTERSECT` ping-pong).
+#[allow(clippy::too_many_arguments)]
+fn record_clip_push_r8(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    pipes: &VulkanPipelines,
+    targets: &SlotTargets,
+    inst: pedefeitor_core::PrimitiveInstance,
+    inst_idx: usize,
+    base_pc: PushConstants,
+    w: u32,
+    h: u32,
+    clip_stack: &mut Vec<usize>,
+    free_clip_scratch: &mut usize,
+    clip_layouts: &mut [vk::ImageLayout],
+    stats: &mut VulkanRenderStats,
+) {
+    let is_intersect = (inst.flags() & prim_flags::CLIP_INTERSECT) != 0;
+    let parent_slot = active_clip_bindless_slot(targets, clip_stack);
+
+    let dst_idx = if is_intersect && !clip_stack.is_empty() {
+        *free_clip_scratch
+    } else {
+        // Pick an unused index in `0..targets.clip_r8.len()` (or reuse top if at cap)
+        (0..targets.clip_r8.len())
+            .find(|idx| !clip_stack.contains(idx) && *idx != *free_clip_scratch)
+            .unwrap_or_else(|| clip_stack.len().min(targets.clip_r8.len() - 1))
+    };
+
+    let dst_img = targets.clip_img_by_idx(dst_idx);
+    let old_layout = clip_layouts[dst_idx];
+    let (src_stage, src_access) = layout_src_sync(old_layout);
+    barrier_image(
+        device,
+        cmd,
+        dst_img.image,
+        old_layout,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        src_stage,
+        src_access,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+    );
+
+    let clear_zero = vk::ClearValue {
+        color: vk::ClearColorValue {
+            float32: [0.0, 0.0, 0.0, 1.0],
+        },
+    };
+    let mut pc = base_pc;
+    pc.render_flags = pack_render_flags(parent_slot, targets.ring_slot, 0, false);
+
+    begin_single_color_rendering(device, cmd, dst_img.view, w, h, Some(clear_zero));
+    set_viewport_scissor(device, cmd, w, h, [0, 0, w, h]);
+    unsafe {
+        device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.pso_clip_r8);
+        device.cmd_push_constants(
+            cmd,
+            pipes.main_layout,
+            vk::ShaderStageFlags::VERTEX
+                | vk::ShaderStageFlags::FRAGMENT
+                | vk::ShaderStageFlags::COMPUTE,
+            0,
+            bytemuck::bytes_of(&pc),
+        );
+        device.cmd_draw(cmd, 4, 1, 0, inst_idx as u32);
+        device.cmd_end_rendering(cmd);
+    }
+
+    barrier_image(
+        device,
+        cmd,
+        dst_img.image,
+        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+        vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+        vk::AccessFlags2::SHADER_SAMPLED_READ,
+    );
+    clip_layouts[dst_idx] = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+
+    if is_intersect && let Some(top) = clip_stack.last_mut() {
+        std::mem::swap(top, free_clip_scratch);
+    } else {
+        clip_stack.push(dst_idx);
+    }
+    stats.clip_mask_passes += 1;
+}
+
 /// Find the end index, max nested clip depth, and union bbox of a complex PDF 1.4 scope starting at `start`.
 fn find_complex_scope(
-    page: &TransducedPage,
+    vp: &ViewportUniforms,
     insts: &[pedefeitor_core::PrimitiveInstance],
     start: usize,
     w: u32,
     h: u32,
+    bg_opaque: bool,
 ) -> (usize, usize, [u32; 4]) {
     let mut i = start;
     let mut grp_depth = 0i32;
@@ -830,7 +1612,7 @@ fn find_complex_scope(
             i += 1;
             continue;
         };
-        let b = decode_bbox_px(page, inst.bbox_q12_4, w, h);
+        let b = decode_bbox_px_vp(vp, inst.bbox_q12_4, w, h);
         if b[2] > b[0] && b[3] > b[1] {
             union_bbox[0] = union_bbox[0].min(b[0]);
             union_bbox[1] = union_bbox[1].min(b[1]);
@@ -848,8 +1630,10 @@ fn find_complex_scope(
                 continue;
             }
             PrimKind::ClipPush => {
-                clip_depth += 1;
-                max_clip = max_clip.max(clip_depth as usize);
+                if (inst.flags() & prim_flags::CLIP_INTERSECT) == 0 {
+                    clip_depth += 1;
+                    max_clip = max_clip.max(clip_depth as usize);
+                }
                 has_clip = true;
             }
             PrimKind::ClipPop => {
@@ -857,14 +1641,11 @@ fn find_complex_scope(
             }
             _ => {
                 if grp_depth == 0 {
-                    // Single non-separable primitive outside any group: coalesce contiguous
-                    // complex primitives at depth 0!
                     let bm = inst.blend_mode();
-                    let is_complex = !matches!(
-                        bm,
-                        PdfBlendMode::Normal | PdfBlendMode::Multiply | PdfBlendMode::Screen
-                    );
-                    if !is_complex {
+                    let rop_ok = bm == PdfBlendMode::Normal
+                        || bm == PdfBlendMode::Screen
+                        || (bm == PdfBlendMode::Multiply && bg_opaque);
+                    if rop_ok {
                         break;
                     }
                 }
@@ -879,8 +1660,8 @@ fn find_complex_scope(
     (i.max(start + 1), max_clip, union_bbox)
 }
 
-/// Execute a complex PDF 1.4 scope in a **SINGLE** `vkCmdBeginRendering` pass using
-/// `VK_KHR_dynamic_rendering_local_read` + `VK_EXT_rasterization_order_attachment_access`!
+/// Execute a provably exact isolated complex scope in a **SINGLE** `vkCmdBeginRendering` pass
+/// using `VK_KHR_dynamic_rendering_local_read` + `VK_EXT_rasterization_order_attachment_access`!
 #[allow(clippy::too_many_arguments)]
 fn record_roaa_scope(
     device: &ash::Device,
@@ -903,17 +1684,7 @@ fn record_roaa_scope(
     let rlayout = pipes.roaa_layout.unwrap();
     let set1 = targets.roaa_set1.unwrap();
 
-    // Transition `root` -> RENDERING_LOCAL_READ_KHR and PLS attachments UNDEFINED -> RENDERING_LOCAL_READ_KHR
-    let (src_stage, src_access) = match *root_layout {
-        vk::ImageLayout::GENERAL => (
-            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        ),
-        _ => (
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        ),
-    };
+    let (src_stage, src_access) = layout_src_sync(*root_layout);
     let pls_src_stage = vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
         | vk::PipelineStageFlags2::FRAGMENT_SHADER
         | vk::PipelineStageFlags2::CLEAR;
@@ -1055,7 +1826,6 @@ fn record_roaa_scope(
         );
     }
 
-    // Track `active_slot` across `GroupPush`/`GroupPop` and coalesce consecutive same-slot runs!
     let mut active_slot = 0u32;
     let mut k = start;
     while k < end {
@@ -1123,7 +1893,6 @@ fn record_roaa_scope(
 
     unsafe {
         device.cmd_end_rendering(cmd);
-        // Re-bind `set = 0` under `main_layout` (compatible set 0, ensures clean state for next pass)
         device.cmd_bind_descriptor_sets(
             cmd,
             vk::PipelineBindPoint::GRAPHICS,
@@ -1135,7 +1904,7 @@ fn record_roaa_scope(
     }
 }
 
-/// Execute a complex PDF 1.4 scope over its tight `scope_bbox` scissor using
+/// Execute a provably exact isolated complex scope over its tight `scope_bbox` scissor using
 /// `VK_EXT_fragment_shader_interlock` (`beginInvocationInterlockARB()`).
 #[allow(clippy::too_many_arguments)]
 fn record_fsi_scope(
@@ -1156,7 +1925,6 @@ fn record_fsi_scope(
 ) {
     let pso = pipes.pso_fsi_programmable.unwrap();
 
-    // Clear PLS scratch layers (`grp1=0, grp2=0, masks=(1,1,1,1)`) via `cmd_clear_color_image`
     let pls_src_stage = vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
         | vk::PipelineStageFlags2::FRAGMENT_SHADER
         | vk::PipelineStageFlags2::CLEAR;
@@ -1227,17 +1995,7 @@ fn record_fsi_scope(
         );
     }
 
-    // Transition `root` + `pls_layers[0..3]` -> `GENERAL` for coherent `imageLoad`/`imageStore`
-    let (src_stage, src_access) = match *root_layout {
-        vk::ImageLayout::GENERAL => (
-            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        ),
-        _ => (
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        ),
-    };
+    let (src_stage, src_access) = layout_src_sync(*root_layout);
     let to_general = [
         vk::ImageMemoryBarrier2::default()
             .src_stage_mask(src_stage)
@@ -1292,7 +2050,6 @@ fn record_fsi_scope(
     }
     *root_layout = vk::ImageLayout::GENERAL;
 
-    // Attachmentless Dynamic Rendering over tight `scope_bbox`!
     let render_info = vk::RenderingInfo::default()
         .render_area(vk::Rect2D {
             offset: vk::Offset2D {
@@ -1378,457 +2135,6 @@ fn record_fsi_scope(
     }
 
     unsafe { device.cmd_end_rendering(cmd) };
-}
-
-/// Universal Vulkan 1.3 `HybridComputeFallback` step (also used for deep `group_depth > 2`).
-#[allow(clippy::too_many_arguments)]
-fn record_hybrid_compute_step(
-    device: &ash::Device,
-    cmd: vk::CommandBuffer,
-    pipes: &VulkanPipelines,
-    targets: &SlotTargets,
-    page: &TransducedPage,
-    insts: &[pedefeitor_core::PrimitiveInstance],
-    i: usize,
-    base_pc: PushConstants,
-    w: u32,
-    h: u32,
-    clip_depth: &mut usize,
-    active_group_slot: &mut usize,
-    root_layout: &mut vk::ImageLayout,
-    group_layouts: &mut [vk::ImageLayout; 5],
-    dst_copy_layout: &mut vk::ImageLayout,
-    src_layer_layout: &mut vk::ImageLayout,
-    stats: &mut VulkanRenderStats,
-) -> usize {
-    let inst = insts[i];
-    let Some(kind) = inst.kind() else {
-        return i + 1;
-    };
-
-    let all_stages = vk::ShaderStageFlags::VERTEX
-        | vk::ShaderStageFlags::FRAGMENT
-        | vk::ShaderStageFlags::COMPUTE;
-
-    match kind {
-        PrimKind::ClipPush => {
-            let level = (*clip_depth).min(CLIP_LEVELS_PER_RING as usize - 1);
-            let parent_slot = if *clip_depth == 0 {
-                WHITE_TEXTURE_SLOT
-            } else {
-                targets.clip_bindless_slot((*clip_depth - 1).min(CLIP_LEVELS_PER_RING as usize - 1))
-            };
-            let child_img = &targets.clip_r8[level];
-            barrier_image(
-                device,
-                cmd,
-                child_img.image,
-                vk::ImageLayout::UNDEFINED,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-            );
-            let clear_zero = vk::ClearValue {
-                color: vk::ClearColorValue {
-                    float32: [0.0, 0.0, 0.0, 1.0],
-                },
-            };
-            let mut pc = base_pc;
-            pc.render_flags = pack_render_flags(parent_slot, targets.ring_slot, 0, false);
-
-            begin_single_color_rendering(device, cmd, child_img.view, w, h, Some(clear_zero));
-            set_viewport_scissor(device, cmd, w, h, [0, 0, w, h]);
-            unsafe {
-                device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes.pso_clip_r8);
-                device.cmd_push_constants(
-                    cmd,
-                    pipes.main_layout,
-                    all_stages,
-                    0,
-                    bytemuck::bytes_of(&pc),
-                );
-                device.cmd_draw(cmd, 4, 1, 0, i as u32);
-                device.cmd_end_rendering(cmd);
-            }
-            barrier_image(
-                device,
-                cmd,
-                child_img.image,
-                vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-                vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                vk::PipelineStageFlags2::FRAGMENT_SHADER,
-                vk::AccessFlags2::SHADER_SAMPLED_READ,
-            );
-            *clip_depth += 1;
-            stats.clip_mask_passes += 1;
-            i + 1
-        }
-        PrimKind::ClipPop => {
-            *clip_depth = clip_depth.saturating_sub(1);
-            i + 1
-        }
-        PrimKind::GroupPush => {
-            stats.draw_break_reasons.group_push += 1;
-            stats.offscreen_group_spills += 1;
-            let slot = (inst.slot() as usize).clamp(1, 5);
-            let gidx = slot - 1;
-            let isolated = (inst.flags() & prim_flags::ISOLATED_GROUP) != 0;
-            if isolated {
-                transition_for_color_attachment(
-                    device,
-                    cmd,
-                    targets.group_layers[gidx].image,
-                    vk::ImageLayout::UNDEFINED,
-                );
-                let clear_zero = vk::ClearValue {
-                    color: vk::ClearColorValue {
-                        float32: [0.0, 0.0, 0.0, 0.0],
-                    },
-                };
-                begin_single_color_rendering(
-                    device,
-                    cmd,
-                    targets.group_layers[gidx].view,
-                    w,
-                    h,
-                    Some(clear_zero),
-                );
-                unsafe { device.cmd_end_rendering(cmd) };
-                group_layouts[gidx] = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-            } else {
-                let bbox = decode_bbox_px(page, inst.bbox_q12_4, w, h);
-                let (parent_img, parent_layout) = if *active_group_slot == 0 {
-                    (targets.root.image, *root_layout)
-                } else {
-                    let pi = (*active_group_slot - 1).min(4);
-                    (targets.group_layers[pi].image, group_layouts[pi])
-                };
-                if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
-                    copy_image_subrect(
-                        device,
-                        cmd,
-                        parent_img,
-                        parent_layout,
-                        targets.group_layers[gidx].image,
-                        vk::ImageLayout::UNDEFINED,
-                        bbox,
-                    );
-                    transition_for_color_attachment(
-                        device,
-                        cmd,
-                        parent_img,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    );
-                    transition_for_color_attachment(
-                        device,
-                        cmd,
-                        targets.group_layers[gidx].image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    );
-                    if *active_group_slot == 0 {
-                        *root_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                    } else {
-                        group_layouts[(*active_group_slot - 1).min(4)] =
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                    }
-                    group_layouts[gidx] = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                }
-            }
-            *active_group_slot = slot;
-            i + 1
-        }
-        PrimKind::GroupPop => {
-            let slot = (inst.slot() as usize).clamp(1, 5);
-            let gidx = slot - 1;
-            let parent_slot = (inst.payload_a as usize).min(5);
-            let bbox = decode_bbox_px(page, inst.bbox_q12_4, w, h);
-            let opacity = f16::from_bits(inst.aux_f16[1]).to_f32().clamp(0.0, 1.0);
-            let blend = inst.blend_mode();
-            let has_smask = (inst.flags() & prim_flags::HAS_SMASK) != 0;
-            let smask_lum = (inst.flags() & prim_flags::SMASK_LUMINOSITY) != 0;
-
-            if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
-                let (dst_img, dst_layout, dst_rw_slot) = if parent_slot == 0 {
-                    (targets.root.image, *root_layout, targets.rw_root_slot())
-                } else {
-                    let pi = (parent_slot - 1).min(4);
-                    (
-                        targets.group_layers[pi].image,
-                        group_layouts[pi],
-                        targets.rw_group_slot(pi),
-                    )
-                };
-
-                copy_image_subrect(
-                    device,
-                    cmd,
-                    dst_img,
-                    dst_layout,
-                    targets.resolve_dst_copy.image,
-                    *dst_copy_layout,
-                    bbox,
-                );
-                transition_for_compute_rw(
-                    device,
-                    cmd,
-                    targets.resolve_dst_copy.image,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                );
-                transition_for_compute_rw(
-                    device,
-                    cmd,
-                    targets.group_layers[gidx].image,
-                    group_layouts[gidx],
-                );
-                transition_for_compute_rw(
-                    device,
-                    cmd,
-                    dst_img,
-                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                );
-                *dst_copy_layout = vk::ImageLayout::GENERAL;
-                group_layouts[gidx] = vk::ImageLayout::GENERAL;
-
-                let rpc = ResolvePushConstants {
-                    bbox_px: bbox,
-                    blend_mode: blend as u32,
-                    flags: u32::from(has_smask) | (u32::from(smask_lum) << 1),
-                    opacity,
-                    dst_in_slot: targets.rw_dst_copy_slot(),
-                    src_in_slot: targets.rw_group_slot(gidx),
-                    smask_slot: targets.rw_dst_copy_slot(),
-                    dst_out_slot: dst_rw_slot,
-                    _pad: [0; 5],
-                };
-                dispatch_resolve(device, cmd, pipes, &rpc);
-                stats.compute_resolve_dispatches += 1;
-
-                transition_for_color_attachment(device, cmd, dst_img, vk::ImageLayout::GENERAL);
-                if parent_slot == 0 {
-                    *root_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                } else {
-                    group_layouts[(parent_slot - 1).min(4)] =
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                }
-            }
-            *active_group_slot = parent_slot;
-            i + 1
-        }
-        _ => {
-            let blend = inst.blend_mode();
-            let inst_slot = inst.slot() as usize;
-            let eff_slot = if inst_slot > 0 && inst_slot <= 5 {
-                inst_slot
-            } else {
-                *active_group_slot
-            };
-            let can_hw_blend = blend == PdfBlendMode::Normal
-                || blend == PdfBlendMode::Screen
-                || (blend == PdfBlendMode::Multiply && eff_slot == 0);
-            let clip_tex = if *clip_depth == 0 {
-                WHITE_TEXTURE_SLOT
-            } else {
-                targets.clip_bindless_slot((*clip_depth - 1).min(CLIP_LEVELS_PER_RING as usize - 1))
-            };
-
-            if can_hw_blend {
-                let run_start = i;
-                let mut run_end = i;
-                while run_end < insts.len() {
-                    let c = insts[run_end];
-                    let Some(ck) = c.kind() else { break };
-                    if matches!(
-                        ck,
-                        PrimKind::ClipPush
-                            | PrimKind::ClipPop
-                            | PrimKind::GroupPush
-                            | PrimKind::GroupPop
-                    ) {
-                        break;
-                    }
-                    if c.blend_mode() != blend {
-                        break;
-                    }
-                    let cs = c.slot() as usize;
-                    let c_eff = if cs > 0 && cs <= 5 {
-                        cs
-                    } else {
-                        *active_group_slot
-                    };
-                    if c_eff != eff_slot {
-                        break;
-                    }
-                    run_end += 1;
-                }
-
-                let target_view = if eff_slot == 0 {
-                    if *root_layout != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
-                        transition_for_color_attachment(
-                            device,
-                            cmd,
-                            targets.root.image,
-                            *root_layout,
-                        );
-                        *root_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                    }
-                    targets.root.view
-                } else {
-                    let gi = (eff_slot - 1).min(4);
-                    if group_layouts[gi] != vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL {
-                        transition_for_color_attachment(
-                            device,
-                            cmd,
-                            targets.group_layers[gi].image,
-                            group_layouts[gi],
-                        );
-                        group_layouts[gi] = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                    }
-                    targets.group_layers[gi].view
-                };
-
-                let pso = match blend {
-                    PdfBlendMode::Multiply => pipes.pso_rop_multiply,
-                    PdfBlendMode::Screen => pipes.pso_rop_screen,
-                    _ => pipes.pso_rop_srcover,
-                };
-                let mut pc = base_pc;
-                pc.render_flags = pack_render_flags(clip_tex, targets.ring_slot, 0, false);
-
-                begin_single_color_rendering(device, cmd, target_view, w, h, None);
-                set_viewport_scissor(device, cmd, w, h, [0, 0, w, h]);
-                unsafe {
-                    device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pso);
-                    device.cmd_push_constants(
-                        cmd,
-                        pipes.main_layout,
-                        all_stages,
-                        0,
-                        bytemuck::bytes_of(&pc),
-                    );
-                    device.cmd_draw(cmd, 4, (run_end - run_start) as u32, 0, run_start as u32);
-                    device.cmd_end_rendering(cmd);
-                }
-                stats.vk_cmd_draws += 1;
-                stats.rop_fast_path_instances += (run_end - run_start) as u32;
-                run_end
-            } else {
-                // Scissored non-separable compute resolve for single primitive
-                let bbox = decode_bbox_px(page, inst.bbox_q12_4, w, h);
-                if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
-                    transition_for_color_attachment(
-                        device,
-                        cmd,
-                        targets.resolve_src_layer.image,
-                        *src_layer_layout,
-                    );
-                    let clear_zero = vk::ClearValue {
-                        color: vk::ClearColorValue {
-                            float32: [0.0, 0.0, 0.0, 0.0],
-                        },
-                    };
-                    let mut pc = base_pc;
-                    pc.render_flags = pack_render_flags(clip_tex, targets.ring_slot, 0, false);
-
-                    begin_single_color_rendering(
-                        device,
-                        cmd,
-                        targets.resolve_src_layer.view,
-                        w,
-                        h,
-                        Some(clear_zero),
-                    );
-                    set_viewport_scissor(device, cmd, w, h, bbox);
-                    unsafe {
-                        device.cmd_bind_pipeline(
-                            cmd,
-                            vk::PipelineBindPoint::GRAPHICS,
-                            pipes.pso_rop_srcover,
-                        );
-                        device.cmd_push_constants(
-                            cmd,
-                            pipes.main_layout,
-                            all_stages,
-                            0,
-                            bytemuck::bytes_of(&pc),
-                        );
-                        device.cmd_draw(cmd, 4, 1, 0, i as u32);
-                        device.cmd_end_rendering(cmd);
-                    }
-                    stats.vk_cmd_draws += 1;
-                    *src_layer_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-
-                    let (dst_img, dst_layout, dst_rw_slot) = if eff_slot == 0 {
-                        (targets.root.image, *root_layout, targets.rw_root_slot())
-                    } else {
-                        let gi = (eff_slot - 1).min(4);
-                        (
-                            targets.group_layers[gi].image,
-                            group_layouts[gi],
-                            targets.rw_group_slot(gi),
-                        )
-                    };
-                    copy_image_subrect(
-                        device,
-                        cmd,
-                        dst_img,
-                        dst_layout,
-                        targets.resolve_dst_copy.image,
-                        *dst_copy_layout,
-                        bbox,
-                    );
-                    transition_for_compute_rw(
-                        device,
-                        cmd,
-                        targets.resolve_dst_copy.image,
-                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    );
-                    transition_for_compute_rw(
-                        device,
-                        cmd,
-                        targets.resolve_src_layer.image,
-                        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-                    );
-                    transition_for_compute_rw(
-                        device,
-                        cmd,
-                        dst_img,
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                    );
-                    *dst_copy_layout = vk::ImageLayout::GENERAL;
-                    *src_layer_layout = vk::ImageLayout::GENERAL;
-
-                    let rpc = ResolvePushConstants {
-                        bbox_px: bbox,
-                        blend_mode: blend as u32,
-                        flags: 0,
-                        opacity: 1.0,
-                        dst_in_slot: targets.rw_dst_copy_slot(),
-                        src_in_slot: targets.rw_src_layer_slot(),
-                        smask_slot: targets.rw_dst_copy_slot(),
-                        dst_out_slot: dst_rw_slot,
-                        _pad: [0; 5],
-                    };
-                    dispatch_resolve(device, cmd, pipes, &rpc);
-                    stats.compute_resolve_dispatches += 1;
-                    stats.programmable_blend_instances += 1;
-                    stats.draw_break_reasons.blend_change += 1;
-
-                    transition_for_color_attachment(device, cmd, dst_img, vk::ImageLayout::GENERAL);
-                    if eff_slot == 0 {
-                        *root_layout = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                    } else {
-                        group_layouts[(eff_slot - 1).min(4)] =
-                            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-                    }
-                }
-                i + 1
-            }
-        }
-    }
 }
 
 fn dispatch_resolve(
@@ -1929,6 +2235,195 @@ fn copy_image_subrect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn copy_image_to_two_dsts(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    src_img: vk::Image,
+    src_old_layout: vk::ImageLayout,
+    dst0_img: vk::Image,
+    dst0_old_layout: vk::ImageLayout,
+    dst1_img: vk::Image,
+    dst1_old_layout: vk::ImageLayout,
+    bbox: [u32; 4],
+) {
+    let (ss, sa) = layout_src_sync(src_old_layout);
+    let (d0s, d0a) = layout_src_sync(dst0_old_layout);
+    let (d1s, d1a) = layout_src_sync(dst1_old_layout);
+    let pre = [
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(ss)
+            .src_access_mask(sa)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(src_old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .image(src_img)
+            .subresource_range(color_subresource_range()),
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(d0s)
+            .src_access_mask(d0a)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(dst0_old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(dst0_img)
+            .subresource_range(color_subresource_range()),
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(d1s)
+            .src_access_mask(d1a)
+            .dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(dst1_old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(dst1_img)
+            .subresource_range(color_subresource_range()),
+    ];
+    let region = [vk::ImageCopy::default()
+        .src_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .src_offset(vk::Offset3D {
+            x: bbox[0] as i32,
+            y: bbox[1] as i32,
+            z: 0,
+        })
+        .dst_subresource(vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        })
+        .dst_offset(vk::Offset3D {
+            x: bbox[0] as i32,
+            y: bbox[1] as i32,
+            z: 0,
+        })
+        .extent(vk::Extent3D {
+            width: bbox[2] - bbox[0],
+            height: bbox[3] - bbox[1],
+            depth: 1,
+        })];
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&pre),
+        );
+        device.cmd_copy_image(
+            cmd,
+            src_img,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst0_img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+        );
+        device.cmd_copy_image(
+            cmd,
+            src_img,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst1_img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blit_image_to_two_dsts(
+    device: &ash::Device,
+    cmd: vk::CommandBuffer,
+    src_img: vk::Image,
+    src_old_layout: vk::ImageLayout,
+    dst0_img: vk::Image,
+    dst0_old_layout: vk::ImageLayout,
+    dst1_img: vk::Image,
+    dst1_old_layout: vk::ImageLayout,
+    bbox: [u32; 4],
+) {
+    let (ss, sa) = layout_src_sync(src_old_layout);
+    let (d0s, d0a) = layout_src_sync(dst0_old_layout);
+    let (d1s, d1a) = layout_src_sync(dst1_old_layout);
+    let pre = [
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(ss)
+            .src_access_mask(sa)
+            .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+            .old_layout(src_old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+            .image(src_img)
+            .subresource_range(color_subresource_range()),
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(d0s)
+            .src_access_mask(d0a)
+            .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(dst0_old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(dst0_img)
+            .subresource_range(color_subresource_range()),
+        vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(d1s)
+            .src_access_mask(d1a)
+            .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(dst1_old_layout)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(dst1_img)
+            .subresource_range(color_subresource_range()),
+    ];
+    let sub = vk::ImageSubresourceLayers {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        mip_level: 0,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    let offsets = [
+        vk::Offset3D {
+            x: bbox[0] as i32,
+            y: bbox[1] as i32,
+            z: 0,
+        },
+        vk::Offset3D {
+            x: bbox[2] as i32,
+            y: bbox[3] as i32,
+            z: 1,
+        },
+    ];
+    let region = [vk::ImageBlit::default()
+        .src_subresource(sub)
+        .src_offsets(offsets)
+        .dst_subresource(sub)
+        .dst_offsets(offsets)];
+    unsafe {
+        device.cmd_pipeline_barrier2(
+            cmd,
+            &vk::DependencyInfo::default().image_memory_barriers(&pre),
+        );
+        device.cmd_blit_image(
+            cmd,
+            src_img,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst0_img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+            vk::Filter::NEAREST,
+        );
+        device.cmd_blit_image(
+            cmd,
+            src_img,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            dst1_img,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &region,
+            vk::Filter::NEAREST,
+        );
+    }
+}
+
 fn layout_src_sync(layout: vk::ImageLayout) -> (vk::PipelineStageFlags2, vk::AccessFlags2) {
     match layout {
         vk::ImageLayout::UNDEFINED => {
@@ -1936,18 +2431,22 @@ fn layout_src_sync(layout: vk::ImageLayout) -> (vk::PipelineStageFlags2, vk::Acc
         }
         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL | vk::ImageLayout::RENDERING_LOCAL_READ_KHR => (
             vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
         ),
         vk::ImageLayout::GENERAL => (
             vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
             vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
         ),
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
+            vk::AccessFlags2::SHADER_SAMPLED_READ,
+        ),
         vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
-            vk::PipelineStageFlags2::COPY,
+            vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::BLIT,
             vk::AccessFlags2::TRANSFER_READ,
         ),
         vk::ImageLayout::TRANSFER_DST_OPTIMAL => (
-            vk::PipelineStageFlags2::COPY,
+            vk::PipelineStageFlags2::COPY | vk::PipelineStageFlags2::BLIT,
             vk::AccessFlags2::TRANSFER_WRITE,
         ),
         _ => (
@@ -1994,44 +2493,6 @@ fn transition_for_compute_rw(
         src_access,
         vk::PipelineStageFlags2::COMPUTE_SHADER,
         vk::AccessFlags2::SHADER_STORAGE_READ | vk::AccessFlags2::SHADER_STORAGE_WRITE,
-    );
-}
-
-#[inline]
-fn transition_root_to_color_attachment(
-    device: &ash::Device,
-    cmd: vk::CommandBuffer,
-    img: vk::Image,
-    old_layout: vk::ImageLayout,
-) {
-    let (src_stage, src_access) = match old_layout {
-        vk::ImageLayout::GENERAL => (
-            vk::PipelineStageFlags2::FRAGMENT_SHADER | vk::PipelineStageFlags2::COMPUTE_SHADER,
-            vk::AccessFlags2::SHADER_STORAGE_WRITE,
-        ),
-        vk::ImageLayout::TRANSFER_SRC_OPTIMAL => (
-            vk::PipelineStageFlags2::COPY,
-            vk::AccessFlags2::TRANSFER_READ,
-        ),
-        vk::ImageLayout::RENDERING_LOCAL_READ_KHR => (
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        ),
-        _ => (
-            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-        ),
-    };
-    barrier_image(
-        device,
-        cmd,
-        img,
-        old_layout,
-        vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
-        src_stage,
-        src_access,
-        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
-        vk::AccessFlags2::COLOR_ATTACHMENT_READ | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
     );
 }
 
@@ -2122,21 +2583,21 @@ fn set_viewport_scissor(
     }
 }
 
-pub fn decode_bbox_px(page: &TransducedPage, q: [u16; 4], w: u32, h: u32) -> [u32; 4] {
-    let sx = page.viewport.bbox_inv_scale[0];
-    let sy = page.viewport.bbox_inv_scale[1];
-    let zp = page.viewport.zoom_pan;
-    let x0 = (q[0] as f32 * sx * zp[0] + zp[2])
+pub fn decode_bbox_px_vp(vp: &ViewportUniforms, q: [u16; 4], w: u32, h: u32) -> [u32; 4] {
+    let sx = vp.bbox_inv_scale[0];
+    let sy = vp.bbox_inv_scale[1];
+    let zp = vp.zoom_pan;
+    let x0 = (q[0] as f32 * sx * zp[0] + zp[2] - 1.0)
         .floor()
         .clamp(0.0, w as f32) as u32;
-    let y0 = (q[1] as f32 * sy * zp[1] + zp[3])
+    let y0 = (q[1] as f32 * sy * zp[1] + zp[3] - 1.0)
         .floor()
         .clamp(0.0, h as f32) as u32;
-    let x1 = (q[2] as f32 * sx * zp[0] + zp[2])
+    let x1 = (q[2] as f32 * sx * zp[0] + zp[2] + 1.0)
         .ceil()
-        .clamp(0.0, w as f32) as u32;
-    let y1 = (q[3] as f32 * sy * zp[1] + zp[3])
+        .clamp(x0 as f32, w as f32) as u32;
+    let y1 = (q[3] as f32 * sy * zp[1] + zp[3] + 1.0)
         .ceil()
-        .clamp(0.0, h as f32) as u32;
+        .clamp(y0 as f32, h as f32) as u32;
     [x0, y0, x1, y1]
 }

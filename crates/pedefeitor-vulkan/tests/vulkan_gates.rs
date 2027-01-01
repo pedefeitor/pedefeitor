@@ -900,3 +900,119 @@ fn linux_zero_copy_vram_dlpack_export() {
         exp.semaphore_fd
     );
 }
+
+#[test]
+fn vulkan_full_1_to_1_cpu_parity_all_12_scenarios_with_validation() {
+    let cfg = VulkanConfig {
+        enable_validation: true,
+        blend_policy: BlendPolicy::Auto,
+        ..VulkanConfig::default()
+    };
+    let Some(mut vk) = init_vulkan_or_skip(&cfg) else {
+        return;
+    };
+    let atlas = BandCurveAtlas::new();
+    let scenarios = pedefeitor_transduce::parity_fixtures::build_all_parity_scenarios(&atlas);
+    let snap = atlas.snapshot();
+
+    let mut failures = Vec::new();
+    for sc in &scenarios {
+        let w = sc.page.page_width_px();
+        let h = sc.page.page_height_px();
+        let mut cpu_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        pedefeitor_transduce::eval_transduced_page_rgba(&sc.page, &snap, &mut cpu_rgba);
+
+        let (gpu_fb, stats) = vk
+            .render_page_rgba(&sc.page, &snap)
+            .unwrap_or_else(|e| panic!("Vulkan render failed on `{}`: {e}", sc.name));
+
+        let m = pedefeitor_transduce::parity_fixtures::compare_rgba(
+            w,
+            h,
+            gpu_fb.as_slice(),
+            &cpu_rgba,
+        );
+        eprintln!(
+            "  [Vulkan vs CPU] {:45} SSIM={:.6} mean_rgba={:.4} max_rgba={} draws={} resolves={} val={}/{}",
+            sc.name,
+            m.ssim,
+            m.mean_abs_rgba,
+            m.max_abs_rgba,
+            stats.vk_cmd_draws,
+            stats.compute_resolve_dispatches,
+            vk.validation_errors(),
+            vk.validation_warnings(),
+        );
+        if m.ssim < sc.min_ssim || m.mean_abs_rgba > sc.max_mean_abs_rgba {
+            failures.push(format!(
+                "{}: SSIM={:.6} (min {:.4}), mean_rgba={:.4} (max {:.4}), max_d={}",
+                sc.name, m.ssim, sc.min_ssim, m.mean_abs_rgba, sc.max_mean_abs_rgba, m.max_abs_rgba
+            ));
+        }
+        assert_eq!(
+            vk.validation_errors(),
+            0,
+            "Vulkan validation errors on `{}`: {:?}",
+            sc.name,
+            vk.validation_messages()
+        );
+        assert_eq!(
+            vk.validation_warnings(),
+            0,
+            "Vulkan validation warnings on `{}`: {:?}",
+            sc.name,
+            vk.validation_messages()
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "Vulkan 1:1 parity failures:\n  {}",
+        failures.join("\n  ")
+    );
+}
+
+#[test]
+fn vulkan_oversized_tiled_viewport_parity_with_cpu() {
+    let cfg = VulkanConfig {
+        enable_validation: true,
+        blend_policy: BlendPolicy::Auto,
+        ..VulkanConfig::default()
+    };
+    let Some(mut vk) = init_vulkan_or_skip(&cfg) else {
+        return;
+    };
+    let atlas = BandCurveAtlas::new();
+    let page = pedefeitor_transduce::parity_fixtures::build_oversized_tiling_scenario(&atlas);
+    let snap = atlas.snapshot();
+    let w = page.page_width_px();
+    let h = page.page_height_px();
+
+    let mut cpu_rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+    pedefeitor_transduce::eval_transduced_page_rgba(&page, &snap, &mut cpu_rgba);
+
+    let (tiled_fb, _) = vk
+        .render_page_tiled_with_policy(&page, &snap, BlendPolicy::Auto, 128)
+        .expect("Vulkan tiled viewport render");
+
+    let m = pedefeitor_transduce::parity_fixtures::compare_rgba(
+        w,
+        h,
+        tiled_fb.as_slice(),
+        &cpu_rgba,
+    );
+    eprintln!(
+        "  [Vulkan Tiled 128px vs CPU] 300x300            SSIM={:.6} mean_rgba={:.4} max_rgba={} val={}/{}",
+        m.ssim,
+        m.mean_abs_rgba,
+        m.max_abs_rgba,
+        vk.validation_errors(),
+        vk.validation_warnings(),
+    );
+    assert!(
+        m.ssim >= 0.998 && m.mean_abs_rgba <= 1.5,
+        "Vulkan tiled parity failure: SSIM={:.6}, mean_rgba={:.4}, max_d={}",
+        m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+    );
+    assert_eq!(vk.validation_errors(), 0, "{:?}", vk.validation_messages());
+    assert_eq!(vk.validation_warnings(), 0, "{:?}", vk.validation_messages());
+}

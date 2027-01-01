@@ -26,6 +26,10 @@ include_spv_words!(rop_frag_f16, "pedefeitor_rop_frag_f16.spv");
 include_spv_words!(rop_frag_f32, "pedefeitor_rop_frag_f32.spv");
 include_spv_words!(clip_frag_f16, "pedefeitor_clip_frag_f16.spv");
 include_spv_words!(clip_frag_f32, "pedefeitor_clip_frag_f32.spv");
+include_spv_words!(group_mrt_frag_f16, "pedefeitor_group_mrt_frag_f16.spv");
+include_spv_words!(group_mrt_frag_f32, "pedefeitor_group_mrt_frag_f32.spv");
+include_spv_words!(elem_split_frag_f16, "pedefeitor_elem_split_frag_f16.spv");
+include_spv_words!(elem_split_frag_f32, "pedefeitor_elem_split_frag_f32.spv");
 include_spv_words!(fsi_frag_f16, "pedefeitor_fsi_frag_f16.spv");
 include_spv_words!(fsi_frag_f32, "pedefeitor_fsi_frag_f32.spv");
 include_spv_words!(roaa_frag_f16, "pedefeitor_roaa_frag_f16.spv");
@@ -39,6 +43,8 @@ pub struct ShaderBundle {
     pub vert: &'static [u32],
     pub rop_frag: &'static [u32],
     pub clip_frag: &'static [u32],
+    pub group_mrt_frag: &'static [u32],
+    pub elem_split_frag: &'static [u32],
     pub fsi_frag: &'static [u32],
     pub roaa_frag: &'static [u32],
     pub resolve_comp: &'static [u32],
@@ -52,6 +58,8 @@ impl ShaderBundle {
                 vert: vert_f16(),
                 rop_frag: rop_frag_f16(),
                 clip_frag: clip_frag_f16(),
+                group_mrt_frag: group_mrt_frag_f16(),
+                elem_split_frag: elem_split_frag_f16(),
                 fsi_frag: fsi_frag_f16(),
                 roaa_frag: roaa_frag_f16(),
                 resolve_comp: resolve_comp_f16(),
@@ -61,6 +69,8 @@ impl ShaderBundle {
                 vert: vert_f32(),
                 rop_frag: rop_frag_f32(),
                 clip_frag: clip_frag_f32(),
+                group_mrt_frag: group_mrt_frag_f32(),
+                elem_split_frag: elem_split_frag_f32(),
                 fsi_frag: fsi_frag_f32(),
                 roaa_frag: roaa_frag_f32(),
                 resolve_comp: resolve_comp_f32(),

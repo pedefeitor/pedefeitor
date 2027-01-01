@@ -45,8 +45,10 @@ pub struct DeviceCapabilities {
     pub supports_external_memory_fd: bool,
     pub supports_external_dma_buf: bool,
     pub supports_external_semaphore_fd: bool,
+    pub supports_portability_subset: bool,
     pub max_sampled_images: u32,
     pub max_storage_images: u32,
+    pub max_per_set_descriptors: u32,
     pub max_push_constants_size: u32,
     pub max_image_dimension_2d: u32,
     pub dedicated_transfer_queue: bool,
@@ -232,6 +234,10 @@ impl VulkanContext {
         if enable_debug_utils {
             inst_exts.push(ash::ext::debug_utils::NAME.as_ptr());
         }
+        let enable_portability_enum = has_inst_ext(ash::khr::portability_enumeration::NAME);
+        if enable_portability_enum {
+            inst_exts.push(ash::khr::portability_enumeration::NAME.as_ptr());
+        }
 
         let validation_layer_name = CString::new("VK_LAYER_KHRONOS_validation").unwrap();
         let enabled_layers: Vec<*const std::ffi::c_char> = if validation_enabled {
@@ -273,6 +279,9 @@ impl VulkanContext {
             .application_info(&app_info)
             .enabled_extension_names(&inst_exts)
             .enabled_layer_names(&enabled_layers);
+        if enable_portability_enum {
+            inst_ci = inst_ci.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        }
         if enable_debug_utils {
             inst_ci = inst_ci.push_next(&mut debug_messenger_ci);
         }
@@ -369,6 +378,9 @@ impl VulkanContext {
 
         // Device extensions
         let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
+        if caps.supports_portability_subset {
+            dev_exts.push(ash::khr::portability_subset::NAME.as_ptr());
+        }
         if config.required_surface_display.is_some() {
             dev_exts.push(ash::khr::swapchain::NAME.as_ptr());
         }
@@ -396,6 +408,7 @@ impl VulkanContext {
 
         let core10 = vk::PhysicalDeviceFeatures::default()
             .fragment_stores_and_atomics(true)
+            .independent_blend(true)
             .shader_int64(true)
             .shader_int16(use_shader_f16);
         let mut feat11 = vk::PhysicalDeviceVulkan11Features::default()
@@ -521,8 +534,11 @@ impl VulkanContext {
         instance: &ash::Instance,
         pdev: vk::PhysicalDevice,
     ) -> Option<(i32, String, DeviceCapabilities)> {
+        let mut props11 = vk::PhysicalDeviceVulkan11Properties::default();
         let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
-        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props12);
+        let mut props2 = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut props11)
+            .push_next(&mut props12);
         unsafe { instance.get_physical_device_properties2(pdev, &mut props2) };
         let props = props2.properties;
         if props.api_version < vk::API_VERSION_1_3 {
@@ -570,6 +586,7 @@ impl VulkanContext {
 
         // Mandatory Vulkan 1.3 baseline check
         let mandatory_ok = core_features.fragment_stores_and_atomics == vk::TRUE
+            && core_features.independent_blend == vk::TRUE
             && core_features.shader_int64 == vk::TRUE
             && feat13.dynamic_rendering == vk::TRUE
             && feat13.synchronization2 == vk::TRUE
@@ -634,8 +651,10 @@ impl VulkanContext {
             supports_external_memory_fd: has_ext(ash::khr::external_memory_fd::NAME),
             supports_external_dma_buf: has_ext(ash::ext::external_memory_dma_buf::NAME),
             supports_external_semaphore_fd: has_ext(ash::khr::external_semaphore_fd::NAME),
+            supports_portability_subset: has_ext(ash::khr::portability_subset::NAME),
             max_sampled_images: max_sampled,
             max_storage_images: max_storage,
+            max_per_set_descriptors: props11.max_per_set_descriptors,
             max_push_constants_size: props.limits.max_push_constants_size,
             max_image_dimension_2d: props.limits.max_image_dimension2_d,
             dedicated_transfer_queue: false,
