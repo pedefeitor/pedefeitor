@@ -444,9 +444,11 @@ fn zapf_a_name_to_unicode(n: u16) -> Option<char> {
     }
 }
 
-/// Tokenize a PDF `/ToUnicode` CMap stream properly around `<...>`, `[`, `]`, `%comments`, and
-/// whitespace so compact entries like `<0001><0041>` or `[<0041><0042>]` parse reliably.
-fn next_to_unicode_token(bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
+/// Tokenize a PDF `/ToUnicode` CMap stream properly around `<<`, `>>`, `<...>`, `(str)`, `[`, `]`,
+/// `%comments`, and whitespace so compact entries like `<0001><0041>` or `[<0041><0042>]` and
+/// Adobe dictionary headers like `<< /Registry (Adobe) /Ordering (UCS) /Supplement 0 >>` parse
+/// reliably with guaranteed forward progress on every input byte.
+fn next_to_unicode_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
     let n = bytes.len();
     loop {
         while *pos < n && (bytes[*pos].is_ascii_whitespace() || bytes[*pos] == 0) {
@@ -465,6 +467,10 @@ fn next_to_unicode_token(bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
     }
     let start = *pos;
     match bytes[start] {
+        b'<' if start + 1 < n && bytes[start + 1] == b'<' => {
+            *pos += 2;
+            Some(&bytes[start..*pos])
+        }
         b'<' => {
             *pos += 1;
             while *pos < n && bytes[*pos] != b'>' {
@@ -473,20 +479,50 @@ fn next_to_unicode_token(bytes: &[u8], pos: &mut usize) -> Option<Vec<u8>> {
             if *pos < n {
                 *pos += 1;
             }
-            Some(bytes[start..*pos].to_vec())
+            Some(&bytes[start..*pos])
         }
-        b'[' | b']' => {
+        b'>' if start + 1 < n && bytes[start + 1] == b'>' => {
+            *pos += 2;
+            Some(&bytes[start..*pos])
+        }
+        b'>' | b'[' | b']' => {
             *pos += 1;
-            Some(vec![bytes[start]])
+            Some(&bytes[start..*pos])
+        }
+        b'(' => {
+            *pos += 1;
+            let mut depth = 1u32;
+            while *pos < n && depth > 0 {
+                match bytes[*pos] {
+                    b'\\' => {
+                        *pos = (*pos + 2).min(n);
+                    }
+                    b'(' => {
+                        depth += 1;
+                        *pos += 1;
+                    }
+                    b')' => {
+                        depth -= 1;
+                        *pos += 1;
+                    }
+                    _ => {
+                        *pos += 1;
+                    }
+                }
+            }
+            Some(&bytes[start..*pos])
         }
         _ => {
             while *pos < n
                 && !bytes[*pos].is_ascii_whitespace()
-                && !matches!(bytes[*pos], b'<' | b'>' | b'[' | b']' | b'%' | 0)
+                && !matches!(bytes[*pos], b'<' | b'>' | b'[' | b']' | b'(' | b'%' | 0)
             {
                 *pos += 1;
             }
-            Some(bytes[start..*pos].to_vec())
+            if *pos == start {
+                *pos += 1;
+            }
+            Some(&bytes[start..*pos])
         }
     }
 }
@@ -563,36 +599,40 @@ fn parse_utf16be_hex_char(tok: &[u8]) -> Option<char> {
 /// Parse a PDF `/ToUnicode` CMap stream (`beginbfchar` / `beginbfrange`) into flat `(code -> char)` entries.
 pub fn parse_to_unicode_cmap(bytes: &[u8]) -> Vec<(u16, char)> {
     let mut out = Vec::new();
-    let mut tokens: Vec<Vec<u8>> = Vec::new();
+    let capped = &bytes[..bytes.len().min(4 * 1024 * 1024)];
+    let mut tokens: Vec<&[u8]> = Vec::new();
     let mut pos = 0usize;
-    while let Some(tok) = next_to_unicode_token(bytes, &mut pos) {
+    while tokens.len() < 262_144 {
+        let Some(tok) = next_to_unicode_token(capped, &mut pos) else {
+            break;
+        };
         tokens.push(tok);
     }
     let mut i = 0usize;
     while i < tokens.len() {
-        if tokens[i].as_slice() == b"beginbfchar" {
+        if tokens[i] == b"beginbfchar" {
             i += 1;
-            while i + 1 < tokens.len() && tokens[i].as_slice() != b"endbfchar" {
+            while i + 1 < tokens.len() && tokens[i] != b"endbfchar" {
                 if let (Some(src), Some(ch)) = (
-                    parse_hex_bytes_u32(&tokens[i]),
-                    parse_utf16be_hex_char(&tokens[i + 1]),
+                    parse_hex_bytes_u32(tokens[i]),
+                    parse_utf16be_hex_char(tokens[i + 1]),
                 ) {
                     out.push((src as u16, ch));
                 }
                 i += 2;
             }
-        } else if tokens[i].as_slice() == b"beginbfrange" {
+        } else if tokens[i] == b"beginbfrange" {
             i += 1;
-            while i + 2 < tokens.len() && tokens[i].as_slice() != b"endbfrange" {
+            while i + 2 < tokens.len() && tokens[i] != b"endbfrange" {
                 if let (Some(lo), Some(hi)) = (
-                    parse_hex_bytes_u32(&tokens[i]),
-                    parse_hex_bytes_u32(&tokens[i + 1]),
+                    parse_hex_bytes_u32(tokens[i]),
+                    parse_hex_bytes_u32(tokens[i + 1]),
                 ) {
-                    if tokens[i + 2].as_slice() == b"[" {
+                    if tokens[i + 2] == b"[" {
                         let mut code = lo;
                         let mut j = i + 3;
-                        while j < tokens.len() && tokens[j].as_slice() != b"]" {
-                            if let Some(ch) = parse_utf16be_hex_char(&tokens[j])
+                        while j < tokens.len() && tokens[j] != b"]" {
+                            if let Some(ch) = parse_utf16be_hex_char(tokens[j])
                                 && code <= hi
                             {
                                 out.push((code as u16, ch));
@@ -602,7 +642,7 @@ pub fn parse_to_unicode_cmap(bytes: &[u8]) -> Vec<(u16, char)> {
                         }
                         i = if j < tokens.len() { j + 1 } else { j };
                         continue;
-                    } else if let Some(dst_start_ch) = parse_utf16be_hex_char(&tokens[i + 2]) {
+                    } else if let Some(dst_start_ch) = parse_utf16be_hex_char(tokens[i + 2]) {
                         let dst_start = dst_start_ch as u32;
                         let span = hi.saturating_sub(lo).min(4096);
                         for off in 0..=span {
@@ -881,16 +921,25 @@ pub fn parse_type0_cmap_stream(bytes: &[u8]) -> Type0CMap {
         }
         if b[i] == b'<' {
             let s = i;
-            i += 1;
-            while i < b.len() && b[i] != b'>' {
+            if i + 1 < b.len() && b[i + 1] == b'<' {
+                i += 2;
+                tokens.push(&text[s..i]);
+            } else {
                 i += 1;
+                while i < b.len() && b[i] != b'>' {
+                    i += 1;
+                }
+                if i < b.len() {
+                    i += 1;
+                }
+                tokens.push(&text[s..i]);
             }
-            if i < b.len() {
-                i += 1;
-            }
-            tokens.push(&text[s..i]);
         } else if b[i] == b'>' {
-            i += 1;
+            i += if i + 1 < b.len() && b[i + 1] == b'>' {
+                2
+            } else {
+                1
+            };
         } else {
             let s = i;
             while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'<' && b[i] != b'>' {
@@ -995,6 +1044,55 @@ pub fn parse_type0_cmap_stream(bytes: &[u8]) -> Type0CMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_unicode_cmap_handles_adobe_dict_headers_and_stray_angle_brackets() {
+        // Real Adobe/InDesign ToUnicode CMap pattern (`<< /Registry (Adobe) ... >>`)
+        // previously caused an infinite loop on the trailing `>` of `>>`.
+        let adobe_cmap = br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo
+<< /Registry (Adobe)
+/Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+3 beginbfchar
+<20> <0020>
+<97><2014>
+<E9> <00E9>
+endbfchar
+2 beginbfrange
+<41> <43> <0041>
+<61> <62> [<0061><0062>]
+endbfrange
+endcmap"#;
+        let entries = parse_to_unicode_cmap(adobe_cmap);
+        assert_eq!(
+            entries,
+            vec![
+                (0x20, ' '),
+                (0x97, '\u{2014}'),
+                (0xE9, '\u{00E9}'),
+                (0x41, 'A'),
+                (0x42, 'B'),
+                (0x43, 'C'),
+                (0x61, 'a'),
+                (0x62, 'b'),
+            ]
+        );
+
+        // Malformed / adversarial inputs with stray `>`, `>>`, unclosed `<`, or nested `(` must
+        // always terminate cleanly without looping or over-allocating.
+        assert!(parse_to_unicode_cmap(b">>> <<< (unclosed \\) > <").is_empty());
+        assert_eq!(
+            parse_to_unicode_cmap(b">>> beginbfchar <01><0041> endbfchar >>>"),
+            vec![(1, 'A')]
+        );
+    }
 
     #[test]
     fn type0_cmap_usecmap_and_notdefrange() {
