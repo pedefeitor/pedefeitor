@@ -2,6 +2,13 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.0-rc.8](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.7...v0.1.0-rc.8) (2027-01-01)
+
+
+### Bug Fixes
+
+* **wgpu:** lazily create root storage bind group to avoid validation error on direct swapchain surfaces ([0574f32](https://github.com/pedefeitor/pedefeitor/commit/0574f32ce1f5b8162e5a83c590c00bb597e05066d68164f0b6924ca911159679))
+
 ## [0.1.0-rc.7](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.6...v0.1.0-rc.7) (2027-01-01)
 
 
