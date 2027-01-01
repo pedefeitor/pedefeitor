@@ -1026,14 +1026,10 @@ impl WgpuAnalyticalRenderer {
         let mut ubo_batch = ResolveUboBatch::new(self.resolve_ubo_stride);
         let mut passes_in_encoder: u32 = 1;
         let mut chunks_submitted: u32 = 0;
-        let root_out_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pedefeitor_v2_resolve_root_out_bg"),
-            layout: &self.resolve_root_out_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&root_view),
-            }],
-        });
+        // Created lazily on first compute resolve: direct swapchain surfaces (`Rgba8Unorm` or
+        // `Bgra8Unorm`) do not carry `STORAGE_BINDING`, so binding eagerly would trigger a
+        // WebGPU validation error on simple ROP-only pages.
+        let mut root_out_bg: Option<wgpu::BindGroup> = None;
         let mut group_out_bgs: Vec<wgpu::BindGroup> = Vec::new();
 
         // Periodically submit the active `CommandEncoder` (every <=128 passes or 256 resolves)
@@ -1420,6 +1416,18 @@ impl WgpuAnalyticalRenderer {
                                         (t, v)
                                     });
                                 copy_subrect(encoder, root_tex, dr_tex, bbox);
+                                let root_bg = root_out_bg.get_or_insert_with(|| {
+                                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("pedefeitor_v2_resolve_root_out_bg"),
+                                        layout: &self.resolve_root_out_bgl,
+                                        entries: &[wgpu::BindGroupEntry {
+                                            binding: 0,
+                                            resource: wgpu::BindingResource::TextureView(
+                                                &root_view,
+                                            ),
+                                        }],
+                                    })
+                                });
                                 self.dispatch_resolve_root(
                                     encoder,
                                     bbox,
@@ -1434,7 +1442,7 @@ impl WgpuAnalyticalRenderer {
                                     &group_layers[cidx].init_view,
                                     clip_view,
                                     smask_view,
-                                    &root_out_bg,
+                                    root_bg,
                                 );
                             }
                             stats.compute_resolve_dispatches += 1;
@@ -1731,6 +1739,18 @@ impl WgpuAnalyticalRenderer {
                                     _pad: [0; 2],
                                 };
                                 let dyn_off = ubo_batch.push(&ubo);
+                                let root_bg = root_out_bg.get_or_insert_with(|| {
+                                    self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("pedefeitor_v2_resolve_root_out_bg"),
+                                        layout: &self.resolve_root_out_bgl,
+                                        entries: &[wgpu::BindGroupEntry {
+                                            binding: 0,
+                                            resource: wgpu::BindingResource::TextureView(
+                                                &root_view,
+                                            ),
+                                        }],
+                                    })
+                                });
                                 self.dispatch_resolve_root(
                                     encoder,
                                     bbox,
@@ -1745,7 +1765,7 @@ impl WgpuAnalyticalRenderer {
                                     &self.dummy_rgba16f_view,
                                     &self.white_clip_view,
                                     smask_view,
-                                    &root_out_bg,
+                                    root_bg,
                                 );
                             }
                             stats.hw_instanced_draws += 1;
@@ -1789,6 +1809,16 @@ impl WgpuAnalyticalRenderer {
                 _pad: [0; 2],
             };
             let dyn_off = ubo_batch.push(&ubo);
+            let root_bg = root_out_bg.get_or_insert_with(|| {
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("pedefeitor_v2_resolve_root_out_bg"),
+                    layout: &self.resolve_root_out_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&root_view),
+                    }],
+                })
+            });
             self.dispatch_resolve_root(
                 encoder,
                 full_bbox,
@@ -1803,7 +1833,7 @@ impl WgpuAnalyticalRenderer {
                 &self.dummy_rgba16f_view,
                 &self.white_clip_view,
                 smask_view,
-                &root_out_bg,
+                root_bg,
             );
             stats.compute_resolve_dispatches += 1;
         }

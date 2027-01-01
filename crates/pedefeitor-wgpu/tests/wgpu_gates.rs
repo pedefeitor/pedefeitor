@@ -661,3 +661,135 @@ fn wgpu_oversized_tiled_viewport_parity_with_cpu() {
         m.max_abs_rgba
     );
 }
+
+#[test]
+fn surface_direct_fast_path_works_without_storage_binding_for_rgba_and_bgra() {
+    let Ok(renderer) = WgpuAnalyticalRenderer::new_blocking() else {
+        eprintln!("skipping surface direct fast-path gate: no WebGPU adapter");
+        return;
+    };
+    assert!(!renderer.is_faulted());
+
+    let atlas = BandCurveAtlas::new();
+    let mut page = TransducedPage::new(128, 128);
+    let scissor = ScissorRect {
+        x0: 0,
+        y0: 0,
+        x1: 128,
+        y1: 128,
+    };
+    // Pure Normal-blend scene -> `needs_rgba_backing == false`, renders directly to swapchain
+    // surface without `STORAGE_BINDING` (exact browser WebGPU canvas configuration).
+    page.emit_sdf_rect(
+        Affine2D::new(80.0, 0.0, 0.0, 80.0, 24.0, 24.0),
+        scissor,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(15, 118, 110, 255),
+        false,
+        1.0,
+        0.0,
+        false,
+    );
+    let snap = atlas.snapshot();
+    let (ref_fb, _) = renderer.render_page_rgba(&page, &snap).unwrap();
+
+    for format in [
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureFormat::Bgra8Unorm,
+    ] {
+        let surf_tex = renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_direct_surface_no_storage"),
+            size: wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            // Explicitly omit STORAGE_BINDING to match browser WebGPU swapchain surfaces.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let st = renderer
+            .render_page_to_surface_texture(&page, &snap, &surf_tex, format)
+            .unwrap();
+        assert_eq!(st.compute_resolve_dispatches, 0);
+
+        let padded_bpr = 128u32 * 4;
+        let staging = renderer.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_direct_surface_readback"),
+            size: (padded_bpr * 128) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = renderer
+            .device()
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("test_direct_surface_copy"),
+            });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &surf_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(128),
+                },
+            },
+            wgpu::Extent3d {
+                width: 128,
+                height: 128,
+                depth_or_array_layers: 1,
+            },
+        );
+        renderer.queue().submit([enc.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = renderer.device().poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        assert!(
+            !renderer.is_faulted(),
+            "surface direct fast path faulted for {format:?}"
+        );
+
+        let raw = slice.get_mapped_range().unwrap();
+        let ref_rgba = ref_fb.as_slice();
+        let mut max_diff = 0u8;
+        for (px, rpx) in raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(ref_rgba.as_chunks::<4>().0.iter())
+        {
+            let (r, g, b, a) = if format == wgpu::TextureFormat::Bgra8Unorm {
+                (px[2], px[1], px[0], px[3])
+            } else {
+                (px[0], px[1], px[2], px[3])
+            };
+            max_diff = max_diff
+                .max(r.abs_diff(rpx[0]))
+                .max(g.abs_diff(rpx[1]))
+                .max(b.abs_diff(rpx[2]))
+                .max(a.abs_diff(rpx[3]));
+        }
+        assert!(
+            max_diff <= 2,
+            "direct surface pixel mismatch for {format:?}: max_diff={max_diff}"
+        );
+    }
+}
