@@ -2,6 +2,13 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.0-rc.6](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.5...v0.1.0-rc.6) (2027-01-01)
+
+
+### Bug Fixes
+
+* **glyph:** prevent infinite loop in ToUnicode CMap tokenizer on Adobe dict headers ([776d9bd](https://github.com/pedefeitor/pedefeitor/commit/776d9bdf940848ec86cb905b1879632ecf44900ab25baf704faccb641b9ed0ed))
+
 ## [0.1.0-rc.5](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.4...v0.1.0-rc.5) (2026-12-31)
 
 
