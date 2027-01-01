@@ -2,6 +2,14 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.0-rc.7](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.6...v0.1.0-rc.7) (2027-01-01)
+
+
+### Features
+
+* **engine:** harden ISO 32000-1 rendering parity across CPU, Metal, WGPU, and Vulkan ([155de07](https://github.com/pedefeitor/pedefeitor/commit/155de0769b1815d3c685565b97afb130e7371d5694182a7ac8d49e13b238b5e9))
+* **gpu:** achieve 1:1 CPU rendering parity across Metal, WGPU, Vulkan, and WASM ([5d5c334](https://github.com/pedefeitor/pedefeitor/commit/5d5c3348896c6ff830c38d55f1431ccf70addcca164a1b6a48c432c1e90c293b))
+
 ## [0.1.0-rc.6](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.5...v0.1.0-rc.6) (2027-01-01)
 
 
