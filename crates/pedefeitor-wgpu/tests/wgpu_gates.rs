@@ -223,7 +223,8 @@ fn clip_mask_scissored_compute_resolve_and_live_zoom_work() {
     let snap = atlas.snapshot();
     let (fb, stats) = renderer.render_page_rgba(&page, &snap).unwrap();
     assert_eq!(stats.clip_mask_passes, 1);
-    assert_eq!(stats.compute_resolve_dispatches, 1);
+    // 1 scissored group-pop resolve + 1 ISO 32000-1 §11.4.2 transparent Page Group backdrop resolve
+    assert_eq!(stats.compute_resolve_dispatches, 2);
 
     // Center (64, 64) is inside clip: Difference(|40-240|=200, |80-200|=120, |200-20|=180)!
     let center = &fb.as_slice()[(64 * 128 + 64) * 4..(64 * 128 + 64) * 4 + 4];

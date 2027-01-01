@@ -83,7 +83,11 @@ pub struct VulkanPipelines {
     pub roaa_set1_layout: Option<vk::DescriptorSetLayout>,
     pub roaa_layout: Option<vk::PipelineLayout>,
 
+    pub pso_rop_srcover_sdf: vk::Pipeline,
+    pub pso_rop_srcover_slug: vk::Pipeline,
     pub pso_rop_srcover: vk::Pipeline,
+    pub pso_rop_multiply_sdf: vk::Pipeline,
+    pub pso_rop_multiply_slug: vk::Pipeline,
     pub pso_rop_multiply: vk::Pipeline,
     pub pso_rop_screen: vk::Pipeline,
     pub pso_clip_r8: vk::Pipeline,
@@ -197,29 +201,90 @@ impl VulkanPipelines {
             .alpha_blend_op(vk::BlendOp::ADD)
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
 
-        let pso_rop_srcover = create_graphics_pso(
+        let spec_map = [vk::SpecializationMapEntry {
+            constant_id: 0,
+            offset: 0,
+            size: core::mem::size_of::<u32>(),
+        }];
+        let mode_sdf_bytes = 1u32.to_ne_bytes();
+        let mode_slug_bytes = 2u32.to_ne_bytes();
+        let mode_gen_bytes = 3u32.to_ne_bytes();
+        let spec_sdf = vk::SpecializationInfo::default()
+            .map_entries(&spec_map)
+            .data(&mode_sdf_bytes);
+        let spec_slug = vk::SpecializationInfo::default()
+            .map_entries(&spec_map)
+            .data(&mode_slug_bytes);
+        let spec_gen = vk::SpecializationInfo::default()
+            .map_entries(&spec_map)
+            .data(&mode_gen_bytes);
+
+        let pso_rop_srcover_sdf = create_graphics_pso_spec(
             &ctx,
             main_layout,
             vert_sm,
             rop_sm,
+            Some(&spec_sdf),
             &rgba_fmt,
             &blend_srcover,
             vk::PipelineColorBlendStateCreateFlags::empty(),
         )?;
-        let pso_rop_multiply = create_graphics_pso(
+        let pso_rop_srcover_slug = create_graphics_pso_spec(
             &ctx,
             main_layout,
             vert_sm,
             rop_sm,
+            Some(&spec_slug),
+            &rgba_fmt,
+            &blend_srcover,
+            vk::PipelineColorBlendStateCreateFlags::empty(),
+        )?;
+        let pso_rop_srcover = create_graphics_pso_spec(
+            &ctx,
+            main_layout,
+            vert_sm,
+            rop_sm,
+            Some(&spec_gen),
+            &rgba_fmt,
+            &blend_srcover,
+            vk::PipelineColorBlendStateCreateFlags::empty(),
+        )?;
+        let pso_rop_multiply_sdf = create_graphics_pso_spec(
+            &ctx,
+            main_layout,
+            vert_sm,
+            rop_sm,
+            Some(&spec_sdf),
             &rgba_fmt,
             &blend_multiply,
             vk::PipelineColorBlendStateCreateFlags::empty(),
         )?;
-        let pso_rop_screen = create_graphics_pso(
+        let pso_rop_multiply_slug = create_graphics_pso_spec(
             &ctx,
             main_layout,
             vert_sm,
             rop_sm,
+            Some(&spec_slug),
+            &rgba_fmt,
+            &blend_multiply,
+            vk::PipelineColorBlendStateCreateFlags::empty(),
+        )?;
+        let pso_rop_multiply = create_graphics_pso_spec(
+            &ctx,
+            main_layout,
+            vert_sm,
+            rop_sm,
+            Some(&spec_gen),
+            &rgba_fmt,
+            &blend_multiply,
+            vk::PipelineColorBlendStateCreateFlags::empty(),
+        )?;
+        let pso_rop_screen = create_graphics_pso_spec(
+            &ctx,
+            main_layout,
+            vert_sm,
+            rop_sm,
+            Some(&spec_gen),
             &rgba_fmt,
             &blend_screen,
             vk::PipelineColorBlendStateCreateFlags::empty(),
@@ -354,7 +419,11 @@ impl VulkanPipelines {
             main_layout,
             roaa_set1_layout,
             roaa_layout,
+            pso_rop_srcover_sdf,
+            pso_rop_srcover_slug,
             pso_rop_srcover,
+            pso_rop_multiply_sdf,
+            pso_rop_multiply_slug,
             pso_rop_multiply,
             pso_rop_screen,
             pso_clip_r8,
@@ -372,7 +441,19 @@ impl Drop for VulkanPipelines {
     fn drop(&mut self) {
         unsafe {
             let _ = self.ctx.device.device_wait_idle();
+            self.ctx
+                .device
+                .destroy_pipeline(self.pso_rop_srcover_sdf, None);
+            self.ctx
+                .device
+                .destroy_pipeline(self.pso_rop_srcover_slug, None);
             self.ctx.device.destroy_pipeline(self.pso_rop_srcover, None);
+            self.ctx
+                .device
+                .destroy_pipeline(self.pso_rop_multiply_sdf, None);
+            self.ctx
+                .device
+                .destroy_pipeline(self.pso_rop_multiply_slug, None);
             self.ctx
                 .device
                 .destroy_pipeline(self.pso_rop_multiply, None);
@@ -417,16 +498,43 @@ fn create_graphics_pso(
     blend_attachments: &[vk::PipelineColorBlendAttachmentState],
     blend_flags: vk::PipelineColorBlendStateCreateFlags,
 ) -> Result<vk::Pipeline> {
+    create_graphics_pso_spec(
+        ctx,
+        layout,
+        vert_sm,
+        frag_sm,
+        None,
+        color_formats,
+        blend_attachments,
+        blend_flags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_graphics_pso_spec(
+    ctx: &VulkanContext,
+    layout: vk::PipelineLayout,
+    vert_sm: vk::ShaderModule,
+    frag_sm: vk::ShaderModule,
+    frag_spec: Option<&vk::SpecializationInfo<'_>>,
+    color_formats: &[vk::Format],
+    blend_attachments: &[vk::PipelineColorBlendAttachmentState],
+    blend_flags: vk::PipelineColorBlendStateCreateFlags,
+) -> Result<vk::Pipeline> {
     let entry_name = c"main";
+    let mut frag_stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::FRAGMENT)
+        .module(frag_sm)
+        .name(entry_name);
+    if let Some(spec) = frag_spec {
+        frag_stage = frag_stage.specialization_info(spec);
+    }
     let stages = [
         vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::VERTEX)
             .module(vert_sm)
             .name(entry_name),
-        vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(frag_sm)
-            .name(entry_name),
+        frag_stage,
     ];
 
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();

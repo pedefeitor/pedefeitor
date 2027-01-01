@@ -30,8 +30,8 @@ pub use cpu_render::render_transduced_page_cpu;
 pub use eval_ref::eval_transduced_page_rgba;
 pub use function::{PdfFunction, PsOp, PsProgram};
 pub use gpu_prep::{
-    GpuSceneRequirements, PackedSoftMaskAtlas, PreparedGpuScene, ViewportTile,
-    compute_viewport_tiles,
+    GpuSceneRequirements, PackedSoftMaskAtlas, PreparedGpuScene, PreparedGpuSceneOwnedSlabs,
+    ViewportTile, compute_viewport_tiles,
 };
 pub use page::{
     build_page_ctm, page_pixel_dimensions, transduce_page, transduce_page_entry,

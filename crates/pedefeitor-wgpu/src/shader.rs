@@ -525,21 +525,48 @@ fn eval_slug_adaptive(
         return clamp(sum * 0.125, 0.0, 1.0);
     }
 
-    let min_proj = min(px_per_norm_x, px_per_norm_y);
-    if (min_proj < 12.0) {
+    let max_proj = max(px_per_norm_x, px_per_norm_y);
+    if (max_proj < 12.0) {
+        // Exact non-overlapping 3x3 sub-cell partition matching CPU `eval_slug_coverage_rgss`.
         let dnx_dx = (tr.m0 * inv_zx) / ext_x;
         let dny_dx = (tr.m1 * inv_zx) / ext_y;
         let dnx_dy = (tr.m2 * inv_zy) / ext_x;
         let dny_dy = (tr.m3 * inv_zy) / ext_y;
-        let rgss = array<vec2<f32>, 4>(
-            vec2<f32>(-0.375, -0.125),
-            vec2<f32>( 0.125, -0.375),
-            vec2<f32>( 0.375,  0.125),
-            vec2<f32>(-0.125,  0.375),
+        let third = 1.0 / 3.0;
+        let off = array<f32, 3>(-third, 0.0, third);
+        var sum = 0.0;
+        for (var ky = 0u; ky < 3u; ky = ky + 1u) {
+            let oy = off[ky];
+            for (var kx = 0u; kx < 3u; kx = kx + 1u) {
+                let ox = off[kx];
+                sum += eval_slug_single_tap(
+                    nx + ox * dnx_dx + oy * dnx_dy,
+                    ny + ox * dny_dx + oy * dny_dy,
+                    px_per_norm_x * 3.0,
+                    px_per_norm_y * 3.0,
+                    hdr,
+                    even_odd,
+                );
+            }
+        }
+        return clamp(sum * (1.0 / 9.0), 0.0, 1.0);
+    }
+
+    if (px_per_norm_x < 48.0 || px_per_norm_y < 48.0) {
+        // Exact non-overlapping 2x2 sub-cell partition of [-0.5, +0.5]^2 matching CPU!
+        let dnx_dx = (tr.m0 * inv_zx) / ext_x;
+        let dny_dx = (tr.m1 * inv_zx) / ext_y;
+        let dnx_dy = (tr.m2 * inv_zy) / ext_x;
+        let dny_dy = (tr.m3 * inv_zy) / ext_y;
+        let grid2 = array<vec2<f32>, 4>(
+            vec2<f32>(-0.25, -0.25),
+            vec2<f32>( 0.25, -0.25),
+            vec2<f32>(-0.25,  0.25),
+            vec2<f32>( 0.25,  0.25),
         );
         var sum = 0.0;
         for (var k = 0u; k < 4u; k = k + 1u) {
-            let o = rgss[k];
+            let o = grid2[k];
             sum += eval_slug_single_tap(
                 nx + o.x * dnx_dx + o.y * dnx_dy,
                 ny + o.x * dny_dx + o.y * dny_dy,
@@ -556,155 +583,10 @@ fn eval_slug_adaptive(
 }
 
 // =================================================================================================
-// Pure-GPU Exact `f32` Device-Space Curve-Band Evaluator (`DirectPathF32`, `CLIP_F32`)
+// Pure-GPU Exact `f32` Y-Monotonic `i32`-Winding 2D Scanline Evaluator (`DirectPathF32`, `CLIP_F32`)
+// Evaluates exact half-open `[y_min, y_max)` crossings across `K = 8` stratified sub-rows with
+// continuous-X analytical integration (up to 16 crossings/sub-row) + 16-bin overflow fallback!
 // =================================================================================================
-fn eval_f32_path_single_tap(
-    px: f32,
-    py: f32,
-    scale_x: f32,
-    scale_y: f32,
-    bbox_dev: vec4<f32>,
-    h_band_off: u32,
-    num_h: u32,
-    num_v: u32,
-    index_base: u32,
-    curve_base: u32,
-    even_odd: bool,
-) -> f32 {
-    let ext_x = max(bbox_dev.z - bbox_dev.x, 1e-6);
-    let ext_y = max(bbox_dev.w - bbox_dev.y, 1e-6);
-    let nx = (px - bbox_dev.x) / ext_x;
-    let ny = (py - bbox_dev.y) / ext_y;
-
-    var xcov = 0.0;
-    var xwgt = 0.0;
-    let x_cut = px - 0.5 / max(scale_x, 1e-4) - 1e-4;
-    let h_idx = u32(clamp(i32(floor(ny * f32(num_h))), 0, i32(num_h) - 1));
-    let hb_word = aux_hdr.f32_bands_u32_offset + (h_band_off + h_idx) * 2u;
-    let h_count = aux_u32[hb_word];
-    let h_start = aux_hdr.f32_indices_u32_offset + index_base + aux_u32[hb_word + 1u];
-
-    for (var i = 0u; i < h_count; i = i + 1u) {
-        let ci = curve_base + aux_u32[h_start + i];
-        let cw = aux_hdr.f32_curves_u32_offset + ci * 8u;
-        let c0x = bitcast<f32>(aux_u32[cw + 0u]);
-        let c0y = bitcast<f32>(aux_u32[cw + 1u]);
-        let c1x = bitcast<f32>(aux_u32[cw + 2u]);
-        let c1y = bitcast<f32>(aux_u32[cw + 3u]);
-        let c2x = bitcast<f32>(aux_u32[cw + 4u]);
-        let c2y = bitcast<f32>(aux_u32[cw + 5u]);
-        if (max(max(c0x, c1x), c2x) < x_cut) {
-            break;
-        }
-        let y0 = c0y - py; let y1 = c1y - py; let y2 = c2y - py;
-        let code = slug_root_code(y0, y1, y2);
-        if (code == 0u) {
-            continue;
-        }
-        let x0 = c0x - px; let x1 = c1x - px; let x2 = c2x - px;
-        let is_line = (aux_u32[cw + 6u] & 1u) != 0u;
-        var rx1 = 0.0; var rx2 = 0.0;
-        if (is_line) {
-            let denom = y0 - y2;
-            let s = select(0.0, y0 / denom, abs(denom) > 1e-7);
-            let rx = (x0 + s * (x2 - x0)) * scale_x;
-            rx1 = rx; rx2 = rx;
-        } else {
-            let a = y0 - 2.0 * y1 + y2;
-            let b = y0 - y1;
-            var t1 = 0.0; var t2 = 0.0;
-            if (abs(a) < 1e-5) {
-                let t = select(0.0, y0 / (2.0 * b), abs(b) > 1e-7);
-                t1 = t; t2 = t;
-            } else {
-                let d = sqrt(max(b * b - a * y0, 0.0));
-                t1 = (b - d) / a;
-                t2 = (b + d) / a;
-            }
-            let ax = x0 - 2.0 * x1 + x2;
-            let bx = 2.0 * (x1 - x0);
-            rx1 = ((ax * t1 + bx) * t1 + x0) * scale_x;
-            rx2 = ((ax * t2 + bx) * t2 + x0) * scale_x;
-        }
-        if ((code & 1u) != 0u) {
-            xcov += clamp(rx1 + 0.5, 0.0, 1.0);
-            xwgt = max(xwgt, clamp(1.0 - abs(rx1) * 2.0, 0.0, 1.0));
-        }
-        if (code > 1u) {
-            xcov -= clamp(rx2 + 0.5, 0.0, 1.0);
-            xwgt = max(xwgt, clamp(1.0 - abs(rx2) * 2.0, 0.0, 1.0));
-        }
-    }
-
-    var ycov = 0.0;
-    var ywgt = 0.0;
-    let y_cut = py - 0.5 / max(scale_y, 1e-4) - 1e-4;
-    let v_idx = u32(clamp(i32(floor(nx * f32(num_v))), 0, i32(num_v) - 1));
-    let vb_word = aux_hdr.f32_bands_u32_offset + (h_band_off + num_h + v_idx) * 2u;
-    let v_count = aux_u32[vb_word];
-    let v_start = aux_hdr.f32_indices_u32_offset + index_base + aux_u32[vb_word + 1u];
-
-    for (var i = 0u; i < v_count; i = i + 1u) {
-        let ci = curve_base + aux_u32[v_start + i];
-        let cw = aux_hdr.f32_curves_u32_offset + ci * 8u;
-        let c0x = bitcast<f32>(aux_u32[cw + 0u]);
-        let c0y = bitcast<f32>(aux_u32[cw + 1u]);
-        let c1x = bitcast<f32>(aux_u32[cw + 2u]);
-        let c1y = bitcast<f32>(aux_u32[cw + 3u]);
-        let c2x = bitcast<f32>(aux_u32[cw + 4u]);
-        let c2y = bitcast<f32>(aux_u32[cw + 5u]);
-        if (max(max(c0y, c1y), c2y) < y_cut) {
-            break;
-        }
-        let x0 = c0x - px; let x1 = c1x - px; let x2 = c2x - px;
-        let code = slug_root_code(x0, x1, x2);
-        if (code == 0u) {
-            continue;
-        }
-        let y0 = c0y - py; let y1 = c1y - py; let y2 = c2y - py;
-        let is_line = (aux_u32[cw + 6u] & 1u) != 0u;
-        var ry1 = 0.0; var ry2 = 0.0;
-        if (is_line) {
-            let denom = x0 - x2;
-            let s = select(0.0, x0 / denom, abs(denom) > 1e-7);
-            let ry = (y0 + s * (y2 - y0)) * scale_y;
-            ry1 = ry; ry2 = ry;
-        } else {
-            let a = x0 - 2.0 * x1 + x2;
-            let b = x0 - x1;
-            var t1 = 0.0; var t2 = 0.0;
-            if (abs(a) < 1e-5) {
-                let t = select(0.0, x0 / (2.0 * b), abs(b) > 1e-7);
-                t1 = t; t2 = t;
-            } else {
-                let d = sqrt(max(b * b - a * x0, 0.0));
-                t1 = (b - d) / a;
-                t2 = (b + d) / a;
-            }
-            let ay = y0 - 2.0 * y1 + y2;
-            let by = 2.0 * (y1 - y0);
-            ry1 = ((ay * t1 + by) * t1 + y0) * scale_y;
-            ry2 = ((ay * t2 + by) * t2 + y0) * scale_y;
-        }
-        if ((code & 1u) != 0u) {
-            ycov -= clamp(ry1 + 0.5, 0.0, 1.0);
-            ywgt = max(ywgt, clamp(1.0 - abs(ry1) * 2.0, 0.0, 1.0));
-        }
-        if (code > 1u) {
-            ycov += clamp(ry2 + 0.5, 0.0, 1.0);
-            ywgt = max(ywgt, clamp(1.0 - abs(ry2) * 2.0, 0.0, 1.0));
-        }
-    }
-
-    let weighted = (xcov * xwgt + ycov * ywgt) / max(xwgt + ywgt, 1.0 / 65536.0);
-    var cov = max(abs(weighted), min(abs(xcov), abs(ycov)));
-    if (even_odd) {
-        let f = fract(cov * 0.5);
-        cov = 1.0 - abs(1.0 - 2.0 * f);
-    }
-    return clamp(cov, 0.0, 1.0);
-}
-
 fn eval_f32_path_adaptive(
     page_px: vec2<f32>,
     zoom: vec2<f32>,
@@ -723,45 +605,161 @@ fn eval_f32_path_adaptive(
     let index_base = aux_u32[hw + 6u];
     let curve_base = aux_u32[hw + 7u];
     let num_h = band_counts & 0xFFFFu;
-    let num_v = (band_counts >> 16u) & 0xFFFFu;
-    if (num_h == 0u || num_v == 0u) {
+    let num_x = (band_counts >> 16u) & 0xFFFFu;
+    if (num_h == 0u || num_x == 0u) {
         return 0.0;
     }
 
-    let zx = max(zoom.x, 1e-4);
-    let zy = max(zoom.y, 1e-4);
-    let mx = 1.0 / zx;
-    let my = 1.0 / zy;
-    if (page_px.x < bbox_dev.x - mx || page_px.x > bbox_dev.z + mx ||
-        page_px.y < bbox_dev.y - my || page_px.y > bbox_dev.w + my) {
+    let inv_zx = 1.0 / max(abs(zoom.x), 1e-4);
+    let inv_zy = 1.0 / max(abs(zoom.y), 1e-4);
+    let px_lo = page_px.x - 0.5 * inv_zx;
+    let px_hi = page_px.x + 0.5 * inv_zx;
+    let py_lo = page_px.y - 0.5 * inv_zy;
+    let py_hi = page_px.y + 0.5 * inv_zy;
+    if (px_hi <= bbox_dev.x || px_lo >= bbox_dev.z || py_hi <= bbox_dev.y || py_lo >= bbox_dev.w) {
         return 0.0;
     }
 
-    let proj_w = (bbox_dev.z - bbox_dev.x) * zx;
-    let proj_h = (bbox_dev.w - bbox_dev.y) * zy;
-    if (min(proj_w, proj_h) < 12.0) {
-        let rgss = array<vec2<f32>, 4>(
-            vec2<f32>(-0.375, -0.125),
-            vec2<f32>( 0.125, -0.375),
-            vec2<f32>( 0.375,  0.125),
-            vec2<f32>(-0.125,  0.375),
-        );
-        var sum = 0.0;
-        for (var k = 0u; k < 4u; k = k + 1u) {
-            sum += eval_f32_path_single_tap(
-                page_px.x + rgss[k].x / zx,
-                page_px.y + rgss[k].y / zy,
-                zx * 2.0, zy * 2.0,
-                bbox_dev, h_band_off, num_h, num_v, index_base, curve_base, even_odd,
-            );
-        }
-        return clamp(sum * 0.25, 0.0, 1.0);
-    }
-
-    return eval_f32_path_single_tap(
-        page_px.x, page_px.y, zx, zy,
-        bbox_dev, h_band_off, num_h, num_v, index_base, curve_base, even_odd,
+    let inv_px_w = 1.0 / max(px_hi - px_lo, 1e-6);
+    let inv_ext_x = 1.0 / max(bbox_dev.z - bbox_dev.x, 1e-6);
+    let inv_ext_y = 1.0 / max(bbox_dev.w - bbox_dev.y, 1e-6);
+    let tx = select(
+        0u,
+        u32(clamp(i32(floor((page_px.x - bbox_dev.x) * inv_ext_x * f32(num_x))), 0, i32(num_x) - 1)),
+        num_x > 1u,
     );
+
+    var cov_sum = 0.0;
+    let dy_sub = inv_zy * 0.125;
+
+    for (var sub = 0; sub < 8; sub = sub + 1) {
+        let y_s = py_lo + (f32(sub) + 0.5) * dy_sub;
+        if (y_s < bbox_dev.y || y_s >= bbox_dev.w) {
+            continue;
+        }
+        let by = u32(clamp(i32(floor((y_s - bbox_dev.y) * inv_ext_y * f32(num_h))), 0, i32(num_h) - 1));
+        let cell_idx = select(by, by * num_x + tx, num_x > 1u);
+        let b_word = aux_hdr.f32_bands_u32_offset + (h_band_off + cell_idx) * 2u;
+        let count = aux_u32[b_word];
+        var idx_pos = aux_hdr.f32_indices_u32_offset + index_base + aux_u32[b_word + 1u];
+
+        var right_wind: i32 = 0;
+        if (num_x > 1u) {
+            right_wind = bitcast<i32>(aux_u32[idx_pos]);
+            idx_pos = idx_pos + 1u;
+        }
+
+        var xs: array<f32, 16>;
+        var dirs: array<i32, 16>;
+        var bins: array<i32, 16>;
+        var n_cross: i32 = 0;
+        var overflow = false;
+
+        for (var k = 0u; k < count; k = k + 1u) {
+            let ci = curve_base + aux_u32[idx_pos + k];
+            let cw = aux_hdr.f32_curves_u32_offset + ci * 8u;
+            let c0x = bitcast<f32>(aux_u32[cw + 0u]);
+            let c0y = bitcast<f32>(aux_u32[cw + 1u]);
+            let c1x = bitcast<f32>(aux_u32[cw + 2u]);
+            let c1y = bitcast<f32>(aux_u32[cw + 3u]);
+            let c2x = bitcast<f32>(aux_u32[cw + 4u]);
+            let c2y = bitcast<f32>(aux_u32[cw + 5u]);
+            if (max(max(c0x, c1x), c2x) < px_lo) {
+                break;
+            }
+            let ymin = min(c0y, c2y);
+            let ymax = max(c0y, c2y);
+            if (y_s < ymin || y_s >= ymax) {
+                continue;
+            }
+            let geom_up = c0y < c2y;
+            let dir: i32 = bitcast<i32>(aux_u32[cw + 7u]);
+            let is_line = (aux_u32[cw + 6u] & 1u) != 0u;
+            var x_hit: f32;
+            if (is_line) {
+                let t = (y_s - c0y) / (c2y - c0y);
+                x_hit = c0x + t * (c2x - c0x);
+            } else {
+                let a = c0y - 2.0 * c1y + c2y;
+                let b = c0y - c1y;
+                let c = c0y - y_s;
+                let s_root = sqrt(max(b * b - a * c, 0.0));
+                let denom = select(b + s_root, b - s_root, geom_up);
+                let t = select(0.0, clamp(c / denom, 0.0, 1.0), abs(denom) > 1e-12);
+                let mt = 1.0 - t;
+                x_hit = mt * (mt * c0x + t * c1x) + t * (mt * c1x + t * c2x);
+            }
+            if (x_hit >= px_hi) {
+                right_wind += dir;
+            } else if (x_hit > px_lo) {
+                if (!overflow) {
+                    if (n_cross < 16) {
+                        xs[n_cross] = x_hit;
+                        dirs[n_cross] = dir;
+                        n_cross += 1;
+                    } else {
+                        overflow = true;
+                        for (var m = 0; m < 16; m = m + 1) { bins[m] = 0; }
+                        for (var j = 0; j < 16; j = j + 1) {
+                            let b_idx = clamp(i32(floor((xs[j] - px_lo) * inv_px_w * 16.0 + 0.5)), 0, 16);
+                            if (b_idx == 16) { right_wind += dirs[j]; }
+                            else if (b_idx > 0) { bins[b_idx - 1] += dirs[j]; }
+                        }
+                        let b_idx = clamp(i32(floor((x_hit - px_lo) * inv_px_w * 16.0 + 0.5)), 0, 16);
+                        if (b_idx == 16) { right_wind += dir; }
+                        else if (b_idx > 0) { bins[b_idx - 1] += dir; }
+                    }
+                } else {
+                    let b_idx = clamp(i32(floor((x_hit - px_lo) * inv_px_w * 16.0 + 0.5)), 0, 16);
+                    if (b_idx == 16) { right_wind += dir; }
+                    else if (b_idx > 0) { bins[b_idx - 1] += dir; }
+                }
+            }
+        }
+
+        if (!overflow) {
+            if (n_cross == 0) {
+                let inside = select(right_wind != 0, (right_wind & 1) != 0, even_odd);
+                if (inside) { cov_sum += 1.0; }
+            } else {
+                for (var i = 1; i < n_cross; i = i + 1) {
+                    let vx = xs[i];
+                    let vd = dirs[i];
+                    var j = i - 1;
+                    while (j >= 0 && xs[j] < vx) {
+                        xs[j + 1] = xs[j];
+                        dirs[j + 1] = dirs[j];
+                        j -= 1;
+                    }
+                    xs[j + 1] = vx;
+                    dirs[j + 1] = vd;
+                }
+                var prev_x = px_hi;
+                var w = right_wind;
+                var row_len = 0.0;
+                for (var j = 0; j < n_cross; j = j + 1) {
+                    let inside = select(w != 0, (w & 1) != 0, even_odd);
+                    if (inside) { row_len += (prev_x - xs[j]); }
+                    w += dirs[j];
+                    prev_x = xs[j];
+                }
+                let inside_l = select(w != 0, (w & 1) != 0, even_odd);
+                if (inside_l) { row_len += (prev_x - px_lo); }
+                cov_sum += row_len * inv_px_w;
+            }
+        } else {
+            var w = right_wind;
+            var hits = 0.0;
+            for (var m = 15; m >= 0; m = m - 1) {
+                let inside = select(w != 0, (w & 1) != 0, even_odd);
+                if (inside) { hits += 1.0; }
+                if (m > 0) { w += bins[m - 1]; }
+            }
+            cov_sum += hits * (1.0 / 16.0);
+        }
+    }
+
+    return clamp(cov_sum * 0.125, 0.0, 1.0);
 }
 
 // =================================================================================================
@@ -906,16 +904,17 @@ fn eval_image_quad_split(
     let u = lx;
     let v = 1.0 - ly;
     let is_mask = (flags & FLAG_STROKED_OR_MASK) != 0u;
-    let inside_non_mask = !is_mask && (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0);
-    if (!inside_non_mask && !is_mask) {
-        return res;
-    }
 
     let inv_zx = 1.0 / max(vp.zoom_pan.x, 1e-4);
     let inv_zy = 1.0 / max(vp.zoom_pan.y, 1e-4);
     let du_px = length(vec2<f32>(tr.m0 * inv_zx, tr.m2 * inv_zy));
     let dv_px = length(vec2<f32>(tr.m1 * inv_zx, tr.m3 * inv_zy));
     let rec = paints[inst.paint_or_color];
+
+    let inside_uv = u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0;
+    if (!is_mask && !inside_uv) {
+        return res;
+    }
 
     if ((flags & FLAG_ONE_BPP_BITPLANE) != 0u) {
         let iw = max(i32(rec.params1.x), 1);
@@ -924,30 +923,33 @@ fn eval_image_quad_split(
         let fh = f32(ih);
         let fp_x = du_px * fw;
         let fp_y = dv_px * fh;
+        let downsampled = (fp_x > 1.05 || fp_y > 1.05);
         var edge = 1.0;
         if (is_mask) {
-            if (fp_x > 1.05 || fp_y > 1.05) {
-                let x0_f = max(u * fw - 0.5 * fp_x, 0.0);
-                let x1_f = min(u * fw + 0.5 * fp_x, fw);
-                let y0_f = max(v * fh - 0.5 * fp_y, 0.0);
-                let y1_f = min(v * fh + 0.5 * fp_y, fh);
-                if (x1_f <= x0_f || y1_f <= y0_f) {
-                    return res;
-                }
-                edge = clamp(((x1_f - x0_f) * (y1_f - y0_f)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
-            } else if (!(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0)) {
+            if (downsampled) {
+                let ex0 = max(u * fw - 0.5 * fp_x, 0.0);
+                let ex1 = min(u * fw + 0.5 * fp_x, fw);
+                let ey0 = max(v * fh - 0.5 * fp_y, 0.0);
+                let ey1 = min(v * fh + 0.5 * fp_y, fh);
+                if (ex1 <= ex0 || ey1 <= ey0) { return res; }
+                edge = clamp(((ex1 - ex0) * (ey1 - ey0)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
+            } else if (!inside_uv) {
                 return res;
             }
         }
-        let black_is_1 = rec.params1.z > 0.5;
         let uc = clamp(u, 0.0, 1.0);
         let vc = clamp(v, 0.0, 1.0);
+        let x0_f = max(uc * fw - 0.5 * fp_x, 0.0);
+        let x1_f = min(uc * fw + 0.5 * fp_x, fw);
+        let y0_f = max(vc * fh - 0.5 * fp_y, 0.0);
+        let y1_f = min(vc * fh + 0.5 * fp_y, fh);
+        let black_is_1 = rec.params1.z > 0.5;
         var ink_f = 0.0;
-        if (fp_x > 1.05 || fp_y > 1.05) {
-            let ix0 = clamp(i32(floor(uc * fw - 0.5 * fp_x + 1e-4)), 0, iw - 1);
-            let ix1 = clamp(i32(ceil(uc * fw + 0.5 * fp_x - 1e-4)), ix0 + 1, iw);
-            let iy0 = clamp(i32(floor(vc * fh - 0.5 * fp_y + 1e-4)), 0, ih - 1);
-            let iy1 = clamp(i32(ceil(vc * fh + 0.5 * fp_y - 1e-4)), iy0 + 1, ih);
+        if (downsampled && x1_f > x0_f && y1_f > y0_f) {
+            let ix0 = clamp(i32(floor(x0_f + 1e-4)), 0, iw - 1);
+            let ix1 = clamp(i32(ceil(x1_f - 1e-4)), ix0 + 1, iw);
+            let iy0 = clamp(i32(floor(y0_f + 1e-4)), 0, ih - 1);
+            let iy1 = clamp(i32(ceil(y1_f - 1e-4)), iy0 + 1, ih);
             let n_cols = ix1 - ix0;
             let n_rows = iy1 - iy0;
             let step_y = select(1, max(n_rows / 32, 1), n_rows > 64);
@@ -989,7 +991,7 @@ fn eval_image_quad_split(
         } else {
             let luma = 1.0 - ink_f;
             res.cs = vec3<f32>(luma);
-            res.f = edge;
+            res.f = 1.0;
             res.q = opacity * sm;
         }
         return res;
@@ -1002,29 +1004,34 @@ fn eval_image_quad_split(
     let fh = f32(ih);
     let fp_x = du_px * fw;
     let fp_y = dv_px * fh;
+    let is_straight_16 = (rec.header.z & IMAGE_FLAG_STRAIGHT_16) != 0u;
+    let mode_flag = rec.header.w;
+    let downsampled = (mode_flag != 3u) && (fp_x > 1.05 || fp_y > 1.05);
     var edge = 1.0;
     if (is_mask) {
         if (fp_x > 1.05 || fp_y > 1.05) {
-            let x0_f = max(u * fw - 0.5 * fp_x, 0.0);
-            let x1_f = min(u * fw + 0.5 * fp_x, fw);
-            let y0_f = max(v * fh - 0.5 * fp_y, 0.0);
-            let y1_f = min(v * fh + 0.5 * fp_y, fh);
-            if (x1_f <= x0_f || y1_f <= y0_f) {
-                return res;
-            }
-            edge = clamp(((x1_f - x0_f) * (y1_f - y0_f)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
-        } else if (!(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0)) {
+            let ex0 = max(u * fw - 0.5 * fp_x, 0.0);
+            let ex1 = min(u * fw + 0.5 * fp_x, fw);
+            let ey0 = max(v * fh - 0.5 * fp_y, 0.0);
+            let ey1 = min(v * fh + 0.5 * fp_y, fh);
+            if (ex1 <= ex0 || ey1 <= ey0) { return res; }
+            edge = clamp(((ex1 - ex0) * (ey1 - ey0)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
+        } else if (!inside_uv) {
             return res;
         }
     }
-
-    let is_straight_16 = (rec.header.z & IMAGE_FLAG_STRAIGHT_16) != 0u;
-    let mode_flag = rec.header.w;
     let uc = clamp(u, 0.0, 1.0);
     let vc = clamp(v, 0.0, 1.0);
+    // Match image_box_span on CPU. Keep fractional mask coverage independent.
+    let fit_edges = !is_mask && ((tr.m1 == 0.0 && tr.m2 == 0.0) || (tr.m0 == 0.0 && tr.m3 == 0.0));
+    let fx0 = select(max(uc * fw - 0.5 * fp_x, 0.0), 0.0, fit_edges && fp_x > 1.0 && uc * fw < fp_x);
+    let fx1 = select(min(uc * fw + 0.5 * fp_x, fw), fw, fit_edges && fp_x > 1.0 && uc * fw + fp_x > fw);
+    let fy0 = select(max(vc * fh - 0.5 * fp_y, 0.0), 0.0, fit_edges && fp_y > 1.0 && vc * fh < fp_y);
+    let fy1 = select(min(vc * fh + 0.5 * fp_y, fh), fh, fit_edges && fp_y > 1.0 && vc * fh + fp_y > fh);
+
     var st = vec4<f32>(0.0);
 
-    if (mode_flag == 3u || (fp_x <= 1.05 && fp_y <= 1.05)) {
+    if (!downsampled || fx1 <= fx0 || fy1 <= fy0) {
         let sx = min(i32(floor(uc * fw)), iw - 1);
         let sy = min(i32(floor(vc * fh)), ih - 1);
         let p = textureLoad(img_rgba_tex, vec2<i32>(sx, sy), 0);
@@ -1034,10 +1041,6 @@ fn eval_image_quad_split(
             st = premul_to_straight(p);
         }
     } else {
-        let fx0 = clamp(uc * fw - 0.5 * fp_x, 0.0, fw);
-        let fx1 = clamp(uc * fw + 0.5 * fp_x, 0.0, fw);
-        let fy0 = clamp(vc * fh - 0.5 * fp_y, 0.0, fh);
-        let fy1 = clamp(vc * fh + 0.5 * fp_y, 0.0, fh);
         let ix0 = min(i32(floor(fx0)), iw - 1);
         let ix1 = clamp(i32(ceil(fx1)), ix0 + 1, iw);
         let iy0 = min(i32(floor(fy0)), ih - 1);
@@ -1315,7 +1318,7 @@ pub fn generate_scissored_resolve_wgsl(_shader_f16: bool) -> String {
     r#"
 struct ResolveUniforms {
     bbox_px: vec4<u32>,    // [x0, y0, x1, y1]
-    op_mode: u32,          // 0=elem->root, 1=elem->grp, 2=pop->root, 3=pop->grp
+    op_mode: u32,          // 0=elem->root, 1=elem->grp, 2=pop->root, 3=pop->grp, 4=pg->bg
     blend_mode: u32,       // PdfBlendMode (0..=15)
     flags: u32,            // bit0=isolated, bit1=dst_knockout, bit2=has_clip, bit3=has_smask
     smask_p1: u32,         // 1-based SoftMaskRecord index
@@ -1324,7 +1327,7 @@ struct ResolveUniforms {
     zoom_y: f32,
     pan_x: f32,
     pan_y: f32,
-    _pad0: u32,
+    bg_rgba8: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -1588,6 +1591,18 @@ fn cs_resolve_root(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let coord = vec2<i32>(i32(px), i32(py));
+    if (params.op_mode == 4u) {
+        let pg = textureLoad(dst_col_in, coord, 0);
+        let bg = vec4<f32>(
+            f32(params.bg_rgba8 & 0xFFu) / 255.0,
+            f32((params.bg_rgba8 >> 8u) & 0xFFu) / 255.0,
+            f32((params.bg_rgba8 >> 16u) & 0xFFu) / 255.0,
+            f32((params.bg_rgba8 >> 24u) & 0xFFu) / 255.0,
+        );
+        let resolved = clamp(pg + bg * (1.0 - pg.a), vec4<f32>(0.0), vec4<f32>(1.0));
+        textureStore(root_out_tex, coord, resolved);
+        return;
+    }
     let r = resolve_pixel(coord, px, py);
     textureStore(root_out_tex, coord, r.col);
 }

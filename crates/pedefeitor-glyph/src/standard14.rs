@@ -590,7 +590,6 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/fonts/truetype/liberation/LiberationSansNarrow-Bold.ttf",
                 false,
             ),
-            ("/System/Library/Fonts/Supplemental/Impact.ttf", false),
             (
                 "/System/Library/Fonts/Supplemental/Arial Narrow Bold.ttf",
                 false,
@@ -844,6 +843,7 @@ fn load_from_system(kind: Standard14, prefer_ttf: bool) -> Option<FallbackFontBy
                 "/usr/share/texlive/texmf-dist/fonts/type1/urw/zapfding/uzdr.pfb",
                 true,
             ),
+            ("/System/Library/Fonts/ZapfDingbats.ttf", false),
             (
                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
                 false,

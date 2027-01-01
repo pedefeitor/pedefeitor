@@ -217,13 +217,12 @@ impl VulkanRenderer {
             return Ok((fb, stats));
         }
         let blend_path = self.ctx.resolve_blend_path(policy)?;
-        let job = self.headless.submit_page(
+        let job = self.headless.submit_page_sync_slot0(
             &mut self.memory,
             &self.pipelines,
             page,
             atlas,
             blend_path,
-            None,
         )?;
         self.headless.collect_job(job)
     }
@@ -241,13 +240,13 @@ impl VulkanRenderer {
         let max_dim = self.ctx.caps.max_image_dimension_2d.max(1024);
         let full_w = (page.viewport.viewport_size_px[0].round() as usize).max(1);
         let full_h = (page.viewport.viewport_size_px[1].round() as usize).max(1);
-        let prep = PreparedGpuScene::prepare(page, max_dim);
+        let prep = PreparedGpuScene::prepare_with_limits(page, max_dim, 2048);
         let tiles = compute_viewport_tiles(&page.viewport, max_tile_dim.min(max_dim));
         if tiles.len() == 1
             && tiles[0].width as usize == full_w
             && tiles[0].height as usize == full_h
         {
-            let job = self.headless.submit_prepared_with_viewport(
+            let job = self.headless.submit_prepared_with_viewport_sync_slot0(
                 &mut self.memory,
                 &self.pipelines,
                 page,
@@ -255,7 +254,6 @@ impl VulkanRenderer {
                 &page.viewport,
                 atlas,
                 blend_path,
-                None,
             )?;
             return self.headless.collect_job_into(job, dst);
         }
@@ -272,7 +270,7 @@ impl VulkanRenderer {
         let mut any_hw = false;
 
         for tile in tiles {
-            let job = self.headless.submit_prepared_with_viewport(
+            let job = self.headless.submit_prepared_with_viewport_sync_slot0(
                 &mut self.memory,
                 &self.pipelines,
                 page,
@@ -280,7 +278,6 @@ impl VulkanRenderer {
                 &tile.viewport,
                 atlas,
                 blend_path,
-                None,
             )?;
             let st = self.headless.collect_job_into(job, &mut tile_fb)?;
             let tw = tile.width as usize;
@@ -334,6 +331,14 @@ impl VulkanRenderer {
         atlas: &SlugAtlasSnapshot,
         policy: BlendPolicy,
     ) -> Result<PendingHeadlessJob> {
+        let w = (page.viewport.viewport_size_px[0].round() as u32).max(1);
+        let h = (page.viewport.viewport_size_px[1].round() as u32).max(1);
+        let max_dim = self.ctx.caps.max_image_dimension_2d.max(1024);
+        if w > max_dim || h > max_dim {
+            return Err(pedefeitor_core::PdfError::Gpu(format!(
+                "submit_page_async viewport {w}x{h} exceeds Vulkan maxImageDimension2D ({max_dim}); use render_page_into / render_page_tiled_into"
+            )));
+        }
         let blend_path = self.ctx.resolve_blend_path(policy)?;
         self.headless.submit_page(
             &mut self.memory,
@@ -366,13 +371,12 @@ impl VulkanRenderer {
             );
         }
         let blend_path = self.ctx.resolve_blend_path(self.default_policy)?;
-        let job = self.headless.submit_page(
+        let job = self.headless.submit_page_sync_slot0(
             &mut self.memory,
             &self.pipelines,
             page,
             atlas,
             blend_path,
-            None,
         )?;
         self.headless.collect_job_into(job, dst)
     }

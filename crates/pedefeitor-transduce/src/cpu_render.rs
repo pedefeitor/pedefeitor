@@ -1644,6 +1644,236 @@ fn rasterize_edges_banded_parallel(
     out
 }
 
+/// Rasterize a hyper-dense `DirectPathData` into a tight-bbox `RGBA8` alpha mask (`[a, a, a, a]`)
+/// using the exact parallel 32-subrow banded analytical scanline rasterizer.
+///
+/// Returns `Some((bx0, by0, bw, bh, slab))` for non-empty visible coverage, or `None` when the
+/// path has zero visible coverage inside `[0, page_w) x [0, page_h)`.
+pub(crate) fn rasterize_direct_path_cov_rgba8(
+    dp: &DirectPathData,
+    page_w: usize,
+    page_h: usize,
+) -> Option<(u32, u32, u32, u32, pedefeitor_core::PageAlignedSlab<u8>)> {
+    if page_w == 0 || page_h == 0 || dp.verbs.is_empty() {
+        return None;
+    }
+    let page_h_f = page_h as f32;
+    let tiles_y = page_h.div_ceil(TILE_SIZE).max(1);
+
+    let mut raw_edges: Vec<ScanEdge> = Vec::with_capacity(dp.verbs.len());
+    let mut push_seg = |ax: f32, ay: f32, bx: f32, by: f32| {
+        if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+            return;
+        }
+        let dy = by - ay;
+        if dy.abs() < 1e-6 {
+            return;
+        }
+        let (x0, y0, x1, y1, dir) = if dy > 0.0 {
+            (ax, ay, bx, by, 1i8)
+        } else {
+            (bx, by, ax, ay, -1i8)
+        };
+        if y1 <= 0.0 || y0 >= page_h_f {
+            return;
+        }
+        raw_edges.push(ScanEdge {
+            x0,
+            y0,
+            dx_dy: (x1 - x0) / (y1 - y0),
+            y1,
+            min_x: x0.min(x1),
+            dir,
+        });
+    };
+
+    let mut ci = 0usize;
+    let mut cur = (0.0f32, 0.0f32);
+    let mut start = (0.0f32, 0.0f32);
+    let mut has_cur = false;
+    let coords = &dp.coords;
+    for &v in &dp.verbs {
+        match v {
+            0 if ci + 1 < coords.len() => {
+                if has_cur && (cur.0 != start.0 || cur.1 != start.1) {
+                    push_seg(cur.0, cur.1, start.0, start.1);
+                }
+                cur = (coords[ci], coords[ci + 1]);
+                start = cur;
+                has_cur = true;
+                ci += 2;
+            }
+            1 if ci + 1 < coords.len() => {
+                let next = (coords[ci], coords[ci + 1]);
+                if has_cur {
+                    push_seg(cur.0, cur.1, next.0, next.1);
+                } else {
+                    start = next;
+                    has_cur = true;
+                }
+                cur = next;
+                ci += 2;
+            }
+            2 if ci + 3 < coords.len() => {
+                let p0 = cur;
+                let p1 = (coords[ci], coords[ci + 1]);
+                let p2 = (coords[ci + 2], coords[ci + 3]);
+                ci += 4;
+                if !has_cur {
+                    cur = p2;
+                    start = p2;
+                    has_cur = true;
+                    continue;
+                }
+                let err =
+                    ((p0.0 - 2.0 * p1.0 + p2.0).abs() + (p0.1 - 2.0 * p1.1 + p2.1).abs()) * 0.25;
+                let steps = (err / 0.15).sqrt().ceil().clamp(1.0, 32.0) as usize;
+                let mut prev = p0;
+                for s in 1..=steps {
+                    let t = s as f32 / steps as f32;
+                    let mt = 1.0 - t;
+                    let nx = mt * mt * p0.0 + 2.0 * mt * t * p1.0 + t * t * p2.0;
+                    let ny = mt * mt * p0.1 + 2.0 * mt * t * p1.1 + t * t * p2.1;
+                    push_seg(prev.0, prev.1, nx, ny);
+                    prev = (nx, ny);
+                }
+                cur = p2;
+            }
+            3 if ci + 5 < coords.len() => {
+                let p0 = cur;
+                let p1 = (coords[ci], coords[ci + 1]);
+                let p2 = (coords[ci + 2], coords[ci + 3]);
+                let p3 = (coords[ci + 4], coords[ci + 5]);
+                ci += 6;
+                if !has_cur {
+                    cur = p3;
+                    start = p3;
+                    has_cur = true;
+                    continue;
+                }
+                let e0 = (p0.0 - 2.0 * p1.0 + p2.0).abs() + (p0.1 - 2.0 * p1.1 + p2.1).abs();
+                let e1 = (p1.0 - 2.0 * p2.0 + p3.0).abs() + (p1.1 - 2.0 * p2.1 + p3.1).abs();
+                let steps = (0.75 * e0.max(e1) / 0.15).sqrt().ceil().clamp(1.0, 48.0) as usize;
+                let mut prev = p0;
+                for s in 1..=steps {
+                    let t = s as f32 / steps as f32;
+                    let mt = 1.0 - t;
+                    let mt2 = mt * mt;
+                    let t2 = t * t;
+                    let nx = mt2 * mt * p0.0
+                        + 3.0 * mt2 * t * p1.0
+                        + 3.0 * mt * t2 * p2.0
+                        + t2 * t * p3.0;
+                    let ny = mt2 * mt * p0.1
+                        + 3.0 * mt2 * t * p1.1
+                        + 3.0 * mt * t2 * p2.1
+                        + t2 * t * p3.1;
+                    push_seg(prev.0, prev.1, nx, ny);
+                    prev = (nx, ny);
+                }
+                cur = p3;
+            }
+            4 => {
+                if has_cur && (cur.0 != start.0 || cur.1 != start.1) {
+                    push_seg(cur.0, cur.1, start.0, start.1);
+                }
+                cur = start;
+                has_cur = false;
+            }
+            _ => {}
+        }
+    }
+    if has_cur && (cur.0 != start.0 || cur.1 != start.1) {
+        push_seg(cur.0, cur.1, start.0, start.1);
+    }
+    if raw_edges.is_empty() {
+        return None;
+    }
+
+    let mut counts = vec![0u32; tiles_y];
+    for e in &raw_edges {
+        let r0 = (e.y0.floor().max(0.0) as usize >> TILE_SHIFT).min(tiles_y.saturating_sub(1));
+        let r1 = ((e.y1.ceil().max(0.0) as usize).saturating_sub(1) >> TILE_SHIFT)
+            .min(tiles_y.saturating_sub(1));
+        for c in &mut counts[r0..=r1] {
+            *c += 1;
+        }
+    }
+    let mut row_offsets = vec![0u32; tiles_y + 1];
+    let mut sum = 0u32;
+    for (i, &c) in counts.iter().enumerate() {
+        row_offsets[i] = sum;
+        sum += c;
+    }
+    row_offsets[tiles_y] = sum;
+    let mut cursors = row_offsets[..tiles_y].to_vec();
+    let mut edges = vec![
+        ScanEdge {
+            x0: 0.0,
+            y0: 0.0,
+            dx_dy: 0.0,
+            y1: 0.0,
+            min_x: 0.0,
+            dir: 0,
+        };
+        sum as usize
+    ];
+    for e in &raw_edges {
+        let r0 = (e.y0.floor().max(0.0) as usize >> TILE_SHIFT).min(tiles_y.saturating_sub(1));
+        let r1 = ((e.y1.ceil().max(0.0) as usize).saturating_sub(1) >> TILE_SHIFT)
+            .min(tiles_y.saturating_sub(1));
+        for r in r0..=r1 {
+            edges[cursors[r] as usize] = *e;
+            cursors[r] += 1;
+        }
+    }
+
+    let cov = rasterize_edges_banded_parallel(&edges, &row_offsets, dp.even_odd, page_w, page_h);
+    let mut bx0 = page_w;
+    let mut by0 = page_h;
+    let mut bx1 = 0usize;
+    let mut by1 = 0usize;
+    for y in 0..page_h {
+        let row = &cov[y * page_w..(y + 1) * page_w];
+        for (x, &v) in row.iter().enumerate() {
+            if v != 0 {
+                if x < bx0 {
+                    bx0 = x;
+                }
+                if x + 1 > bx1 {
+                    bx1 = x + 1;
+                }
+                if y < by0 {
+                    by0 = y;
+                }
+                if y + 1 > by1 {
+                    by1 = y + 1;
+                }
+            }
+        }
+    }
+    if bx0 >= bx1 || by0 >= by1 {
+        return None;
+    }
+    let bw = bx1 - bx0;
+    let bh = by1 - by0;
+    let mut slab = pedefeitor_core::PageAlignedSlab::<u8>::zeroed(bw * bh * 4);
+    let dst = slab.as_mut_slice();
+    for dy in 0..bh {
+        let src_row = &cov[(by0 + dy) * page_w + bx0..(by0 + dy) * page_w + bx1];
+        let dst_row = &mut dst[dy * bw * 4..(dy + 1) * bw * 4];
+        for (dx, &v) in src_row.iter().enumerate() {
+            let a = ((v as u32 * 255 + 32767) / 65535) as u8;
+            let o = dx * 4;
+            dst_row[o] = a;
+            dst_row[o + 1] = a;
+            dst_row[o + 2] = a;
+            dst_row[o + 3] = a;
+        }
+    }
+    Some((bx0 as u32, by0 as u32, bw as u32, bh as u32, slab))
+}
+
 #[inline]
 fn add_interval_cov(row: &mut [f32], x0: f32, x1: f32, weight: f32) {
     let i0 = (x0.floor() as isize).max(0) as usize;
@@ -1702,6 +1932,7 @@ struct TileGroupLayer {
     isolated: bool,
     knockout: bool,
     smask_idx: Option<u16>,
+    entry_clip_depth: usize,
     /// Straight RGB `[0..1]` + alpha `[0..1]` of the accumulated group state.
     c: [[f32; 3]; TILE_PIXELS],
     a: [f32; TILE_PIXELS],
@@ -1725,6 +1956,7 @@ impl TileGroupLayer {
             isolated: true,
             knockout: false,
             smask_idx: None,
+            entry_clip_depth: 0,
             c: [c; TILE_PIXELS],
             a: [a; TILE_PIXELS],
             c0: [[0.0; 3]; TILE_PIXELS],
@@ -1744,6 +1976,7 @@ impl TileGroupLayer {
         self.isolated = true;
         self.knockout = false;
         self.smask_idx = None;
+        self.entry_clip_depth = 0;
         self.c.fill(c);
         self.a.fill(a);
         self.f_g.fill(0.0);
@@ -1756,10 +1989,12 @@ impl TileGroupLayer {
         isolated: bool,
         knockout: bool,
         smask_idx: Option<u16>,
+        entry_clip_depth: usize,
     ) {
         self.isolated = isolated;
         self.knockout = knockout;
         self.smask_idx = smask_idx;
+        self.entry_clip_depth = entry_clip_depth;
         if isolated {
             self.c0.fill([0.0; 3]);
             self.a0.fill(0.0);
@@ -2231,9 +2466,41 @@ fn eval_shading(
     ]
 }
 
+/// A center-tested image owns only pixels whose centers lie inside it. When
+/// the next center lies outside, include the remaining texels in this pixel's
+/// box. Otherwise up to half a footprint (e.g. a thin border) goes unsampled.
+/// Masks integrate fractional coverage separately and keep the original box.
+#[inline]
+fn image_box_span(center: f32, extent: f32, step: f32, fit_edges: bool) -> (f32, f32) {
+    let pos = center * extent;
+    let fit = fit_edges && step > 1.0;
+    let start = if fit && pos < step {
+        0.0
+    } else {
+        (pos - 0.5 * step).max(0.0)
+    };
+    let end = if fit && pos + step > extent {
+        extent
+    } else {
+        (pos + 0.5 * step).min(extent)
+    };
+    (start, end)
+}
+
+#[test]
+fn image_boxes_partition_fractional_minified_extent() {
+    // At 4 texels/pixel the two centers fall at 3 and 7. Both outer
+    // texels must contribute, and no part of the interior is counted twice.
+    assert_eq!(image_box_span(0.3, 10.0, 4.0, true), (0.0, 5.0));
+    assert_eq!(image_box_span(0.7, 10.0, 4.0, true), (5.0, 10.0));
+    assert_eq!(image_box_span(0.7, 10.0, 4.0, false), (5.0, 9.0));
+    assert_eq!(image_box_span(0.5, 6.0, 4.0, true), (0.0, 6.0));
+}
+
 /// Sample an `RGBA8` image with exact area box-filter downsampling when downscaling (`footprint > 1.5`)
 /// or clean nearest/bilinear lookup otherwise.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn sample_rgba8_image(
     sl: &[u8],
     iw: usize,
@@ -2242,6 +2509,7 @@ fn sample_rgba8_image(
     v: f32,
     du_px: f32,
     dv_px: f32,
+    fit_edges: bool,
 ) -> [f32; 4] {
     let fw = iw as f32;
     let fh = ih as f32;
@@ -2250,10 +2518,8 @@ fn sample_rgba8_image(
 
     if footprint_x > 1.05 || footprint_y > 1.05 {
         // Exact fractional area box filter over `[fx0..fx1] x [fy0..fy1]` (clamped to <= 16x16 taps).
-        let fx0 = (u * fw - 0.5 * footprint_x).clamp(0.0, fw);
-        let fx1 = (u * fw + 0.5 * footprint_x).clamp(0.0, fw);
-        let fy0 = (v * fh - 0.5 * footprint_y).clamp(0.0, fh);
-        let fy1 = (v * fh + 0.5 * footprint_y).clamp(0.0, fh);
+        let (fx0, fx1) = image_box_span(u, fw, footprint_x, fit_edges);
+        let (fy0, fy1) = image_box_span(v, fh, footprint_y, fit_edges);
         let ix0 = (fx0.floor() as usize).min(iw - 1);
         let ix1 = (fx1.ceil() as usize).clamp(ix0 + 1, iw);
         let iy0 = (fy0.floor() as usize).min(ih - 1);
@@ -2629,6 +2895,7 @@ fn sample_rgba16_straight_point(
 
 /// Box-filter downsample a straight 16-bit `RGBA16` slab into premultiplied `[f32; 4]`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn sample_rgba16_straight_image(
     sl: &[u16],
     iw: usize,
@@ -2637,6 +2904,7 @@ fn sample_rgba16_straight_image(
     v: f32,
     du_px: f32,
     dv_px: f32,
+    fit_edges: bool,
 ) -> [f32; 4] {
     let fw = iw as f32;
     let fh = ih as f32;
@@ -2644,10 +2912,8 @@ fn sample_rgba16_straight_image(
     let footprint_y = dv_px * fh;
     const INV65535: f32 = 1.0 / 65535.0;
     if footprint_x > 1.05 || footprint_y > 1.05 {
-        let fx0 = (u * fw - 0.5 * footprint_x).clamp(0.0, fw);
-        let fx1 = (u * fw + 0.5 * footprint_x).clamp(0.0, fw);
-        let fy0 = (v * fh - 0.5 * footprint_y).clamp(0.0, fh);
-        let fy1 = (v * fh + 0.5 * footprint_y).clamp(0.0, fh);
+        let (fx0, fx1) = image_box_span(u, fw, footprint_x, fit_edges);
+        let (fy0, fy1) = image_box_span(v, fh, footprint_y, fit_edges);
         let ix0 = (fx0.floor() as usize).min(iw - 1);
         let ix1 = (fx1.ceil() as usize).clamp(ix0 + 1, iw);
         let iy0 = (fy0.floor() as usize).min(ih - 1);
@@ -4974,8 +5240,7 @@ pub fn render_transduced_page_cpu(
                                     });
                                     continue;
                                 }
-                                let fx0 = (u * fw - 0.5 * fp_x).clamp(0.0, fw);
-                                let fx1 = (u * fw + 0.5 * fp_x).clamp(0.0, fw);
+                                let (fx0, fx1) = image_box_span(u, fw, fp_x, true);
                                 let i0 = (fx0.floor() as usize).min(iw_u - 1);
                                 let i1 = (fx1.ceil() as usize).clamp(i0 + 1, iw_u);
                                 let wsum = (fx1 - fx0).max(1e-6);
@@ -5009,8 +5274,7 @@ pub fn render_transduced_page_cpu(
                                     });
                                     continue;
                                 }
-                                let fy0 = (vv * fh - 0.5 * fp_y).clamp(0.0, fh);
-                                let fy1 = (vv * fh + 0.5 * fp_y).clamp(0.0, fh);
+                                let (fy0, fy1) = image_box_span(vv, fh, fp_y, true);
                                 let i0 = (fy0.floor() as usize).min(ih_u - 1);
                                 let i1 = (fy1.ceil() as usize).clamp(i0 + 1, ih_u);
                                 let wsum = (fy1 - fy0).max(1e-6);
@@ -5086,8 +5350,7 @@ pub fn render_transduced_page_cpu(
                                     }
                                 }
                             } else {
-                                let fy0 = (v * fh - 0.5 * fp_y).clamp(0.0, fh);
-                                let fy1 = (v * fh + 0.5 * fp_y).clamp(0.0, fh);
+                                let (fy0, fy1) = image_box_span(v, fh, fp_y, true);
                                 let iy0 = (fy0.floor() as usize).min(ih_u - 1);
                                 let iy1 = (fy1.ceil() as usize).clamp(iy0 + 1, ih_u);
                                 let step_y = ((iy1 - iy0) / 12).max(1);
@@ -5212,8 +5475,7 @@ pub fn render_transduced_page_cpu(
                                     }
                                 }
                             } else {
-                                let fx0 = (u * fw - 0.5 * fp_x).clamp(0.0, fw);
-                                let fx1 = (u * fw + 0.5 * fp_x).clamp(0.0, fw);
+                                let (fx0, fx1) = image_box_span(u, fw, fp_x, true);
                                 let ix0 = (fx0.floor() as usize).min(iw_u - 1);
                                 let ix1 = (fx1.ceil() as usize).clamp(ix0 + 1, iw_u);
                                 let wsum_x = (fx1 - fx0).max(1e-6);
@@ -5371,8 +5633,7 @@ pub fn render_transduced_page_cpu(
                                         valid: false,
                                     };
                                 }
-                                let fx0 = (u * fw - 0.5 * fp_x).clamp(0.0, fw);
-                                let fx1 = (u * fw + 0.5 * fp_x).clamp(0.0, fw);
+                                let (fx0, fx1) = image_box_span(u, fw, fp_x, true);
                                 let i0 = (fx0.floor() as usize).min(iw_u - 1);
                                 let i1 = (fx1.ceil() as usize).clamp(i0 + 1, iw_u);
                                 let wsum_f = (fx1 - fx0).max(1e-6);
@@ -9700,8 +9961,7 @@ fn eval_single_tile_u8(
                         for (lx, xspan) in xspans.iter_mut().enumerate().take(lx1).skip(lx0) {
                             let u = m0 * ((x0 + lx) as f32 + 0.5) + m4;
                             if (0.0..=1.0).contains(&u) {
-                                let fx0 = (u * fw - 0.5 * fp_x).clamp(0.0, fw);
-                                let fx1 = (u * fw + 0.5 * fp_x).clamp(0.0, fw);
+                                let (fx0, fx1) = image_box_span(u, fw, fp_x, true);
                                 let i0 = (fx0.floor() as usize).min(iw_u - 1);
                                 let i1 = (fx1.ceil() as usize).clamp(i0 + 1, iw_u);
                                 let wsum = (fx1 - fx0).max(1e-6);
@@ -9728,8 +9988,7 @@ fn eval_single_tile_u8(
                             if !(0.0..=1.0).contains(&v) {
                                 continue;
                             }
-                            let fy0 = (v * fh - 0.5 * fp_y).clamp(0.0, fh);
-                            let fy1 = (v * fh + 0.5 * fp_y).clamp(0.0, fh);
+                            let (fy0, fy1) = image_box_span(v, fh, fp_y, true);
                             let iy0 = (fy0.floor() as usize).min(ih_u - 1);
                             let iy1 = (fy1.ceil() as usize).clamp(iy0 + 1, ih_u);
                             let step_y = ((iy1 - iy0) / 12).max(1);
@@ -10345,6 +10604,10 @@ fn eval_single_tile_u8(
                                                         v.clamp(0.0, 1.0),
                                                         du_px,
                                                         dv_px,
+                                                        !is_mask
+                                                            && ((tr.m[1] == 0.0 && tr.m[2] == 0.0)
+                                                                || (tr.m[0] == 0.0
+                                                                    && tr.m[3] == 0.0)),
                                                     )
                                                 };
                                                 if mode_flag == 2
@@ -10392,7 +10655,11 @@ fn eval_single_tile_u8(
                                             height: ih,
                                             data,
                                             ..
-                                        }) if *iw > 0 && *ih > 0 => {
+                                        }) if *iw > 0
+                                            && *ih > 0
+                                            && (0.0..=1.0).contains(&u)
+                                            && (0.0..=1.0).contains(&v) =>
+                                        {
                                             let paint_rec =
                                                 paints.get(inst.paint_or_color as usize);
                                             let mode_flag = paint_rec.map_or(0, |r| r.header[3]);
@@ -10413,6 +10680,9 @@ fn eval_single_tile_u8(
                                                     v.clamp(0.0, 1.0),
                                                     du_px,
                                                     dv_px,
+                                                    !is_mask
+                                                        && ((tr.m[1] == 0.0 && tr.m[2] == 0.0)
+                                                            || (tr.m[0] == 0.0 && tr.m[3] == 0.0)),
                                                 );
                                                 premul_to_straight(p)
                                             };
@@ -10494,7 +10764,7 @@ fn eval_single_tile_u8(
                                                     let g = ((1.0 - ink_f).clamp(0.0, 1.0) * 255.0
                                                         + 0.5)
                                                         as u8;
-                                                    let sa = (edge * cf * opacity * 255.0 + 0.5)
+                                                    let sa = (cf * opacity * 255.0 + 0.5)
                                                         .clamp(0.0, 255.0)
                                                         as u8;
                                                     blend_straight_u8(
@@ -11001,9 +11271,10 @@ fn eval_single_tile(
                     scratch.mask_buf.fill(0);
                 }
 
-                // Intersect with parent clip mask (`1` instruction per pixel!)
+                // Intersect with parent clip mask ONLY within the active transparency group!
+                let base_clip_depth = scratch.groups[scratch.group_depth - 1].entry_clip_depth;
                 let mut any_nz = false;
-                if depth > 0 {
+                if depth > base_clip_depth {
                     for i in 0..TILE_PIXELS {
                         let m = scratch.clips[depth - 1][i] & scratch.mask_buf[i];
                         scratch.clips[depth][i] = m;
@@ -11012,7 +11283,7 @@ fn eval_single_tile(
                 } else {
                     for i in 0..TILE_PIXELS {
                         let m = scratch.mask_buf[i];
-                        scratch.clips[0][i] = m;
+                        scratch.clips[depth][i] = m;
                         any_nz |= m != 0;
                     }
                 }
@@ -11090,7 +11361,13 @@ fn eval_single_tile(
                 }
                 // Split borrow: parent is `cur_d - 1`, child is `cur_d`
                 let (left, right) = scratch.groups.split_at_mut(cur_d);
-                right[0].init_child_from_parent(&left[cur_d - 1], isolated, knockout, gm_smask);
+                right[0].init_child_from_parent(
+                    &left[cur_d - 1],
+                    isolated,
+                    knockout,
+                    gm_smask,
+                    scratch.clip_depth,
+                );
                 scratch.group_depth = cur_d + 1;
             }
             PrimKind::GroupPop => {
@@ -11118,7 +11395,7 @@ fn eval_single_tile(
                 let (left, right) = scratch.groups.split_at_mut(child_idx);
                 let parent = &mut left[child_idx - 1];
                 let child = &right[0];
-                let active_clip = if scratch.clip_depth > 0 {
+                let active_clip = if scratch.clip_depth > parent.entry_clip_depth {
                     Some(&scratch.clips[scratch.clip_depth - 1])
                 } else {
                     None
@@ -11223,7 +11500,9 @@ fn eval_single_tile(
                             let s = f16::from_bits(inst.aux_f16[2]).to_f32();
                             if s > 0.0 { s } else { 1.0 }
                         };
-                        let active_clip = if scratch.clip_depth > 0 {
+                        let active_clip = if scratch.clip_depth
+                            > scratch.groups[scratch.group_depth - 1].entry_clip_depth
+                        {
                             Some(&scratch.clips[scratch.clip_depth - 1])
                         } else {
                             None
@@ -11407,7 +11686,9 @@ fn eval_single_tile(
                     }
                     let is_rect_only = direct_path.is_none() && slug_header.is_none();
 
-                    let active_clip = if scratch.clip_depth > 0 {
+                    let active_clip = if scratch.clip_depth
+                        > scratch.groups[scratch.group_depth - 1].entry_clip_depth
+                    {
                         Some(&scratch.clips[scratch.clip_depth - 1])
                     } else {
                         None
@@ -11537,7 +11818,9 @@ fn eval_single_tile(
                         pan,
                         &mut scratch.cov_buf,
                     );
-                    let active_clip = if scratch.clip_depth > 0 {
+                    let active_clip = if scratch.clip_depth
+                        > scratch.groups[scratch.group_depth - 1].entry_clip_depth
+                    {
                         Some(&scratch.clips[scratch.clip_depth - 1])
                     } else {
                         None
@@ -11644,7 +11927,9 @@ fn eval_single_tile(
                         &mut scratch.mask_buf,
                     );
 
-                    let active_clip = if scratch.clip_depth > 0 {
+                    let active_clip = if scratch.clip_depth
+                        > scratch.groups[scratch.group_depth - 1].entry_clip_depth
+                    {
                         Some(&scratch.clips[scratch.clip_depth - 1])
                     } else {
                         None
@@ -11738,7 +12023,9 @@ fn eval_single_tile(
                         continue;
                     }
 
-                    let active_clip = if scratch.clip_depth > 0 {
+                    let active_clip = if scratch.clip_depth
+                        > scratch.groups[scratch.group_depth - 1].entry_clip_depth
+                    {
                         Some(&scratch.clips[scratch.clip_depth - 1])
                     } else {
                         None
@@ -11852,7 +12139,9 @@ fn eval_single_tile(
                 let du_px = (tr.m[0] * inv_zx).hypot(tr.m[2] * inv_zy);
                 let dv_px = (tr.m[1] * inv_zx).hypot(tr.m[3] * inv_zy);
 
-                let active_clip = if scratch.clip_depth > 0 {
+                let active_clip = if scratch.clip_depth
+                    > scratch.groups[scratch.group_depth - 1].entry_clip_depth
+                {
                     Some(&scratch.clips[scratch.clip_depth - 1])
                 } else {
                     None
@@ -12501,6 +12790,10 @@ fn eval_single_tile(
                                                         v.clamp(0.0, 1.0),
                                                         du_px,
                                                         dv_px,
+                                                        !is_mask
+                                                            && ((tr.m[1] == 0.0 && tr.m[2] == 0.0)
+                                                                || (tr.m[0] == 0.0
+                                                                    && tr.m[3] == 0.0)),
                                                     )
                                                 };
                                                 let (cs, sa) = if mode_flag == 2
@@ -12531,7 +12824,11 @@ fn eval_single_tile(
                                             height: ih,
                                             data,
                                             ..
-                                        }) if *iw > 0 && *ih > 0 => {
+                                        }) if *iw > 0
+                                            && *ih > 0
+                                            && (0.0..=1.0).contains(&u)
+                                            && (0.0..=1.0).contains(&v) =>
+                                        {
                                             let paint_rec =
                                                 paints.get(inst.paint_or_color as usize);
                                             let mode_flag = paint_rec.map_or(0, |r| r.header[3]);
@@ -12552,6 +12849,9 @@ fn eval_single_tile(
                                                     v.clamp(0.0, 1.0),
                                                     du_px,
                                                     dv_px,
+                                                    !is_mask
+                                                        && ((tr.m[1] == 0.0 && tr.m[2] == 0.0)
+                                                            || (tr.m[0] == 0.0 && tr.m[3] == 0.0)),
                                                 );
                                                 premul_to_straight(p)
                                             };
@@ -12628,7 +12928,7 @@ fn eval_single_tile(
                                                     dst.composite_pixel(
                                                         idx,
                                                         [luma, luma, luma],
-                                                        edge * clip_f,
+                                                        clip_f,
                                                         opacity * sm,
                                                         blend,
                                                     );

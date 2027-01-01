@@ -59,15 +59,55 @@ struct ResolveUniforms {
     zoom_y: f32,
     pan_x: f32,
     pan_y: f32,
-    _pad: [u32; 3],
+    bg_rgba8: u32,
+    _pad: [u32; 2],
 }
 
 const _: () = assert!(core::mem::size_of::<ResolveUniforms>() == 64);
 
+/// Maximum render/compute passes accumulated in a single `wgpu::CommandEncoder` before submitting
+/// an intermediate chunk on `queue` (well below `wgpu-hal` Metal's `MAX_COMMAND_BUFFERS = 4096`).
+const MAX_PASSES_PER_ENCODER_CHUNK: u32 = 128;
+
+/// Maximum `ResolveUniforms` slots in the pre-allocated dynamic-offset uniform ring per chunk.
+const RESOLVE_UBO_RING_SLOTS: usize = 256;
+
+struct ResolveUboBatch {
+    bytes: Vec<u8>,
+    count: usize,
+    stride: usize,
+}
+
+impl ResolveUboBatch {
+    fn new(stride: usize) -> Self {
+        Self {
+            bytes: vec![0u8; RESOLVE_UBO_RING_SLOTS * stride],
+            count: 0,
+            stride,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, ubo: &ResolveUniforms) -> u32 {
+        let off = self.count * self.stride;
+        let src = bytemuck::bytes_of(ubo);
+        self.bytes[off..off + src.len()].copy_from_slice(src);
+        self.count += 1;
+        off as u32
+    }
+
+    #[inline]
+    fn flush_to_queue(&mut self, queue: &wgpu::Queue, ring: &wgpu::Buffer) {
+        if self.count > 0 {
+            queue.write_buffer(ring, 0, &self.bytes[..self.count * self.stride]);
+            self.count = 0;
+        }
+    }
+}
+
 struct FormatPipelines {
     normal: wgpu::RenderPipeline,
     multiply: wgpu::RenderPipeline,
-    screen: wgpu::RenderPipeline,
 }
 
 struct GroupLayerGpu {
@@ -96,6 +136,10 @@ pub struct WgpuAnalyticalRenderer {
     adapter_backend: wgpu::Backend,
     shader_f16: bool,
     max_texture_dimension_2d: u32,
+    max_texture_array_layers: u32,
+    max_storage_buffer_binding_size: u64,
+    resolve_ubo_stride: usize,
+    resolve_ubo_ring: wgpu::Buffer,
     gpu_faulted: Arc<AtomicBool>,
     timestamp_query: bool,
     timestamp_inside_encoders: bool,
@@ -181,11 +225,11 @@ impl WgpuAnalyticalRenderer {
             wgpu::Limits::downlevel_defaults().using_resolution(avail_limits.clone());
         required_limits.max_storage_buffers_per_shader_stage =
             avail_limits.max_storage_buffers_per_shader_stage.min(8);
-        required_limits.max_storage_buffer_binding_size = avail_limits
-            .max_storage_buffer_binding_size
-            .min(256 * 1024 * 1024);
-        required_limits.max_buffer_size = avail_limits.max_buffer_size.min(256 * 1024 * 1024);
-        required_limits.max_texture_dimension_2d = avail_limits.max_texture_dimension_2d.min(8192);
+        required_limits.max_storage_buffer_binding_size =
+            avail_limits.max_storage_buffer_binding_size;
+        required_limits.max_buffer_size = avail_limits.max_buffer_size;
+        required_limits.max_texture_dimension_2d = avail_limits.max_texture_dimension_2d;
+        required_limits.max_texture_array_layers = avail_limits.max_texture_array_layers;
 
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
@@ -197,7 +241,18 @@ impl WgpuAnalyticalRenderer {
             .await
             .map_err(|e| PdfError::Gpu(format!("request_device failed: {e}")))?;
 
-        let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
+        let dev_limits = device.limits();
+        let max_texture_dimension_2d = dev_limits.max_texture_dimension_2d;
+        let max_texture_array_layers = dev_limits.max_texture_array_layers.max(1);
+        let max_storage_buffer_binding_size = dev_limits.max_storage_buffer_binding_size;
+        let resolve_ubo_stride =
+            (dev_limits.min_uniform_buffer_offset_alignment.max(256) as usize).max(64);
+        let resolve_ubo_ring = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pedefeitor_v2_resolve_ubo_ring"),
+            size: (RESOLVE_UBO_RING_SLOTS * resolve_ubo_stride) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let gpu_faulted = Arc::new(AtomicBool::new(false));
         {
             let fault_err = Arc::clone(&gpu_faulted);
@@ -444,7 +499,19 @@ impl WgpuAnalyticalRenderer {
         let resolve_in_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("pedefeitor_v2_resolve_in_bgl"),
             entries: &[
-                uniform_entry(0, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: core::num::NonZeroU64::new(core::mem::size_of::<
+                            ResolveUniforms,
+                        >()
+                            as u64),
+                    },
+                    count: None,
+                },
                 uniform_entry(1, wgpu::ShaderStages::COMPUTE),
                 ro_storage(2, wgpu::ShaderStages::COMPUTE),
                 tex_2d_unfilt(3, wgpu::ShaderStages::COMPUTE),
@@ -652,6 +719,10 @@ impl WgpuAnalyticalRenderer {
             adapter_backend: info.backend,
             shader_f16,
             max_texture_dimension_2d,
+            max_texture_array_layers,
+            max_storage_buffer_binding_size,
+            resolve_ubo_stride,
+            resolve_ubo_ring,
             gpu_faulted,
             timestamp_query,
             timestamp_inside_encoders,
@@ -772,66 +843,74 @@ impl WgpuAnalyticalRenderer {
         self.queue
             .write_buffer(&aux_hdr_buf, 0, bytemuck::bytes_of(&aux_hdr));
 
-        let inst_buf = self.upload_slab_or_dummy(prep.instances_slab(), "instances");
-        let xform_buf = self.upload_slab_or_dummy(&page.transforms, "transforms");
+        let xform_buf = self.upload_slab_or_dummy(prep.transforms_slab(), "transforms");
         let hdr_buf = self.upload_slab_or_dummy(&atlas.headers, "slug_headers");
         let curve_buf = self.upload_slab_or_dummy(&atlas.curves_f16, "slug_curves");
         let paint_buf = self.upload_slab_or_dummy(prep.paints_slab(), "paints");
         let lut_buf = self.upload_slab_or_dummy(&page.shading_colors, "shading_lut");
         let aux_buf = self.upload_slab_or_dummy(&prep.aux_u32, "aux_u32");
 
-        let scene_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pedefeitor_v2_scene_bg"),
-            layout: &self.scene_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: vp_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: inst_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: xform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: hdr_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: bands_indices_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 5,
-                    resource: curve_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 6,
-                    resource: paint_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 7,
-                    resource: lut_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 8,
-                    resource: aux_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 9,
-                    resource: aux_hdr_buf.as_entire_binding(),
-                },
-            ],
-        });
+        // Chunk `instances` into `<= max_storage_buffer_binding_size` slices so strict 128 MiB
+        // WebGPU adapters can render >4M-instance CAD pages without failing validation!
+        let insts = prep.instances();
+        let inst_stride = core::mem::size_of::<PrimitiveInstance>().max(1);
+        let max_insts_per_chunk =
+            ((self.max_storage_buffer_binding_size as usize) / inst_stride).max(1);
+        let mut scene_chunks: Vec<(usize, usize, wgpu::BindGroup)> = Vec::new();
+        let total_insts = insts.len();
+        if total_insts == 0 {
+            let inst_buf = self.dummy_storage_buf.clone();
+            let bg = self.make_scene_bg(
+                &vp_buf,
+                &inst_buf,
+                &xform_buf,
+                &hdr_buf,
+                &bands_indices_buf,
+                &curve_buf,
+                &paint_buf,
+                &lut_buf,
+                &aux_buf,
+                &aux_hdr_buf,
+            );
+            scene_chunks.push((0, 0, bg));
+        } else {
+            let mut off = 0usize;
+            while off < total_insts {
+                let end = (off + max_insts_per_chunk).min(total_insts);
+                let inst_buf = self.upload_pod_slice_or_dummy(&insts[off..end], "instances");
+                let bg = self.make_scene_bg(
+                    &vp_buf,
+                    &inst_buf,
+                    &xform_buf,
+                    &hdr_buf,
+                    &bands_indices_buf,
+                    &curve_buf,
+                    &paint_buf,
+                    &lut_buf,
+                    &aux_buf,
+                    &aux_hdr_buf,
+                );
+                scene_chunks.push((off, end, bg));
+                off = end;
+            }
+        }
+        let scene_chunk_for = |idx: usize| -> (usize, usize, &wgpu::BindGroup) {
+            let ci = idx / max_insts_per_chunk;
+            let (s, e, ref bg) = scene_chunks[ci.min(scene_chunks.len() - 1)];
+            (s, e, bg)
+        };
 
-        // Upload page images + periodic tiling tiles (preserving Rgba16Straight as Rgba16Float!)
+        // Upload page images + periodic tiling tiles (preserving Rgba16Straight as Rgba16Float!),
+        // deduplicating repeated images by `(content_hash, width, height, fmt_tag)` so scenes with
+        // thousands of repeated Form bitmaps allocate only 1 GPU texture per unique image.
         let mut img_rgba_views: Vec<Option<wgpu::TextureView>> =
             Vec::with_capacity(prep.total_image_count());
         let mut img_1bpp_views: Vec<Option<wgpu::TextureView>> =
             Vec::with_capacity(prep.total_image_count());
+        let mut dedup_rgba: std::collections::HashMap<(u64, u32, u32, u8), wgpu::TextureView> =
+            std::collections::HashMap::new();
+        let mut dedup_1bpp: std::collections::HashMap<(u64, u32, u32, u8), wgpu::TextureView> =
+            std::collections::HashMap::new();
         for img in prep.all_images() {
             match img {
                 TransducedImage::Rgba8 {
@@ -840,7 +919,13 @@ impl WgpuAnalyticalRenderer {
                     data,
                     ..
                 } => {
-                    let view = self.upload_rgba8_texture(*width, *height, data.as_slice());
+                    let key = (img.content_hash(), *width, *height, 0u8);
+                    let view = dedup_rgba
+                        .entry(key)
+                        .or_insert_with(|| {
+                            self.upload_rgba8_texture(*width, *height, data.as_slice())
+                        })
+                        .clone();
                     img_rgba_views.push(Some(view));
                     img_1bpp_views.push(None);
                 }
@@ -850,14 +935,20 @@ impl WgpuAnalyticalRenderer {
                     data,
                     ..
                 } => {
-                    // Convert straight u16 [0..65535] -> Rgba16Float [0.0..1.0] (preserves straight RGB!)
-                    let sl = data.as_slice();
-                    let mut f16_data = Vec::with_capacity(sl.len());
-                    const INV65535: f32 = 1.0 / 65535.0;
-                    for &v in sl {
-                        f16_data.push(f16::from_f32(v as f32 * INV65535).to_bits());
-                    }
-                    let view = self.upload_rgba16f_texture(*width, *height, &f16_data);
+                    let key = (img.content_hash(), *width, *height, 1u8);
+                    let view = dedup_rgba
+                        .entry(key)
+                        .or_insert_with(|| {
+                            // Convert straight u16 [0..65535] -> Rgba16Float [0.0..1.0] (preserves straight RGB!)
+                            let sl = data.as_slice();
+                            let mut f16_data = Vec::with_capacity(sl.len());
+                            const INV65535: f32 = 1.0 / 65535.0;
+                            for &v in sl {
+                                f16_data.push(f16::from_f32(v as f32 * INV65535).to_bits());
+                            }
+                            self.upload_rgba16f_texture(*width, *height, &f16_data)
+                        })
+                        .clone();
                     img_rgba_views.push(Some(view));
                     img_1bpp_views.push(None);
                 }
@@ -867,8 +958,13 @@ impl WgpuAnalyticalRenderer {
                     data,
                     ..
                 } => {
-                    let view =
-                        self.upload_1bpp_texture(*row_stride_bytes, *height, data.as_slice());
+                    let key = (img.content_hash(), *row_stride_bytes, *height, 2u8);
+                    let view = dedup_1bpp
+                        .entry(key)
+                        .or_insert_with(|| {
+                            self.upload_1bpp_texture(*row_stride_bytes, *height, data.as_slice())
+                        })
+                        .clone();
                     img_1bpp_views.push(Some(view));
                     img_rgba_views.push(None);
                 }
@@ -888,15 +984,23 @@ impl WgpuAnalyticalRenderer {
             .as_ref()
             .unwrap_or(&self.dummy_smask_array_view);
 
-        // Clear root texture to `vp.bg_rgba8`
+        // Clear root texture: transparent `(0,0,0,0)` for ISO 32000-1 §11.4.2 Page Group
+        // when non-Normal blends require transparent backdrop resolution, else `vp.bg_rgba8`.
         let root_view = root_tex.create_view(&Default::default());
         let bg = vp.bg_rgba8.to_le_bytes();
-        let bg_opaque = bg[3] == 255;
+        let bg_white = vp.bg_rgba8 == 0xFFFF_FFFF;
+        let needs_transparent_pg =
+            prep.reqs.has_non_normal_blend && !(prep.reqs.can_use_rop_fast_path() && bg_white);
         let clear_bg = wgpu::Color {
             r: bg[0] as f64 / 255.0,
             g: bg[1] as f64 / 255.0,
             b: bg[2] as f64 / 255.0,
             a: bg[3] as f64 / 255.0,
+        };
+        let initial_clear = if needs_transparent_pg && !insts.is_empty() {
+            wgpu::Color::TRANSPARENT
+        } else {
+            clear_bg
         };
         {
             let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -906,7 +1010,7 @@ impl WgpuAnalyticalRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_bg),
+                        load: wgpu::LoadOp::Clear(initial_clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -915,16 +1019,56 @@ impl WgpuAnalyticalRenderer {
             });
         }
 
-        let insts = prep.instances();
         if insts.is_empty() {
             return stats;
         }
+
+        let mut ubo_batch = ResolveUboBatch::new(self.resolve_ubo_stride);
+        let mut passes_in_encoder: u32 = 1;
+        let mut chunks_submitted: u32 = 0;
+        let root_out_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pedefeitor_v2_resolve_root_out_bg"),
+            layout: &self.resolve_root_out_bgl,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&root_view),
+            }],
+        });
+        let mut group_out_bgs: Vec<wgpu::BindGroup> = Vec::new();
+
+        // Periodically submit the active `CommandEncoder` (every <=128 passes or 256 resolves)
+        // so `wgpu-hal` Metal never hits `MAX_COMMAND_BUFFERS = 4096` and memory stays O(1)!
+        let maybe_flush_chunk = |encoder: &mut wgpu::CommandEncoder,
+                                 ubo_batch: &mut ResolveUboBatch,
+                                 passes: &mut u32,
+                                 submitted: &mut u32| {
+            *passes += 1;
+            if *passes >= MAX_PASSES_PER_ENCODER_CHUNK
+                || ubo_batch.count + 2 >= RESOLVE_UBO_RING_SLOTS
+            {
+                ubo_batch.flush_to_queue(&self.queue, &self.resolve_ubo_ring);
+                let fresh = self
+                    .device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("pedefeitor_v2_chunk_encoder"),
+                    });
+                let done = std::mem::replace(encoder, fresh).finish();
+                self.queue.submit([done]);
+                *passes = 0;
+                *submitted += 1;
+                #[cfg(not(target_arch = "wasm32"))]
+                if (*submitted).is_multiple_of(4) {
+                    let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+                }
+            }
+        };
 
         #[derive(Copy, Clone)]
         struct GroupState {
             slot: usize, // 1-based index into `group_layers`
             isolated: bool,
             knockout: bool,
+            entry_clip_depth: usize,
         }
 
         let mut clip_textures: Vec<(wgpu::Texture, wgpu::TextureView)> = Vec::new();
@@ -959,8 +1103,11 @@ impl WgpuAnalyticalRenderer {
             match kind {
                 PrimKind::ClipPush => {
                     stats.draw_break_reasons.clip_mask_push += 1;
+                    let base_clip_depth = group_stack.last().map_or(0, |g| g.entry_clip_depth);
+                    let (chunk_base, _, scene_bg) = scene_chunk_for(i);
+                    let local_i = (i - chunk_base) as u32;
                     let is_intersect = (inst.flags() & prim_flags::CLIP_INTERSECT) != 0;
-                    if is_intersect && clip_depth > 0 {
+                    if is_intersect && clip_depth > base_clip_depth {
                         let top = clip_depth - 1;
                         let (_, scratch_view) =
                             clip_scratch.get_or_insert_with(|| self.create_clip_r8_texture(w, h));
@@ -987,9 +1134,9 @@ impl WgpuAnalyticalRenderer {
                                 ..Default::default()
                             });
                             pass.set_pipeline(&self.clip_pipeline);
-                            pass.set_bind_group(0, &scene_bg, &[]);
+                            pass.set_bind_group(0, scene_bg, &[]);
                             pass.set_bind_group(1, &dyn_bg, &[]);
-                            pass.draw(0..4, (i as u32)..((i + 1) as u32));
+                            pass.draw(0..4, local_i..(local_i + 1));
                         }
                         if let Some(ref mut sc) = clip_scratch {
                             std::mem::swap(&mut clip_textures[top], sc);
@@ -998,7 +1145,8 @@ impl WgpuAnalyticalRenderer {
                         if clip_depth >= clip_textures.len() {
                             clip_textures.push(self.create_clip_r8_texture(w, h));
                         }
-                        let parent_clip_view: &wgpu::TextureView = if clip_depth == 0 {
+                        let parent_clip_view: &wgpu::TextureView = if clip_depth <= base_clip_depth
+                        {
                             &self.white_clip_view
                         } else {
                             &clip_textures[clip_depth - 1].1
@@ -1026,13 +1174,19 @@ impl WgpuAnalyticalRenderer {
                                 ..Default::default()
                             });
                             pass.set_pipeline(&self.clip_pipeline);
-                            pass.set_bind_group(0, &scene_bg, &[]);
+                            pass.set_bind_group(0, scene_bg, &[]);
                             pass.set_bind_group(1, &dyn_bg, &[]);
-                            pass.draw(0..4, (i as u32)..((i + 1) as u32));
+                            pass.draw(0..4, local_i..(local_i + 1));
                         }
                         clip_depth += 1;
                     }
                     stats.clip_mask_passes += 1;
+                    maybe_flush_chunk(
+                        encoder,
+                        &mut ubo_batch,
+                        &mut passes_in_encoder,
+                        &mut chunks_submitted,
+                    );
                     i += 1;
                 }
                 PrimKind::ClipPop => {
@@ -1044,57 +1198,61 @@ impl WgpuAnalyticalRenderer {
                     stats.offscreen_group_spills += 1;
                     let slot = group_stack.len() + 1;
                     while group_layers.len() < slot {
-                        group_layers.push(self.create_group_layer(w, h));
+                        let gl = self.create_group_layer(w, h);
+                        let out_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("pedefeitor_v2_resolve_group_out_bg"),
+                            layout: &self.resolve_group_out_bgl,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&gl.col_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&gl.fg_view),
+                                },
+                            ],
+                        });
+                        group_layers.push(gl);
+                        group_out_bgs.push(out_bg);
                     }
                     let gidx = slot - 1;
                     let isolated = (inst.flags() & prim_flags::ISOLATED_GROUP) != 0;
                     let knockout = (inst.flags() & prim_flags::KNOCKOUT_GROUP) != 0;
 
-                    // Clear `fg` to (0,0), and clear `col` & `init` when isolated
+                    // Always clear `fg`, `col`, and `init` to transparent black so pooled
+                    // group textures never leak stale pixels outside `copy_box`!
                     {
                         let g = &group_layers[gidx];
-                        let clear_atts: Vec<Option<wgpu::RenderPassColorAttachment<'_>>> =
-                            if isolated {
-                                vec![
-                                    Some(wgpu::RenderPassColorAttachment {
-                                        view: &g.fg_view,
-                                        depth_slice: None,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                    }),
-                                    Some(wgpu::RenderPassColorAttachment {
-                                        view: &g.col_view,
-                                        depth_slice: None,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                    }),
-                                    Some(wgpu::RenderPassColorAttachment {
-                                        view: &g.init_view,
-                                        depth_slice: None,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                    }),
-                                ]
-                            } else {
-                                vec![Some(wgpu::RenderPassColorAttachment {
-                                    view: &g.fg_view,
-                                    depth_slice: None,
-                                    resolve_target: None,
-                                    ops: wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                        store: wgpu::StoreOp::Store,
-                                    },
-                                })]
-                            };
+                        let clear_atts = [
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: &g.fg_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: &g.col_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                            Some(wgpu::RenderPassColorAttachment {
+                                view: &g.init_view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            }),
+                        ];
                         let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                             label: Some("pedefeitor_v2_clear_group"),
                             color_attachments: &clear_atts,
@@ -1104,8 +1262,6 @@ impl WgpuAnalyticalRenderer {
                     }
 
                     if !isolated {
-                        // ISO 32000-1 §11.4.6: non-isolated group inside knockout parent inherits
-                        // parent's initial backdrop `(C_0, α_0)`!
                         let src_view: &wgpu::TextureView = match group_stack.last() {
                             None => &root_view,
                             Some(parent) if parent.knockout => {
@@ -1168,7 +1324,14 @@ impl WgpuAnalyticalRenderer {
                         slot,
                         isolated,
                         knockout,
+                        entry_clip_depth: clip_depth,
                     });
+                    maybe_flush_chunk(
+                        encoder,
+                        &mut ubo_batch,
+                        &mut passes_in_encoder,
+                        &mut chunks_submitted,
+                    );
                     i += 1;
                 }
                 PrimKind::GroupPop => {
@@ -1177,12 +1340,14 @@ impl WgpuAnalyticalRenderer {
                         if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
                             let cidx = child.slot - 1;
                             let parent_opt = group_stack.last().copied();
+                            let parent_base_clip = parent_opt.map_or(0, |p| p.entry_clip_depth);
                             let opacity = f16::from_bits(inst.aux_f16[1]).to_f32().clamp(0.0, 1.0);
                             let smask_p1 = inst.smask_idx_plus1() as u32;
-                            let clip_view: &wgpu::TextureView = if clip_depth == 0 {
-                                &self.white_clip_view
-                            } else {
+                            let has_active_clip = clip_depth > parent_base_clip;
+                            let clip_view: &wgpu::TextureView = if has_active_clip {
                                 &clip_textures[clip_depth - 1].1
+                            } else {
+                                &self.white_clip_view
                             };
 
                             let mut rp_flags = 0u32;
@@ -1192,7 +1357,7 @@ impl WgpuAnalyticalRenderer {
                             if parent_opt.is_some_and(|p| p.knockout) {
                                 rp_flags |= 1 << 1;
                             }
-                            if clip_depth > 0 {
+                            if has_active_clip {
                                 rp_flags |= 1 << 2;
                             }
                             if smask_p1 > 0 {
@@ -1210,8 +1375,10 @@ impl WgpuAnalyticalRenderer {
                                 zoom_y: vp.zoom_pan[1],
                                 pan_x: vp.zoom_pan[2],
                                 pan_y: vp.zoom_pan[3],
-                                _pad: [0; 3],
+                                bg_rgba8: vp.bg_rgba8,
+                                _pad: [0; 2],
                             };
+                            let dyn_off = ubo_batch.push(&ubo);
 
                             if let Some(p) = parent_opt {
                                 let pidx = p.slot - 1;
@@ -1227,7 +1394,8 @@ impl WgpuAnalyticalRenderer {
                                 copy_subrect(encoder, &group_layers[pidx].fg_tex, df_tex, bbox);
                                 self.dispatch_resolve_group(
                                     encoder,
-                                    &ubo,
+                                    bbox,
+                                    dyn_off,
                                     &aux_hdr_buf,
                                     &aux_buf,
                                     dc_view,
@@ -1238,8 +1406,7 @@ impl WgpuAnalyticalRenderer {
                                     &group_layers[cidx].init_view,
                                     clip_view,
                                     smask_view,
-                                    &group_layers[pidx].col_view,
-                                    &group_layers[pidx].fg_view,
+                                    &group_out_bgs[pidx],
                                 );
                             } else {
                                 let (dr_tex, dr_view) =
@@ -1255,7 +1422,8 @@ impl WgpuAnalyticalRenderer {
                                 copy_subrect(encoder, root_tex, dr_tex, bbox);
                                 self.dispatch_resolve_root(
                                     encoder,
-                                    &ubo,
+                                    bbox,
+                                    dyn_off,
                                     &aux_hdr_buf,
                                     &aux_buf,
                                     dr_view,
@@ -1266,10 +1434,16 @@ impl WgpuAnalyticalRenderer {
                                     &group_layers[cidx].init_view,
                                     clip_view,
                                     smask_view,
-                                    &root_view,
+                                    &root_out_bg,
                                 );
                             }
                             stats.compute_resolve_dispatches += 1;
+                            maybe_flush_chunk(
+                                encoder,
+                                &mut ubo_batch,
+                                &mut passes_in_encoder,
+                                &mut chunks_submitted,
+                            );
                         }
                     }
                     i += 1;
@@ -1277,24 +1451,29 @@ impl WgpuAnalyticalRenderer {
                 _ => {
                     let cur_grp = group_stack.last().copied();
                     let blend = inst.blend_mode();
-                    let active_clip_view: &wgpu::TextureView = if clip_depth == 0 {
+                    let base_clip_depth = cur_grp.map_or(0, |g| g.entry_clip_depth);
+                    let active_clip_view: &wgpu::TextureView = if clip_depth <= base_clip_depth {
                         &self.white_clip_view
                     } else {
                         &clip_textures[clip_depth - 1].1
                     };
 
+                    // ISO 32000-1 §11.4.2: ONLY `Normal` (always) and `Multiply` over opaque
+                    // white (`!needs_transparent_pg && bg_white`) are exact on fixed-function ROP!
                     let can_hw_root = cur_grp.is_none()
                         && (blend == PdfBlendMode::Normal
-                            || blend == PdfBlendMode::Screen
-                            || (blend == PdfBlendMode::Multiply && bg_opaque));
+                            || (!needs_transparent_pg
+                                && blend == PdfBlendMode::Multiply
+                                && bg_white));
                     let can_hw_group =
                         cur_grp.is_some_and(|g| !g.knockout) && blend == PdfBlendMode::Normal;
 
                     if can_hw_root || can_hw_group {
+                        let (chunk_base, chunk_end, scene_bg) = scene_chunk_for(i);
                         let run_start = i;
                         let mut active_img: Option<usize> = None;
                         let mut run_end = i;
-                        while run_end < insts.len() {
+                        while run_end < chunk_end {
                             let cur = insts[run_end];
                             let Some(ck) = cur.kind() else {
                                 break;
@@ -1339,6 +1518,8 @@ impl WgpuAnalyticalRenderer {
                         };
                         let dyn_bg =
                             self.make_dynamic_bg(active_clip_view, rgba_view, bpp_view, smask_view);
+                        let draw_start = (run_start - chunk_base) as u32;
+                        let draw_end = (run_end - chunk_base) as u32;
 
                         if let Some(g) = cur_grp {
                             let gidx = g.slot - 1;
@@ -1368,14 +1549,13 @@ impl WgpuAnalyticalRenderer {
                                 ..Default::default()
                             });
                             pass.set_pipeline(&self.group_mrt_pipeline);
-                            pass.set_bind_group(0, &scene_bg, &[]);
+                            pass.set_bind_group(0, scene_bg, &[]);
                             pass.set_bind_group(1, &dyn_bg, &[]);
-                            pass.draw(0..4, (run_start as u32)..(run_end as u32));
+                            pass.draw(0..4, draw_start..draw_end);
                         } else {
                             let fp = pipelines_for(root_format);
                             let pipe = match blend {
                                 PdfBlendMode::Multiply => &fp.multiply,
-                                PdfBlendMode::Screen => &fp.screen,
                                 _ => &fp.normal,
                             };
                             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1393,17 +1573,25 @@ impl WgpuAnalyticalRenderer {
                                 ..Default::default()
                             });
                             pass.set_pipeline(pipe);
-                            pass.set_bind_group(0, &scene_bg, &[]);
+                            pass.set_bind_group(0, scene_bg, &[]);
                             pass.set_bind_group(1, &dyn_bg, &[]);
-                            pass.draw(0..4, (run_start as u32)..(run_end as u32));
+                            pass.draw(0..4, draw_start..draw_end);
                         }
                         stats.hw_instanced_draws += 1;
                         stats.rop_fast_path_instances += (run_end - run_start) as u32;
+                        maybe_flush_chunk(
+                            encoder,
+                            &mut ubo_batch,
+                            &mut passes_in_encoder,
+                            &mut chunks_submitted,
+                        );
                         i = run_end;
                     } else {
                         // Exact 2-MRT split element raster + scissored ISO 32000-1 compute resolve!
                         let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w, h);
                         if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                            let (chunk_base, _, scene_bg) = scene_chunk_for(i);
+                            let local_i = (i - chunk_base) as u32;
                             let (_, sc_view) = resolve_src_col.get_or_insert_with(|| {
                                 self.create_rgba16f_layer(w, h, "pedefeitor_v2_src_col")
                             });
@@ -1468,9 +1656,9 @@ impl WgpuAnalyticalRenderer {
                                     bbox[3] - bbox[1],
                                 );
                                 pass.set_pipeline(&self.elem_split_pipeline);
-                                pass.set_bind_group(0, &scene_bg, &[]);
+                                pass.set_bind_group(0, scene_bg, &[]);
                                 pass.set_bind_group(1, &dyn_bg, &[]);
-                                pass.draw(0..4, (i as u32)..((i + 1) as u32));
+                                pass.draw(0..4, local_i..(local_i + 1));
                             }
 
                             if let Some(g) = cur_grp {
@@ -1496,11 +1684,14 @@ impl WgpuAnalyticalRenderer {
                                     zoom_y: vp.zoom_pan[1],
                                     pan_x: vp.zoom_pan[2],
                                     pan_y: vp.zoom_pan[3],
-                                    _pad: [0; 3],
+                                    bg_rgba8: vp.bg_rgba8,
+                                    _pad: [0; 2],
                                 };
+                                let dyn_off = ubo_batch.push(&ubo);
                                 self.dispatch_resolve_group(
                                     encoder,
-                                    &ubo,
+                                    bbox,
+                                    dyn_off,
                                     &aux_hdr_buf,
                                     &aux_buf,
                                     dc_view,
@@ -1511,8 +1702,7 @@ impl WgpuAnalyticalRenderer {
                                     &self.dummy_rgba16f_view,
                                     &self.white_clip_view,
                                     smask_view,
-                                    &group_layers[gidx].col_view,
-                                    &group_layers[gidx].fg_view,
+                                    &group_out_bgs[gidx],
                                 );
                             } else {
                                 let (dr_tex, dr_view) =
@@ -1537,11 +1727,14 @@ impl WgpuAnalyticalRenderer {
                                     zoom_y: vp.zoom_pan[1],
                                     pan_x: vp.zoom_pan[2],
                                     pan_y: vp.zoom_pan[3],
-                                    _pad: [0; 3],
+                                    bg_rgba8: vp.bg_rgba8,
+                                    _pad: [0; 2],
                                 };
+                                let dyn_off = ubo_batch.push(&ubo);
                                 self.dispatch_resolve_root(
                                     encoder,
-                                    &ubo,
+                                    bbox,
+                                    dyn_off,
                                     &aux_hdr_buf,
                                     &aux_buf,
                                     dr_view,
@@ -1552,13 +1745,19 @@ impl WgpuAnalyticalRenderer {
                                     &self.dummy_rgba16f_view,
                                     &self.white_clip_view,
                                     smask_view,
-                                    &root_view,
+                                    &root_out_bg,
                                 );
                             }
                             stats.hw_instanced_draws += 1;
                             stats.compute_resolve_dispatches += 1;
                             stats.programmable_blend_instances += 1;
                             stats.draw_break_reasons.blend_change += 1;
+                            maybe_flush_chunk(
+                                encoder,
+                                &mut ubo_batch,
+                                &mut passes_in_encoder,
+                                &mut chunks_submitted,
+                            );
                         }
                         i += 1;
                     }
@@ -1566,13 +1765,120 @@ impl WgpuAnalyticalRenderer {
             }
         }
 
+        // ISO 32000-1 §11.4.2: Resolve the transparent Page Group onto the paper backdrop!
+        if needs_transparent_pg && vp.bg_rgba8 != 0 {
+            let full_bbox = [0, 0, w, h];
+            let (dr_tex, dr_view) = resolve_dst_root_copy.get_or_insert_with(|| {
+                let t = self.create_rgba_layer_texture(w, h, "pedefeitor_v2_resolve_dst_root");
+                let v = t.create_view(&Default::default());
+                (t, v)
+            });
+            copy_subrect(encoder, root_tex, dr_tex, full_bbox);
+            let ubo = ResolveUniforms {
+                bbox_px: full_bbox,
+                op_mode: 4,
+                blend_mode: 0,
+                flags: 0,
+                smask_p1: 0,
+                opacity: 1.0,
+                zoom_x: vp.zoom_pan[0],
+                zoom_y: vp.zoom_pan[1],
+                pan_x: vp.zoom_pan[2],
+                pan_y: vp.zoom_pan[3],
+                bg_rgba8: vp.bg_rgba8,
+                _pad: [0; 2],
+            };
+            let dyn_off = ubo_batch.push(&ubo);
+            self.dispatch_resolve_root(
+                encoder,
+                full_bbox,
+                dyn_off,
+                &aux_hdr_buf,
+                &aux_buf,
+                dr_view,
+                &self.dummy_rgba16f_view,
+                &self.dummy_rgba16f_view,
+                &self.dummy_rgba16f_view,
+                &self.dummy_rgba16f_view,
+                &self.dummy_rgba16f_view,
+                &self.white_clip_view,
+                smask_view,
+                &root_out_bg,
+            );
+            stats.compute_resolve_dispatches += 1;
+        }
+
+        // Upload all pending dynamic-offset ResolveUniforms for the final encoder chunk!
+        ubo_batch.flush_to_queue(&self.queue, &self.resolve_ubo_ring);
+
         stats
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_scene_bg(
+        &self,
+        vp_buf: &wgpu::Buffer,
+        inst_buf: &wgpu::Buffer,
+        xform_buf: &wgpu::Buffer,
+        hdr_buf: &wgpu::Buffer,
+        bands_indices_buf: &wgpu::Buffer,
+        curve_buf: &wgpu::Buffer,
+        paint_buf: &wgpu::Buffer,
+        lut_buf: &wgpu::Buffer,
+        aux_buf: &wgpu::Buffer,
+        aux_hdr_buf: &wgpu::Buffer,
+    ) -> wgpu::BindGroup {
+        self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pedefeitor_v2_scene_bg"),
+            layout: &self.scene_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: vp_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: inst_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: xform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: hdr_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: bands_indices_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: curve_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: paint_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: lut_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: aux_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: aux_hdr_buf.as_entire_binding(),
+                },
+            ],
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn make_resolve_in_bg(
         &self,
-        ubo: &ResolveUniforms,
         aux_hdr_buf: &wgpu::Buffer,
         aux_buf: &wgpu::Buffer,
         dst_col_in: &wgpu::TextureView,
@@ -1584,22 +1890,19 @@ impl WgpuAnalyticalRenderer {
         clip_view: &wgpu::TextureView,
         smask_view: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
-        let ubo_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pedefeitor_v2_resolve_ubo"),
-            size: core::mem::size_of::<ResolveUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue
-            .write_buffer(&ubo_buf, 0, bytemuck::bytes_of(ubo));
-
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pedefeitor_v2_resolve_in_bg"),
             layout: &self.resolve_in_bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: ubo_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.resolve_ubo_ring,
+                        offset: 0,
+                        size: core::num::NonZeroU64::new(
+                            core::mem::size_of::<ResolveUniforms>() as u64
+                        ),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -1649,7 +1952,8 @@ impl WgpuAnalyticalRenderer {
     fn dispatch_resolve_root(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        ubo: &ResolveUniforms,
+        bbox: [u32; 4],
+        ubo_dyn_offset: u32,
         aux_hdr_buf: &wgpu::Buffer,
         aux_buf: &wgpu::Buffer,
         dst_col_in: &wgpu::TextureView,
@@ -1660,10 +1964,9 @@ impl WgpuAnalyticalRenderer {
         src_init_in: &wgpu::TextureView,
         clip_view: &wgpu::TextureView,
         smask_view: &wgpu::TextureView,
-        root_out_view: &wgpu::TextureView,
+        out_bg: &wgpu::BindGroup,
     ) {
         let in_bg = self.make_resolve_in_bg(
-            ubo,
             aux_hdr_buf,
             aux_buf,
             dst_col_in,
@@ -1675,23 +1978,15 @@ impl WgpuAnalyticalRenderer {
             clip_view,
             smask_view,
         );
-        let out_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pedefeitor_v2_resolve_root_out_bg"),
-            layout: &self.resolve_root_out_bgl,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(root_out_view),
-            }],
-        });
-        let wg_x = (ubo.bbox_px[2] - ubo.bbox_px[0]).div_ceil(16).max(1);
-        let wg_y = (ubo.bbox_px[3] - ubo.bbox_px[1]).div_ceil(16).max(1);
+        let wg_x = (bbox[2] - bbox[0]).div_ceil(16).max(1);
+        let wg_y = (bbox[3] - bbox[1]).div_ceil(16).max(1);
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("pedefeitor_v2_scissored_resolve_root"),
             ..Default::default()
         });
         cpass.set_pipeline(&self.resolve_root_pipeline);
-        cpass.set_bind_group(0, &in_bg, &[]);
-        cpass.set_bind_group(1, &out_bg, &[]);
+        cpass.set_bind_group(0, &in_bg, &[ubo_dyn_offset]);
+        cpass.set_bind_group(1, out_bg, &[]);
         cpass.dispatch_workgroups(wg_x, wg_y, 1);
     }
 
@@ -1699,7 +1994,8 @@ impl WgpuAnalyticalRenderer {
     fn dispatch_resolve_group(
         &self,
         encoder: &mut wgpu::CommandEncoder,
-        ubo: &ResolveUniforms,
+        bbox: [u32; 4],
+        ubo_dyn_offset: u32,
         aux_hdr_buf: &wgpu::Buffer,
         aux_buf: &wgpu::Buffer,
         dst_col_in: &wgpu::TextureView,
@@ -1710,11 +2006,9 @@ impl WgpuAnalyticalRenderer {
         src_init_in: &wgpu::TextureView,
         clip_view: &wgpu::TextureView,
         smask_view: &wgpu::TextureView,
-        grp_col_out: &wgpu::TextureView,
-        grp_fg_out: &wgpu::TextureView,
+        out_bg: &wgpu::BindGroup,
     ) {
         let in_bg = self.make_resolve_in_bg(
-            ubo,
             aux_hdr_buf,
             aux_buf,
             dst_col_in,
@@ -1726,29 +2020,15 @@ impl WgpuAnalyticalRenderer {
             clip_view,
             smask_view,
         );
-        let out_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pedefeitor_v2_resolve_group_out_bg"),
-            layout: &self.resolve_group_out_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(grp_col_out),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(grp_fg_out),
-                },
-            ],
-        });
-        let wg_x = (ubo.bbox_px[2] - ubo.bbox_px[0]).div_ceil(16).max(1);
-        let wg_y = (ubo.bbox_px[3] - ubo.bbox_px[1]).div_ceil(16).max(1);
+        let wg_x = (bbox[2] - bbox[0]).div_ceil(16).max(1);
+        let wg_y = (bbox[3] - bbox[1]).div_ceil(16).max(1);
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("pedefeitor_v2_scissored_resolve_group"),
             ..Default::default()
         });
         cpass.set_pipeline(&self.resolve_group_pipeline);
-        cpass.set_bind_group(0, &in_bg, &[]);
-        cpass.set_bind_group(1, &out_bg, &[]);
+        cpass.set_bind_group(0, &in_bg, &[ubo_dyn_offset]);
+        cpass.set_bind_group(1, out_bg, &[]);
         cpass.dispatch_workgroups(wg_x, wg_y, 1);
     }
 
@@ -1760,18 +2040,23 @@ impl WgpuAnalyticalRenderer {
         surface_tex: &wgpu::Texture,
         surface_format: wgpu::TextureFormat,
     ) -> Result<RenderStats> {
+        if self.is_faulted() {
+            return Err(PdfError::Gpu("WebGPU device is faulted or lost".into()));
+        }
         let w = (page.viewport.viewport_size_px[0].round() as u32).max(1);
         let h = (page.viewport.viewport_size_px[1].round() as u32).max(1);
-        let prep = PreparedGpuScene::prepare(page, self.max_texture_dimension_2d);
-        let bg_opaque = page.viewport.bg_rgba8.to_le_bytes()[3] == 255;
+        let prep = PreparedGpuScene::prepare_with_limits(
+            page,
+            self.max_texture_dimension_2d,
+            self.max_texture_array_layers,
+        );
+        let bg_white = page.viewport.bg_rgba8 == 0xFFFF_FFFF;
+        let needs_transparent_pg =
+            prep.reqs.has_non_normal_blend && !(prep.reqs.can_use_rop_fast_path() && bg_white);
 
         let needs_compute_resolve = page.has_non_separable_blend
             || prep.reqs.effective_max_group_depth > 0
-            || prep.instances().iter().any(|inst| match inst.blend_mode() {
-                PdfBlendMode::Normal | PdfBlendMode::Screen => false,
-                PdfBlendMode::Multiply => !bg_opaque,
-                _ => true,
-            });
+            || needs_transparent_pg;
         let needs_rgba_backing = needs_compute_resolve
             || (surface_format != wgpu::TextureFormat::Rgba8Unorm
                 && surface_format != wgpu::TextureFormat::Bgra8Unorm);
@@ -1889,7 +2174,11 @@ impl WgpuAnalyticalRenderer {
                 )
                 .await;
         }
-        let prep = PreparedGpuScene::prepare(page, self.max_texture_dimension_2d);
+        let prep = PreparedGpuScene::prepare_with_limits(
+            page,
+            self.max_texture_dimension_2d,
+            self.max_texture_array_layers,
+        );
         self.render_single_viewport_into_slice_async(page, &prep, &page.viewport, atlas, dst_rgba)
             .await
     }
@@ -1907,7 +2196,11 @@ impl WgpuAnalyticalRenderer {
         if dst_rgba.len() < full_w * full_h * 4 {
             return Err(PdfError::LimitExceeded("wgpu_output_slice_too_small"));
         }
-        let prep = PreparedGpuScene::prepare(page, self.max_texture_dimension_2d);
+        let prep = PreparedGpuScene::prepare_with_limits(
+            page,
+            self.max_texture_dimension_2d,
+            self.max_texture_array_layers,
+        );
         let tiles = compute_viewport_tiles(
             &page.viewport,
             max_tile_dim.min(self.max_texture_dimension_2d),
@@ -1986,6 +2279,9 @@ impl WgpuAnalyticalRenderer {
         atlas: &SlugAtlasSnapshot,
         dst_rgba: &mut [u8],
     ) -> Result<RenderStats> {
+        if self.is_faulted() {
+            return Err(PdfError::Gpu("WebGPU device is faulted or lost".into()));
+        }
         let w = (vp.viewport_size_px[0].round() as u32).max(1);
         let h = (vp.viewport_size_px[1].round() as u32).max(1);
         let row_bytes = (w as usize) * 4;
@@ -1994,6 +2290,7 @@ impl WgpuAnalyticalRenderer {
             return Err(PdfError::LimitExceeded("wgpu_output_slice_too_small"));
         }
 
+        let val_scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let root_tex = self.create_rgba_layer_texture(w, h, "pedefeitor_v2_root_rgba");
         #[cfg(not(target_arch = "wasm32"))]
         let t_enc = std::time::Instant::now();
@@ -2039,7 +2336,7 @@ impl WgpuAnalyticalRenderer {
             h,
         );
         stats.gpu_slab_bytes_used = core::mem::size_of_val(prep.instances())
-            + page.transforms.len() * core::mem::size_of::<pedefeitor_core::TransformEntry>()
+            + core::mem::size_of_val(prep.transforms())
             + core::mem::size_of_val(prep.paints())
             + prep.aux_u32.len() * 4;
 
@@ -2083,6 +2380,15 @@ impl WgpuAnalyticalRenderer {
         #[cfg(not(target_arch = "wasm32"))]
         {
             stats.gpu_encode_submit_ns = t_enc.elapsed().as_nanos() as u64;
+        }
+
+        if let Some(err) = val_scope.pop().await {
+            return Err(PdfError::Gpu(format!(
+                "WebGPU render validation error: {err}"
+            )));
+        }
+        if self.is_faulted() {
+            return Err(PdfError::Gpu("WebGPU device faulted during render".into()));
         }
 
         let slice = readback_buf.slice(..);
@@ -2183,15 +2489,11 @@ impl WgpuAnalyticalRenderer {
         buf
     }
 
-    fn upload_slab_or_dummy<T: Pod>(
-        &self,
-        slab: &PageAlignedSlab<T>,
-        label: &'static str,
-    ) -> wgpu::Buffer {
-        if slab.is_empty() {
+    fn upload_pod_slice_or_dummy<T: Pod>(&self, slice: &[T], label: &'static str) -> wgpu::Buffer {
+        if slice.is_empty() {
             return self.dummy_storage_buf.clone();
         }
-        let bytes = bytemuck::cast_slice(slab.as_slice());
+        let bytes = bytemuck::cast_slice(slice);
         let padded_len = align_up(bytes.len().max(16), 16);
         let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(label),
@@ -2207,6 +2509,14 @@ impl WgpuAnalyticalRenderer {
             self.queue.write_buffer(&buf, 0, &tmp);
         }
         buf
+    }
+
+    fn upload_slab_or_dummy<T: Pod>(
+        &self,
+        slab: &PageAlignedSlab<T>,
+        label: &'static str,
+    ) -> wgpu::Buffer {
+        self.upload_pod_slice_or_dummy(slab.as_slice(), label)
     }
 
     fn create_clip_r8_texture(&self, w: u32, h: u32) -> (wgpu::Texture, wgpu::TextureView) {
@@ -2573,27 +2883,7 @@ fn build_format_pipelines(
             },
         },
     );
-    let screen = make(
-        "pedefeitor_v2_blend_screen",
-        wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::OneMinusDst,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::One,
-                dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                operation: wgpu::BlendOperation::Add,
-            },
-        },
-    );
-
-    FormatPipelines {
-        normal,
-        multiply,
-        screen,
-    }
+    FormatPipelines { normal, multiply }
 }
 
 fn create_1x1_texture(

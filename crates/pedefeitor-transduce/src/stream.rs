@@ -324,8 +324,10 @@ impl TransduceResources for NoTransduceResources {}
 
 /// Read-only, `Sync` snapshot of ISO 32000-1 §8.6.5.6 `/DefaultGray`, `/DefaultRGB`, and
 /// `/DefaultCMYK` color spaces for safe concurrent chunk transduction with zero interior mutability.
+#[cfg(not(target_arch = "wasm32"))]
 struct DefaultCsResources([Option<ColorSpace>; 3]);
 
+#[cfg(not(target_arch = "wasm32"))]
 impl DefaultCsResources {
     #[inline]
     fn has_any(&self) -> bool {
@@ -333,6 +335,7 @@ impl DefaultCsResources {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl TransduceResources for DefaultCsResources {
     fn resolve_default_device_cs(&self, slot: u8) -> Option<ColorSpace> {
         self.0.get(slot as usize).and_then(Clone::clone)
@@ -1537,6 +1540,9 @@ pub fn transduce_l1_stream(
                 state.ops_executed += 1;
                 if state.ops_executed > max_ops {
                     return Err(PdfError::LimitExceeded("max_ops_per_page"));
+                }
+                if (state.ops_executed & 1023) == 0 {
+                    page.check_scene_budget(0)?;
                 }
                 if op.as_slice() == b"BI" {
                     state.flush_ribbon_layer(page);

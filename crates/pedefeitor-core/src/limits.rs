@@ -27,6 +27,8 @@ pub struct RenderLimits {
     pub max_page_pixels: usize,
     /// Maximum flattened path segments per draw op (default: 4,000,000).
     pub max_path_segments: usize,
+    /// Maximum estimated host memory (bytes) for a single transduced page scene (default: 4 GiB on 64-bit).
+    pub max_page_scene_bytes: usize,
     /// Maximum page tree walk nodes to prevent cyclic `/Kids` or `/Parent` (default: 2,000,000).
     pub max_page_tree_nodes: usize,
     /// Maximum `/Prev` XRef chain hops.
@@ -39,6 +41,10 @@ impl Default for RenderLimits {
         let max_file_bytes = 16 * 1024 * 1024 * 1024usize;
         #[cfg(not(target_pointer_width = "64"))]
         let max_file_bytes = 512 * 1024 * 1024usize;
+        #[cfg(target_pointer_width = "64")]
+        let max_page_scene_bytes = 4 * 1024 * 1024 * 1024usize;
+        #[cfg(not(target_pointer_width = "64"))]
+        let max_page_scene_bytes = 256 * 1024 * 1024usize;
 
         Self {
             max_file_bytes,
@@ -53,6 +59,7 @@ impl Default for RenderLimits {
             max_ps_steps: 4_000_000,
             max_page_pixels: 64 * 1024 * 1024,
             max_path_segments: 4_000_000,
+            max_page_scene_bytes,
             max_page_tree_nodes: 2_000_000,
             max_xref_chain: 256,
         }
@@ -75,6 +82,7 @@ impl RenderLimits {
             max_ps_steps: 4_096,
             max_page_pixels: 4 * 1024 * 1024,
             max_path_segments: 65_536,
+            max_page_scene_bytes: 64 * 1024 * 1024,
             max_page_tree_nodes: 4_096,
             max_xref_chain: 32,
         }

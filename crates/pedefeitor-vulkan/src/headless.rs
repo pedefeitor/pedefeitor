@@ -11,14 +11,17 @@ use pedefeitor_transduce::{PreparedGpuScene, TransducedPage};
 
 use crate::context::{BlendPath, VulkanContext};
 use crate::memory::{AllocatedBuffer, HEADLESS_RING_SLOTS, REBAR_RING_FRAMES, VulkanMemory};
-use crate::pass::{FrameBdas, SlotTargets, VulkanRenderStats, record_page_render};
+use crate::pass::{
+    CMD_CHUNK_RING, ChunkedCmd, FrameBdas, SlotTargets, VulkanRenderStats, record_page_render,
+};
 use crate::pipelines::VulkanPipelines;
 
 /// One slot in the 4-slot headless rendering & readback ring.
 pub struct HeadlessSlot {
     pub ring_slot: u32,
     pub cmd_pool: vk::CommandPool,
-    pub cmd_buf: vk::CommandBuffer,
+    pub cmd_bufs: [vk::CommandBuffer; CMD_CHUNK_RING],
+    pub chunk_timelines: [u64; CMD_CHUNK_RING],
     pub timestamp_pool: Option<vk::QueryPool>,
     pub targets: Option<SlotTargets>,
     pub readback_buf: Option<AllocatedBuffer>,
@@ -40,7 +43,7 @@ pub struct PendingHeadlessJob {
 pub struct HeadlessRing {
     pub slots: [HeadlessSlot; HEADLESS_RING_SLOTS],
     next_seq: u64,
-    paints_scratch: Vec<[f32; 4]>,
+    paints_scratch: Vec<[u32; 4]>,
     aux_u32_scratch: Vec<u32>,
     ctx: Arc<VulkanContext>,
 }
@@ -57,9 +60,12 @@ impl HeadlessRing {
             let alloc_ci = vk::CommandBufferAllocateInfo::default()
                 .command_pool(cmd_pool)
                 .level(vk::CommandBufferLevel::PRIMARY)
-                .command_buffer_count(1);
-            let cmd_buf = unsafe { ctx.device.allocate_command_buffers(&alloc_ci) }
-                .map_err(|e| PdfError::Gpu(format!("allocate headless cmd buf {i}: {e}")))?[0];
+                .command_buffer_count(CMD_CHUNK_RING as u32);
+            let cbs = unsafe { ctx.device.allocate_command_buffers(&alloc_ci) }
+                .map_err(|e| PdfError::Gpu(format!("allocate headless cmd bufs {i}: {e}")))?;
+            let cmd_bufs: [vk::CommandBuffer; CMD_CHUNK_RING] = cbs
+                .try_into()
+                .map_err(|_| PdfError::Gpu("cmd_bufs array conversion failed".into()))?;
             let timestamp_pool = if ctx.caps.supports_timestamps {
                 let qp_ci = vk::QueryPoolCreateInfo::default()
                     .query_type(vk::QueryType::TIMESTAMP)
@@ -71,7 +77,8 @@ impl HeadlessRing {
             slots_vec.push(HeadlessSlot {
                 ring_slot: i as u32,
                 cmd_pool,
-                cmd_buf,
+                cmd_bufs,
+                chunk_timelines: [0; CMD_CHUNK_RING],
                 timestamp_pool,
                 targets: None,
                 readback_buf: None,
@@ -121,8 +128,38 @@ impl HeadlessRing {
         blend_path: BlendPath,
         extra_copy_dst: Option<(vk::Buffer, vk::Semaphore)>,
     ) -> Result<PendingHeadlessJob> {
-        let prep = PreparedGpuScene::prepare(page, self.ctx.caps.max_image_dimension_2d);
-        self.submit_prepared_with_viewport(
+        self.submit_page_inner(mem, pipes, page, atlas, blend_path, extra_copy_dst, false)
+    }
+
+    /// Submit one page for synchronous immediate readback, reusing ring slot 0 instead of
+    /// rotating through all 4 slots (avoids 4x target allocation overhead on 4k single-frame calls!).
+    #[allow(clippy::too_many_arguments)]
+    #[profiling::function]
+    pub fn submit_page_sync_slot0(
+        &mut self,
+        mem: &mut VulkanMemory,
+        pipes: &VulkanPipelines,
+        page: &TransducedPage,
+        atlas: &SlugAtlasSnapshot,
+        blend_path: BlendPath,
+    ) -> Result<PendingHeadlessJob> {
+        self.submit_page_inner(mem, pipes, page, atlas, blend_path, None, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_page_inner(
+        &mut self,
+        mem: &mut VulkanMemory,
+        pipes: &VulkanPipelines,
+        page: &TransducedPage,
+        atlas: &SlugAtlasSnapshot,
+        blend_path: BlendPath,
+        extra_copy_dst: Option<(vk::Buffer, vk::Semaphore)>,
+        force_slot0: bool,
+    ) -> Result<PendingHeadlessJob> {
+        let prep =
+            PreparedGpuScene::prepare_with_limits(page, self.ctx.caps.max_image_dimension_2d, 2048);
+        self.submit_prepared_with_viewport_inner(
             mem,
             pipes,
             page,
@@ -131,6 +168,7 @@ impl HeadlessRing {
             atlas,
             blend_path,
             extra_copy_dst,
+            force_slot0,
         )
     }
 
@@ -149,10 +187,60 @@ impl HeadlessRing {
         blend_path: BlendPath,
         extra_copy_dst: Option<(vk::Buffer, vk::Semaphore)>,
     ) -> Result<PendingHeadlessJob> {
+        self.submit_prepared_with_viewport_inner(
+            mem,
+            pipes,
+            page,
+            prep,
+            vp,
+            atlas,
+            blend_path,
+            extra_copy_dst,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[profiling::function]
+    pub fn submit_prepared_with_viewport_sync_slot0(
+        &mut self,
+        mem: &mut VulkanMemory,
+        pipes: &VulkanPipelines,
+        page: &TransducedPage,
+        prep: &PreparedGpuScene<'_>,
+        vp: &ViewportUniforms,
+        atlas: &SlugAtlasSnapshot,
+        blend_path: BlendPath,
+    ) -> Result<PendingHeadlessJob> {
+        self.submit_prepared_with_viewport_inner(
+            mem, pipes, page, prep, vp, atlas, blend_path, None, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_prepared_with_viewport_inner(
+        &mut self,
+        mem: &mut VulkanMemory,
+        pipes: &VulkanPipelines,
+        page: &TransducedPage,
+        prep: &PreparedGpuScene<'_>,
+        vp: &ViewportUniforms,
+        atlas: &SlugAtlasSnapshot,
+        blend_path: BlendPath,
+        extra_copy_dst: Option<(vk::Buffer, vk::Semaphore)>,
+        force_slot0: bool,
+    ) -> Result<PendingHeadlessJob> {
         let t_encode_start = std::time::Instant::now();
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        let ring_slot = (seq as usize) % HEADLESS_RING_SLOTS;
+        let needs_deep_slot0 = prep.reqs.effective_max_clip_depth
+            > crate::memory::CLIP_LEVELS_ASYNC as u16
+            || prep.reqs.effective_max_group_depth > mem.bindless.async_max_groups as u16;
+        let ring_slot = if force_slot0 || needs_deep_slot0 {
+            0
+        } else {
+            (seq as usize) % HEADLESS_RING_SLOTS
+        };
         let rebar_frame = (seq as usize) % REBAR_RING_FRAMES;
 
         // 1. Wait ONLY for this slot's previous work + ReBAR frame slice to finish!
@@ -161,12 +249,13 @@ impl HeadlessRing {
             self.ctx.wait_timeline(prev_slot_tv)?;
         }
         mem.acquire_frame_slab(rebar_frame)?;
+        mem.begin_page_bindless_epoch();
 
         let w = (vp.viewport_size_px[0].round() as u32).max(1);
         let h = (vp.viewport_size_px[1].round() as u32).max(1);
         let byte_len = (w as u64) * (h as u64) * 4;
 
-        // 2. Ensure slot targets, dynamic clip/group capacity, & HOST_CACHED readback buffer
+        // 2. Ensure slot targets (lazy root-only creation + on-demand auxiliary targets) & readback buffer
         let needs_resize = self.slots[ring_slot]
             .targets
             .as_ref()
@@ -175,15 +264,11 @@ impl HeadlessRing {
             if let Some(old) = self.slots[ring_slot].targets.take() {
                 old.destroy(&self.ctx.device, &mut mem.allocator);
             }
-            let created = SlotTargets::create(&self.ctx, mem, pipes, ring_slot as u32, w, h)?;
+            let created = SlotTargets::create(mem, ring_slot as u32, w, h)?;
             self.slots[ring_slot].targets = Some(created);
         }
         if let Some(t) = self.slots[ring_slot].targets.as_mut() {
-            t.ensure_capacity(
-                mem,
-                prep.reqs.effective_max_clip_depth as usize,
-                prep.reqs.effective_max_group_depth as usize,
-            )?;
+            t.ensure_for_scene(&self.ctx, mem, pipes, prep, vp, blend_path)?;
         }
 
         let needs_rb = self.slots[ring_slot]
@@ -205,12 +290,21 @@ impl HeadlessRing {
             self.slots[ring_slot].readback_buf = Some(rb);
         }
 
-        // 3. Sync append-only `BandCurveAtlasGpu` deltas + bindless images + soft-mask atlas layers
+        // 3. Sync append-only `BandCurveAtlasGpu` deltas + bindless images (with automatic
+        //    shelf-packed RGBA8 atlas fallback on descriptor-constrained adapters) + soft-mask atlas
         let mut wait_transfer_tv: u64 = 0;
         if let Some(tv) = mem.sync_atlas_deltas(atlas)? {
             wait_transfer_tv = wait_transfer_tv.max(tv);
         }
-        let (img_slots, mut desc_updates, img_tv) = mem.ensure_all_images(prep.all_images())?;
+        let all_imgs: Vec<_> = prep.all_images().collect();
+        let base_img_count = all_imgs.len().saturating_sub(prep.extra_images.len());
+        let reserved_smask_layers = if prep.smask_atlas.records.is_empty() {
+            0
+        } else {
+            prep.smask_atlas.layers
+        };
+        let (img_slots, img_uv_overrides, mut desc_updates, img_tv) =
+            mem.ensure_all_images_with_atlas(&all_imgs, base_img_count, reserved_smask_layers)?;
         if let Some(tv) = img_tv {
             wait_transfer_tv = wait_transfer_tv.max(tv);
         }
@@ -222,8 +316,7 @@ impl HeadlessRing {
 
         // 4. Write per-frame buffers straight into mapped ReBAR memory (overflowing giant CAD to GpuOnly!)
         let (instances_bda, tv1) = mem.upload_frame_slice(rebar_frame, prep.instances(), 16)?;
-        let (transforms_bda, tv2) =
-            mem.upload_frame_slice(rebar_frame, page.transforms.as_slice(), 16)?;
+        let (transforms_bda, tv2) = mem.upload_frame_slice(rebar_frame, prep.transforms(), 16)?;
         let (shading_lut_bda, tv3) =
             mem.upload_frame_slice(rebar_frame, page.shading_colors.as_slice(), 16)?;
         let (tex_map_bda, tv4) = mem.upload_frame_slice(rebar_frame, &img_slots, 16)?;
@@ -255,6 +348,7 @@ impl HeadlessRing {
         }
 
         // Pack 128-byte `SceneMeta` (`paints[0..7]`) + `PaintShadingRecord[]` (`paints[8..]`)
+        // as raw `[u32; 4]` (never `f32::from_bits`!) so 64-bit BDAs are immune to FTZ / sNaN.
         let headers_bda = mem.atlas_gpu.headers.bda;
         let indices_bda = mem.atlas_gpu.indices.bda;
         let curves_bda = mem.atlas_gpu.curves.bda;
@@ -268,58 +362,79 @@ impl HeadlessRing {
                 .reserve(needed_paints - self.paints_scratch.capacity());
         }
         // paints[0]: zoom_pan
-        self.paints_scratch.push(vp.zoom_pan);
+        self.paints_scratch.push([
+            vp.zoom_pan[0].to_bits(),
+            vp.zoom_pan[1].to_bits(),
+            vp.zoom_pan[2].to_bits(),
+            vp.zoom_pan[3].to_bits(),
+        ]);
         // paints[1]: bbox_inv_scale + (w, h)
         self.paints_scratch.push([
-            vp.bbox_inv_scale[0],
-            vp.bbox_inv_scale[1],
-            f32::from_bits(w),
-            f32::from_bits(h),
+            vp.bbox_inv_scale[0].to_bits(),
+            vp.bbox_inv_scale[1].to_bits(),
+            w,
+            h,
         ]);
         // paints[2]: headers_bda, indices_bda
         self.paints_scratch.push([
-            f32::from_bits(headers_bda as u32),
-            f32::from_bits((headers_bda >> 32) as u32),
-            f32::from_bits(indices_bda as u32),
-            f32::from_bits((indices_bda >> 32) as u32),
+            headers_bda as u32,
+            (headers_bda >> 32) as u32,
+            indices_bda as u32,
+            (indices_bda >> 32) as u32,
         ]);
         // paints[3]: shading_lut_bda, tex_map_bda
         self.paints_scratch.push([
-            f32::from_bits(shading_lut_bda as u32),
-            f32::from_bits((shading_lut_bda >> 32) as u32),
-            f32::from_bits(tex_map_bda as u32),
-            f32::from_bits((tex_map_bda >> 32) as u32),
+            shading_lut_bda as u32,
+            (shading_lut_bda >> 32) as u32,
+            tex_map_bda as u32,
+            (tex_map_bda >> 32) as u32,
         ]);
         // paints[4]: aux_u32_bda, f32_headers_u32_offset, f32_bands_u32_offset
         self.paints_scratch.push([
-            f32::from_bits(aux_u32_bda as u32),
-            f32::from_bits((aux_u32_bda >> 32) as u32),
-            f32::from_bits(ah.f32_headers_u32_offset),
-            f32::from_bits(ah.f32_bands_u32_offset),
+            aux_u32_bda as u32,
+            (aux_u32_bda >> 32) as u32,
+            ah.f32_headers_u32_offset,
+            ah.f32_bands_u32_offset,
         ]);
         // paints[5]: f32_indices, f32_curves, tiling_records, smask_records
         self.paints_scratch.push([
-            f32::from_bits(ah.f32_indices_u32_offset),
-            f32::from_bits(ah.f32_curves_u32_offset),
-            f32::from_bits(ah.tiling_records_u32_offset),
-            f32::from_bits(ah.smask_records_u32_offset),
+            ah.f32_indices_u32_offset,
+            ah.f32_curves_u32_offset,
+            ah.tiling_records_u32_offset,
+            ah.smask_records_u32_offset,
         ]);
-        // paints[6]: aux_flags + reserved
-        self.paints_scratch
-            .push([f32::from_bits(ah.flags), 0.0, 0.0, 0.0]);
+        // paints[6]: aux_flags, bg_rgba8, 0, 0
+        self.paints_scratch.push([ah.flags, vp.bg_rgba8, 0, 0]);
         // paints[7]: reserved
-        self.paints_scratch.push([0.0; 4]);
+        self.paints_scratch.push([0u32; 4]);
 
         for rec in prep.paints() {
+            self.paints_scratch.push(rec.header);
+            let p0 = if rec.header[0] == pedefeitor_core::paint_kind::IMAGE
+                && let Some(&uv) = img_uv_overrides.get(&rec.header[1])
+            {
+                uv
+            } else {
+                rec.params0
+            };
             self.paints_scratch.push([
-                f32::from_bits(rec.header[0]),
-                f32::from_bits(rec.header[1]),
-                f32::from_bits(rec.header[2]),
-                f32::from_bits(rec.header[3]),
+                p0[0].to_bits(),
+                p0[1].to_bits(),
+                p0[2].to_bits(),
+                p0[3].to_bits(),
             ]);
-            self.paints_scratch.push(rec.params0);
-            self.paints_scratch.push(rec.params1);
-            self.paints_scratch.push(rec.params2);
+            self.paints_scratch.push([
+                rec.params1[0].to_bits(),
+                rec.params1[1].to_bits(),
+                rec.params1[2].to_bits(),
+                rec.params1[3].to_bits(),
+            ]);
+            self.paints_scratch.push([
+                rec.params2[0].to_bits(),
+                rec.params2[1].to_bits(),
+                rec.params2[2].to_bits(),
+                rec.params2[3].to_bits(),
+            ]);
         }
         let (paints_bda, tv5) = mem.upload_frame_slice(rebar_frame, &self.paints_scratch, 16)?;
         if let Some(tv) = tv5 {
@@ -334,9 +449,10 @@ impl HeadlessRing {
             paints_bda,
         };
 
-        // 5. Record Dynamic Rendering pass + `vkCmdCopyImageToBuffer` into `HOST_CACHED` staging buffer
+        // 5. Record Dynamic Rendering pass(es) with automatic CB chunking + readback DMA
         let slot = &mut self.slots[ring_slot];
-        let cmd = slot.cmd_buf;
+        slot.chunk_timelines = [0; CMD_CHUNK_RING];
+        let initial_cmd = slot.cmd_bufs[0];
         let targets = slot.targets.as_ref().unwrap();
         let readback_buf = slot.readback_buf.as_ref().unwrap();
         let ts_pool = slot.timestamp_pool;
@@ -344,26 +460,38 @@ impl HeadlessRing {
         unsafe {
             self.ctx
                 .device
-                .reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty())
+                .reset_command_buffer(initial_cmd, vk::CommandBufferResetFlags::empty())
                 .map_err(|e| PdfError::Gpu(format!("reset headless cmd: {e}")))?;
             self.ctx
                 .device
                 .begin_command_buffer(
-                    cmd,
+                    initial_cmd,
                     &vk::CommandBufferBeginInfo::default()
                         .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )
                 .map_err(|e| PdfError::Gpu(format!("begin headless cmd: {e}")))?;
             if let Some(qp) = ts_pool {
-                self.ctx.device.cmd_reset_query_pool(cmd, qp, 0, 2);
+                self.ctx.device.cmd_reset_query_pool(initial_cmd, qp, 0, 2);
                 self.ctx.device.cmd_write_timestamp2(
-                    cmd,
+                    initial_cmd,
                     vk::PipelineStageFlags2::TOP_OF_PIPE,
                     qp,
                     0,
                 );
             }
         }
+
+        let mut chunked = ChunkedCmd {
+            ctx: &self.ctx,
+            pipes,
+            set0: mem.bindless.set0,
+            cmd_bufs: &slot.cmd_bufs,
+            chunk_timelines: &mut slot.chunk_timelines,
+            cur_ring_idx: 0,
+            pending_wait_tv: wait_transfer_tv,
+            wait_is_transfer: true,
+            passes_in_chunk: 0,
+        };
 
         let mut stats = record_page_render(
             &self.ctx,
@@ -374,13 +502,17 @@ impl HeadlessRing {
             vp,
             bdas,
             blend_path,
-            cmd,
+            &mut chunked,
             desc_updates,
-        );
+        )?;
+        let final_cmd = chunked.cmd();
+        let final_wait_tv = chunked.pending_wait_tv;
+        let final_wait_is_transfer = chunked.wait_is_transfer;
+
         if let Some(qp) = ts_pool {
             unsafe {
                 self.ctx.device.cmd_write_timestamp2(
-                    cmd,
+                    final_cmd,
                     vk::PipelineStageFlags2::BOTTOM_OF_PIPE,
                     qp,
                     1,
@@ -411,7 +543,7 @@ impl HeadlessRing {
             .unwrap_or(readback_buf.buffer);
         unsafe {
             self.ctx.device.cmd_copy_image_to_buffer(
-                cmd,
+                final_cmd,
                 targets.root.image,
                 vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                 dst_buf,
@@ -425,30 +557,33 @@ impl HeadlessRing {
                     .dst_stage_mask(vk::PipelineStageFlags2::HOST)
                     .dst_access_mask(vk::AccessFlags2::HOST_READ)];
                 self.ctx.device.cmd_pipeline_barrier2(
-                    cmd,
+                    final_cmd,
                     &vk::DependencyInfo::default().memory_barriers(&mem_barrier),
                 );
             }
             self.ctx
                 .device
-                .end_command_buffer(cmd)
+                .end_command_buffer(final_cmd)
                 .map_err(|e| PdfError::Gpu(format!("end headless cmd: {e}")))?;
         }
 
-        // 6. Submit via `vkQueueSubmit2` chained on the monotonic timeline semaphore!
+        // 6. Submit final chunk via `vkQueueSubmit2` chained on the monotonic timeline semaphore!
         let signal_tv = self.ctx.next_timeline_value();
-        let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+        let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(final_cmd)];
         let mut wait_infos = Vec::new();
-        if wait_transfer_tv > 0 {
+        if final_wait_tv > 0 {
+            let stage = if final_wait_is_transfer {
+                vk::PipelineStageFlags2::VERTEX_SHADER
+                    | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                    | vk::PipelineStageFlags2::COMPUTE_SHADER
+            } else {
+                vk::PipelineStageFlags2::ALL_COMMANDS
+            };
             wait_infos.push(
                 vk::SemaphoreSubmitInfo::default()
                     .semaphore(self.ctx.timeline_semaphore)
-                    .value(wait_transfer_tv)
-                    .stage_mask(
-                        vk::PipelineStageFlags2::VERTEX_SHADER
-                            | vk::PipelineStageFlags2::FRAGMENT_SHADER
-                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
-                    ),
+                    .value(final_wait_tv)
+                    .stage_mask(stage),
             );
         }
         let mut sig_infos = vec![
@@ -486,6 +621,7 @@ impl HeadlessRing {
 
         slot.in_flight_timeline = signal_tv;
         mem.frame_slabs[rebar_frame].in_flight_timeline = signal_tv;
+        mem.last_graphics_timeline = mem.last_graphics_timeline.max(signal_tv);
         stats.gpu_encode_submit_ns = t_encode_start.elapsed().as_nanos() as u64;
 
         Ok(PendingHeadlessJob {

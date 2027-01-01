@@ -1446,7 +1446,289 @@ fn scenario_e2e_pdf_full_features(atlas: &BandCurveAtlas) -> ParityScenario {
     }
 }
 
-/// Build ALL 12 cross-backend parity scenarios covering every CPU renderer capability.
+/// 13. Exact `i32`-winding `DirectPathF32` (opposing CW/CCW adjacent strips + 32x stacked
+///     nonzero/even-odd winding) + consecutive opaque micro-SDF union coalescing.
+fn scenario_exact_i32_winding_and_micro_sdf_union() -> ParityScenario {
+    let (w, h) = (192u32, 160u32);
+    let mut page = TransducedPage::new(w, h);
+    let full = ScissorRect::full(w, h);
+
+    // (A) Left: two directly adjacent strips with OPPOSING winding (CW left [10..42], CCW right [42..74])
+    //     sharing exact edge x = 42.0 — must have zero seam/bleed!
+    let mut verbs = Vec::new();
+    let mut coords = Vec::new();
+    // CW rect [10..42, 12..68]
+    verbs.extend_from_slice(&[0, 1, 1, 1, 4]);
+    coords.extend_from_slice(&[10.0, 12.0, 42.0, 12.0, 42.0, 68.0, 10.0, 68.0]);
+    // CCW rect [42..74, 12..68]
+    verbs.extend_from_slice(&[0, 1, 1, 1, 4]);
+    coords.extend_from_slice(&[42.0, 12.0, 42.0, 68.0, 74.0, 68.0, 74.0, 12.0]);
+    page.emit_direct_path(
+        verbs,
+        coords,
+        RectF32::new(8.0, 10.0, 76.0, 70.0),
+        full,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(20, 90, 210, 255),
+        false,
+        1.0,
+    );
+
+    // (B) Middle: 32 identical overlapping CCW rectangles (winding = +32 -> nonzero solid, even-odd empty!)
+    let mut stack_verbs = Vec::with_capacity(32 * 5);
+    let mut stack_coords = Vec::with_capacity(32 * 8);
+    for _ in 0..32 {
+        stack_verbs.extend_from_slice(&[0, 1, 1, 1, 4]);
+        stack_coords.extend_from_slice(&[88.0, 12.0, 132.0, 12.0, 132.0, 68.0, 88.0, 68.0]);
+    }
+    page.emit_direct_path(
+        stack_verbs.clone(),
+        stack_coords.clone(),
+        RectF32::new(86.0, 10.0, 134.0, 70.0),
+        full,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(220, 50, 40, 255),
+        false, // nonzero -> solid red!
+        1.0,
+    );
+    let mut eo_coords = stack_coords;
+    for pair in eo_coords.as_chunks_mut::<2>().0 {
+        pair[0] += 52.0; // shift right to [140..184]
+    }
+    page.emit_direct_path(
+        stack_verbs,
+        eo_coords,
+        RectF32::new(138.0, 10.0, 186.0, 70.0),
+        full,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(30, 170, 80, 255),
+        true, // even-odd with winding 32 -> transparent!
+        1.0,
+    );
+
+    // (C) Bottom: 24 overlapping opaque micro-SDF rects (1.6 x 1.6 px) forming a continuous bar
+    //     — GPU coalesces into one nonzero DirectPathF32 without alpha-over darkening seams!
+    let dark = PrimitiveInstance::pack_straight_rgba8(30, 40, 60, 255);
+    for k in 0..24u32 {
+        let x = 16.0 + (k as f32) * 1.1;
+        let y = 96.0 + ((k % 3) as f32) * 0.9;
+        page.emit_sdf_rect(
+            Affine2D::new(1.6, 0.0, 0.0, 1.6, x, y),
+            full,
+            PdfBlendMode::Normal,
+            0,
+            dark,
+            false,
+            1.0,
+            0.0,
+            false,
+        );
+    }
+
+    ParityScenario {
+        name: "exact_i32_winding_and_micro_sdf_union",
+        page,
+        min_ssim: 0.998,
+        max_mean_abs_rgba: 1.5,
+    }
+}
+
+/// 14. ISO 32000-1 §11.4.2 Transparent Page Group over opaque white paper (`bg_rgba8 = 0xFFFF_FFFF`):
+///     `Difference` and `Screen` painted directly onto an unpainted canvas MUST blend against
+///     transparent `(0,0,0,0)` (yielding the source color, NOT `1 - C` or white!), and ONLY
+///     blend against earlier painted content where `α > 0`!
+fn scenario_transparent_page_group_over_white_paper() -> ParityScenario {
+    let (w, h) = (192u32, 128u32);
+    let mut page = TransducedPage::new(w, h);
+    page.viewport.bg_rgba8 = 0xFFFF_FFFF; // Opaque white paper!
+    let full = ScissorRect::full(w, h);
+
+    // Painted blue band in lower half only `[0..192, 64..128]` (upper half stays unpainted!)
+    page.emit_sdf_rect(
+        Affine2D::new(192.0, 0.0, 0.0, 64.0, 0.0, 64.0),
+        full,
+        PdfBlendMode::Normal,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(40, 100, 210, 255),
+        false,
+        1.0,
+        0.0,
+        false,
+    );
+
+    // Left: `Difference` orange rect straddling unpainted top AND painted blue bottom
+    page.emit_sdf_rect(
+        Affine2D::new(64.0, 0.0, 0.0, 96.0, 16.0, 16.0),
+        full,
+        PdfBlendMode::Difference,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(230, 130, 30, 255),
+        false,
+        1.0,
+        0.0,
+        false,
+    );
+
+    // Right: `Screen` crimson rect straddling unpainted top AND painted blue bottom
+    page.emit_sdf_rect(
+        Affine2D::new(64.0, 0.0, 0.0, 96.0, 108.0, 16.0),
+        full,
+        PdfBlendMode::Screen,
+        0,
+        PrimitiveInstance::pack_straight_rgba8(200, 40, 70, 255),
+        false,
+        1.0,
+        0.0,
+        false,
+    );
+
+    ParityScenario {
+        name: "transparent_page_group_diff_screen_over_white",
+        page,
+        min_ssim: 0.999,
+        max_mean_abs_rgba: 1.0,
+    }
+}
+
+/// 15. Fractional-pixel downsampled `ImageQuad` border coverage AND oversized `20000×4` strip
+///     image exceeding GPU `max_tex_dim` (verifying automatic host area-box downsampling parity).
+fn scenario_downsampled_image_border_and_oversized_strip() -> ParityScenario {
+    let (w, h) = (160u32, 128u32);
+    let mut page = TransducedPage::new(w, h);
+    let full = ScissorRect::full(w, h);
+
+    // (A) 256×256 bordered gradient image drawn into fractional 64.27 × 48.38 box (downsampled > 4×)
+    let mut img_slab = PageAlignedSlab::<u8>::zeroed(256 * 256 * 4);
+    let rgba = img_slab.as_mut_slice();
+    for y in 0..256usize {
+        for x in 0..256usize {
+            let o = (y * 256 + x) * 4;
+            rgba[o] = (x as u8).saturating_add(20);
+            rgba[o + 1] = (y as u8).saturating_add(10);
+            rgba[o + 2] = 160;
+            // A one-texel rule can fall entirely beyond the last centered filter box.
+            if x == 0 || y == 255 {
+                rgba[o..o + 3].fill(0);
+            }
+            rgba[o + 3] = 255;
+        }
+    }
+    let img_id = page.push_image(TransducedImage::rgba8(256, 256, img_slab));
+    let img_paint = page.push_paint(PaintShadingRecord {
+        header: [paint_kind::IMAGE, img_id, 0, 0],
+        params0: [0.0, 0.0, 1.0, 1.0],
+        params1: [256.0, 256.0, 0.0, 0.0],
+        params2: [1.0; 4],
+    });
+    page.emit_image_quad(
+        img_id,
+        img_paint,
+        Affine2D::new(64.27, 0.0, 0.0, 48.38, 12.35, 14.38),
+        full,
+        PdfBlendMode::Normal,
+        0,
+        false,
+        false,
+        1.0,
+    );
+
+    // (B) Oversized 20000×4 strip image (exceeds 8192 & 16384 GPU texture limits!)
+    let sw = 20_000u32;
+    let sh = 4u32;
+    let mut strip_slab = PageAlignedSlab::<u8>::zeroed((sw * sh * 4) as usize);
+    let strip = strip_slab.as_mut_slice();
+    for y in 0..sh as usize {
+        for x in 0..sw as usize {
+            let o = (y * sw as usize + x) * 4;
+            let t = (x * 255) / sw as usize;
+            strip[o] = t as u8;
+            strip[o + 1] = (255 - t) as u8;
+            strip[o + 2] = 110;
+            strip[o + 3] = 255;
+        }
+    }
+    let strip_id = page.push_image(TransducedImage::rgba8(sw, sh, strip_slab));
+    let strip_paint = page.push_paint(PaintShadingRecord {
+        header: [paint_kind::IMAGE, strip_id, 0, 0],
+        params0: [0.0, 0.0, 1.0, 1.0],
+        params1: [sw as f32, sh as f32, 0.0, 0.0],
+        params2: [1.0; 4],
+    });
+    page.emit_image_quad(
+        strip_id,
+        strip_paint,
+        Affine2D::new(136.0, 0.0, 0.0, 32.0, 12.0, 80.0),
+        full,
+        PdfBlendMode::Normal,
+        0,
+        false,
+        false,
+        1.0,
+    );
+
+    ParityScenario {
+        name: "downsampled_image_border_and_oversized_strip",
+        page,
+        min_ssim: 0.998,
+        max_mean_abs_rgba: 1.5,
+    }
+}
+
+/// 16. Command-buffer / encoder chunking stress: 160 sequential clip+group passes (> 128-pass
+///     chunk threshold on Metal, Vulkan, and WGPU!) verifying bit-exact multi-chunk continuity.
+fn scenario_chunked_passes_stress(atlas: &BandCurveAtlas) -> ParityScenario {
+    let (w, h) = (128u32, 128u32);
+    let mut page = TransducedPage::new(w, h);
+    let full = ScissorRect::full(w, h);
+    let (circle_hdr, circle_bbox) = register_circle_slug(atlas);
+
+    for k in 0..160u32 {
+        let gx = ((k % 16) as f32) * 8.0;
+        let gy = ((k / 16) as f32) * 12.0;
+        assert!(page.emit_clip_push(
+            circle_hdr,
+            circle_bbox,
+            Affine2D::new(5.0, 0.0, 0.0, 5.0, gx + 4.0, gy + 6.0),
+            full,
+            false,
+            1,
+        ));
+        let b = RectF32::new(gx, gy, gx + 8.0, gy + 12.0);
+        let (q, gm) = page
+            .emit_group_push_with_meta(b, full, 1, 0, true, false, false, None, false)
+            .unwrap();
+        page.emit_sdf_rect(
+            Affine2D::new(8.0, 0.0, 0.0, 12.0, gx, gy),
+            full,
+            PdfBlendMode::Normal,
+            1,
+            PrimitiveInstance::pack_straight_rgba8(
+                ((k * 17) & 255) as u8,
+                ((k * 37) & 255) as u8,
+                ((k * 73) & 255) as u8,
+                220,
+            ),
+            false,
+            1.0,
+            0.0,
+            false,
+        );
+        page.emit_group_pop_with_meta(q, 1, 0, PdfBlendMode::Normal, 0.9, gm, false, false);
+        page.emit_clip_pop(full, 1);
+    }
+
+    ParityScenario {
+        name: "chunked_passes_stress_160_clip_groups",
+        page,
+        min_ssim: 0.998,
+        max_mean_abs_rgba: 1.5,
+    }
+}
+
+/// Build ALL 16 cross-backend parity scenarios covering every CPU renderer capability.
 pub fn build_all_parity_scenarios(atlas: &BandCurveAtlas) -> Vec<ParityScenario> {
     let (dp_normal, dp_zoom) = scenario_direct_path_f32();
     vec![
@@ -1462,6 +1744,10 @@ pub fn build_all_parity_scenarios(atlas: &BandCurveAtlas) -> Vec<ParityScenario>
         scenario_images_parity(),
         scenario_micro_primitives_and_gradients(atlas),
         scenario_e2e_pdf_full_features(atlas),
+        scenario_exact_i32_winding_and_micro_sdf_union(),
+        scenario_transparent_page_group_over_white_paper(),
+        scenario_downsampled_image_border_and_oversized_strip(),
+        scenario_chunked_passes_stress(atlas),
     ]
 }
 

@@ -27,20 +27,20 @@ void main() {
     // Step 1: Evaluate all Slug / DirectPathF32 / SDF / Image / Tiling / Shading BEFORE interlock!
     bool is_state_op = (kind == PRIM_CLIP_PUSH || kind == PRIM_CLIP_POP ||
                         kind == PRIM_GROUP_PUSH || kind == PRIM_GROUP_POP);
+    bool has_src = false;
     vec4 pre_src = vec4(0.0);
     float clip_eval_cov = 0.0;
     float rop_clip = sample_rop_clip_mask(frag_xy, clip_tex_idx);
 
     if (!is_state_op) {
-        if (rop_clip <= 0.0) {
-            discard;
+        if (rop_clip > 0.0) {
+            ElemEval ev = eval_primitive_split(inst, frag_xy, zp);
+            float alpha = ev.f * rop_clip * ev.q;
+            if (alpha > 0.0) {
+                pre_src = vec4(ev.cs * alpha, alpha);
+                has_src = true;
+            }
         }
-        ElemEval ev = eval_primitive_split(inst, frag_xy, zp);
-        float alpha = ev.f * rop_clip * ev.q;
-        if (alpha <= 0.0) {
-            discard;
-        }
-        pre_src = vec4(ev.cs * alpha, alpha);
     } else if (kind == PRIM_CLIP_PUSH) {
         uvec4 qb = unpack_inst_bbox_u16(inst);
         vec2 bscale = scene_bbox_inv_scale();
@@ -73,6 +73,11 @@ void main() {
         imageStore(u_pls_layers[pls_base + 2u], coord, vec4(masks.g, 1.0, masks.b, masks.a));
     } else if (kind == PRIM_GROUP_PUSH) {
         uint slot = clamp(inst_slot, 1u, 2u);
+        vec4 masks = imageLoad(u_pls_layers[pls_base + 2u], coord);
+        vec4 next_masks = (slot == 1u)
+            ? vec4(1.0, masks.g, masks.r, masks.a)
+            : vec4(1.0, masks.g, masks.b, masks.r);
+        imageStore(u_pls_layers[pls_base + 2u], coord, next_masks);
         imageStore(u_pls_layers[pls_base + (slot - 1u)], coord, vec4(0.0));
     } else if (kind == PRIM_GROUP_POP) {
         uint slot = clamp(inst_slot, 1u, 2u);
@@ -83,7 +88,10 @@ void main() {
         vec2 page_px = (frag_xy - zp.zw) / max(zp.xy, vec2(1e-4));
         float sm = sample_soft_mask_from_meta(pc.paints_bda, page_px, smask_p1);
         vec4 masks = imageLoad(u_pls_layers[pls_base + 2u], coord);
-        vec4 grp = imageLoad(u_pls_layers[pls_base + (slot - 1u)], coord) * (opacity * sm * rop_clip * masks.r);
+        float outer_clip = (slot == 1u) ? masks.b : masks.a;
+        imageStore(u_pls_layers[pls_base + 2u], coord, vec4(outer_clip, masks.g, masks.b, masks.a));
+        float pop_clip = (parent_slot == 0u) ? (rop_clip * outer_clip) : outer_clip;
+        vec4 grp = imageLoad(u_pls_layers[pls_base + (slot - 1u)], coord) * (opacity * sm * pop_clip);
         vec4 dst = (parent_slot == 0u)
             ? imageLoad(u_rw_targets[rw_root], coord)
             : imageLoad(u_pls_layers[pls_base + (parent_slot - 1u)], coord);
@@ -94,11 +102,14 @@ void main() {
             imageStore(u_pls_layers[pls_base + (parent_slot - 1u)], coord, res);
         }
         imageStore(u_pls_layers[pls_base + (slot - 1u)], coord, vec4(0.0));
-    } else {
+    } else if (has_src) {
         vec4 masks = imageLoad(u_pls_layers[pls_base + 2u], coord);
+        uint eff_slot = (inst_slot > 0u && inst_slot <= 2u) ? inst_slot : active_slot;
         vec4 src = pre_src * masks.r;
+        if (eff_slot > 0u && rop_clip > 0.0) {
+            src /= rop_clip;
+        }
         if (src.a > 0.0 || src.r > 0.0 || src.g > 0.0 || src.b > 0.0) {
-            uint eff_slot = (inst_slot > 0u && inst_slot <= 2u) ? inst_slot : active_slot;
             vec4 dst = (eff_slot == 0u)
                 ? imageLoad(u_rw_targets[rw_root], coord)
                 : imageLoad(u_pls_layers[pls_base + (eff_slot - 1u)], coord);

@@ -482,8 +482,13 @@ const _: () = assert!(core::mem::align_of::<F32BandEntry>() == 8);
 pub struct F32QuadCurve {
     /// `[p0.x, p0.y, p1.x, p1.y]` in device pixels (`f32`).
     pub p01: [f32; 4],
-    /// `[p2.x, p2.y, f32::from_bits(flags), 0.0]` where `flags & 1 != 0` marks a straight line.
-    pub p2_meta: [f32; 4],
+    /// `[p2.x, p2.y]` in device pixels (`f32`).
+    pub p2: [f32; 2],
+    /// `flags & 1 != 0` marks a straight line segment.
+    pub flags: u32,
+    /// Signed winding multiplicity (`+1` when `p0.y < p2.y`, `-1` when `p0.y > p2.y`;
+    /// coalesced when identical oriented curves repeat in the same path).
+    pub weight: i32,
 }
 
 const _: () = assert!(core::mem::size_of::<F32QuadCurve>() == 32);
@@ -494,7 +499,9 @@ impl F32QuadCurve {
     pub fn new(p0: [f32; 2], p1: [f32; 2], p2: [f32; 2], is_line: bool) -> Self {
         Self {
             p01: [p0[0], p0[1], p1[0], p1[1]],
-            p2_meta: [p2[0], p2[1], f32::from_bits(u32::from(is_line)), 0.0],
+            p2: [p2[0], p2[1]],
+            flags: u32::from(is_line),
+            weight: if p0[1] < p2[1] { 1 } else { -1 },
         }
     }
 }

@@ -75,8 +75,10 @@ void main() {
         uint slot = clamp(inst_slot, 1u, 2u);
         if (slot == 1u) {
             grp1 = vec4(0.0);
+            masks = vec4(1.0, masks.g, masks.r, masks.a);
         } else {
             grp2 = vec4(0.0);
+            masks = vec4(1.0, masks.g, masks.b, masks.r);
         }
     } else if (kind == PRIM_GROUP_POP) {
         uint slot = clamp(inst_slot, 1u, 2u);
@@ -86,7 +88,10 @@ void main() {
         uint smask_p1 = unpack_inst_smask_p1(inst);
         vec2 page_px = (frag_xy - zp.zw) / max(zp.xy, vec2(1e-4));
         float sm = sample_soft_mask_from_meta(pc.paints_bda, page_px, smask_p1);
-        vec4 grp = ((slot == 1u) ? grp1 : grp2) * (opacity * sm * rop_clip * masks.r);
+        float outer_clip = (slot == 1u) ? masks.b : masks.a;
+        masks = vec4(outer_clip, masks.g, masks.b, masks.a);
+        float pop_clip = (parent_slot == 0u) ? (rop_clip * outer_clip) : outer_clip;
+        vec4 grp = ((slot == 1u) ? grp1 : grp2) * (opacity * sm * pop_clip);
         if (parent_slot == 0u) {
             root = pdf_composite_premul(root, grp, blend_mode);
         } else {
@@ -98,11 +103,14 @@ void main() {
             grp2 = vec4(0.0);
         }
     } else {
+        uint eff_slot = (inst_slot > 0u && inst_slot <= 2u) ? inst_slot : active_slot;
         vec4 src = pre_src * masks.r;
+        if (eff_slot > 0u && rop_clip > 0.0) {
+            src /= rop_clip;
+        }
         if (src.a <= 0.0 && src.r <= 0.0 && src.g <= 0.0 && src.b <= 0.0) {
             discard;
         }
-        uint eff_slot = (inst_slot > 0u && inst_slot <= 2u) ? inst_slot : active_slot;
         if (eff_slot == 0u) {
             root = pdf_composite_premul(root, src, blend_mode);
         } else if (eff_slot == 1u) {

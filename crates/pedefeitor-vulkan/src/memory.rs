@@ -29,27 +29,47 @@ pub const STAGING_CHUNK_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Reserved bindless indices in `u_textures[]` (`set = 0, binding = 0`):
 /// - `0`: 1x1 opaque white (no-clip / fallback)
-/// - `1..=132`: 4 headless ring slots x (32 nested `R8_UNORM` clip levels + 1 `CLIP_INTERSECT` scratch)
+/// - `1..=17`: ring slot 0 (primary sync & deep-nesting slot: 16 live clip levels + 1 scratch; deeper clips spill to zero-descriptor R8 images)
+/// - `18..=44`: ring slots 1..=3 (async batch ring: 8 clip levels + 1 scratch each)
 pub const WHITE_TEXTURE_SLOT: u32 = 0;
 pub const CLIP_SLOTS_BASE: u32 = 1;
-pub const CLIP_LEVELS_PER_RING: u32 = 32;
-pub const CLIP_SLOTS_PER_RING: u32 = CLIP_LEVELS_PER_RING + 1; // 32 levels + 1 scratch
+pub const CLIP_LEVELS_SLOT0: u32 = 16;
+pub const CLIP_LEVELS_ASYNC: u32 = 8;
 pub const HEADLESS_RING_SLOTS: usize = 4;
-pub const FIRST_DYNAMIC_RGBA_SLOT: u32 =
-    CLIP_SLOTS_BASE + (HEADLESS_RING_SLOTS as u32) * CLIP_SLOTS_PER_RING;
+
+#[inline]
+pub const fn clip_levels_for_slot(ring_slot: u32) -> u32 {
+    if ring_slot == 0 {
+        CLIP_LEVELS_SLOT0
+    } else {
+        CLIP_LEVELS_ASYNC
+    }
+}
+
+#[inline]
+pub const fn clip_base_for_slot(ring_slot: u32) -> u32 {
+    if ring_slot == 0 {
+        CLIP_SLOTS_BASE
+    } else {
+        CLIP_SLOTS_BASE + (CLIP_LEVELS_SLOT0 + 1) + (ring_slot - 1) * (CLIP_LEVELS_ASYNC + 1)
+    }
+}
+
+pub const FIRST_DYNAMIC_RGBA_SLOT: u32 = CLIP_SLOTS_BASE
+    + (CLIP_LEVELS_SLOT0 + 1)
+    + ((HEADLESS_RING_SLOTS as u32) - 1) * (CLIP_LEVELS_ASYNC + 1);
 
 /// Fixed capacities in `set = 0` storage image bindings:
 /// - binding 2 (`u_pls_layers[12]`): `4 * 3` PLS/ROAA `RGBA16F` layers
 /// - binding 3 (`u_rw_targets[8]`): `4 * 2` (`root`, `root_copy`) `RGBA8` targets
-/// - binding 4 (`u_rw_f16[]`): `4 * (4 scratch + 16 * 3 groups) = 208` `RGBA16F` full-state layers
+/// - binding 4 (`u_rw_f16[]`): slot 0 up to 64 groups + async slots 1..=3 up to 8 groups each
 pub const PLS_LAYERS_PER_SLOT: u32 = 3;
 pub const RW_TARGETS_PER_SLOT: u32 = 2;
-pub const MAX_GROUPS_PER_SLOT: u32 = 16;
+pub const MAX_GROUPS_SLOT0: u32 = 64;
+pub const MAX_GROUPS_ASYNC: u32 = 8;
 pub const RW_F16_SCRATCH_PER_SLOT: u32 = 4;
-pub const RW_F16_PER_SLOT: u32 = RW_F16_SCRATCH_PER_SLOT + MAX_GROUPS_PER_SLOT * 3;
 pub const TOTAL_PLS_LAYERS: u32 = (HEADLESS_RING_SLOTS as u32) * PLS_LAYERS_PER_SLOT;
 pub const TOTAL_RW_TARGETS: u32 = (HEADLESS_RING_SLOTS as u32) * RW_TARGETS_PER_SLOT;
-pub const TOTAL_RW_F16_SLOTS: u32 = (HEADLESS_RING_SLOTS as u32) * RW_F16_PER_SLOT;
 
 /// Owned `VkBuffer` paired with its `gpu-allocator` allocation and optional `BDA` address.
 pub struct AllocatedBuffer {
@@ -178,13 +198,22 @@ pub struct BandCurveAtlasGpu {
     pub indices: AllocatedBuffer,
     pub curves: AllocatedBuffer,
 
+    pub atlas_id: u64,
+    pub generation: u64,
     pub uploaded_headers: usize,
     pub uploaded_bands: usize,
     pub uploaded_indices: usize,
     pub uploaded_curves: usize,
 
-    /// Old resized `GpuOnly` buffers retired once their replacement copy's timeline completes.
+    /// Old resized `GpuOnly` buffers retired once their replacement copy AND any in-flight
+    /// graphics submissions using them have completed.
     pub retired: Vec<(u64, AllocatedBuffer)>,
+}
+
+struct BindlessSlotEntry {
+    key: (u64, u32, u32, u8),
+    img: AllocatedImage,
+    last_used_epoch: u64,
 }
 
 /// Persistent single `VkDescriptorSet` (`set = 0`) + bindless `GpuOnly` texture pool.
@@ -197,13 +226,20 @@ pub struct BindlessTexturePool {
 
     pub max_rgba_slots: u32,
     pub max_bitplane_slots: u32,
+    pub slot0_max_groups: u32,
+    pub async_max_groups: u32,
 
     next_rgba_slot: u32,
     next_bitplane_slot: u32,
+    current_epoch: u64,
 
     /// Content-addressed deduplication `(hash64, width, height, fmt_tag) -> bindless_slot`.
     /// `fmt_tag`: 0 = RGBA8, 1 = 1-bpp R8_UINT, 2 = RGBA16_UNORM, 3 = SoftMask R8_UNORM.
     cache: HashMap<(u64, u32, u32, u8), u32>,
+    rgba_entries: HashMap<u32, BindlessSlotEntry>,
+    bitplane_entries: HashMap<u32, BindlessSlotEntry>,
+    free_rgba_slots: Vec<u32>,
+    free_bitplane_slots: Vec<u32>,
     owned_images: Vec<AllocatedImage>,
 }
 
@@ -215,6 +251,7 @@ pub struct VulkanMemory {
     pub frame_slabs: [FrameUploadSlab; REBAR_RING_FRAMES],
     pub staging_buf: AllocatedBuffer,
     pub staging_in_flight_timeline: u64,
+    pub last_graphics_timeline: u64,
 
     pub atlas_gpu: BandCurveAtlasGpu,
     pub bindless: BindlessTexturePool,
@@ -328,6 +365,8 @@ impl VulkanMemory {
                 MemoryLocation::GpuOnly,
                 true,
             )?,
+            atlas_id: 0,
+            generation: 0,
             uploaded_headers: 0,
             uploaded_bands: 0,
             uploaded_indices: 0,
@@ -349,23 +388,45 @@ impl VulkanMemory {
             .map_err(|e| PdfError::Gpu(format!("allocate transfer cmd failed: {e}")))?[0];
 
         // 5. Persistent single `VkDescriptorSet` (`set = 0`) + samplers
-        let storage_descs = TOTAL_PLS_LAYERS + TOTAL_RW_TARGETS + TOTAL_RW_F16_SLOTS;
-        let per_set_budget = if ctx.caps.max_per_set_descriptors > storage_descs {
-            ctx.caps.max_per_set_descriptors - storage_descs
-        } else {
-            256
-        };
+        // Asymmetric ring-slot reservation: slot 0 holds full 64-deep clips/groups while async
+        // slots 1..=3 hold 8-deep clips/groups (deeper pages route synchronously via slot 0),
+        // keeping total descriptors strictly within `max_per_set_descriptors` even on constrained
+        // Vulkan portability drivers (e.g. MoltenVK 1212) while leaving >800 dynamic texture slots!
+        let async_slots = (HEADLESS_RING_SLOTS as u32) - 1;
+        let max_total_f16 = (RW_F16_SCRATCH_PER_SLOT + MAX_GROUPS_SLOT0 * 3)
+            + async_slots * (RW_F16_SCRATCH_PER_SLOT + MAX_GROUPS_ASYNC * 3);
+        let avail_f16 = ctx
+            .caps
+            .max_storage_images
+            .saturating_sub(TOTAL_PLS_LAYERS + TOTAL_RW_TARGETS)
+            .min(max_total_f16);
+        let async_max_groups = MAX_GROUPS_ASYNC.min(
+            avail_f16
+                .saturating_sub((HEADLESS_RING_SLOTS as u32) * RW_F16_SCRATCH_PER_SLOT + 16 * 3)
+                / (3 * async_slots).max(1),
+        );
+        let async_f16_total = async_slots * (RW_F16_SCRATCH_PER_SLOT + async_max_groups * 3);
+        let slot0_max_groups =
+            (avail_f16.saturating_sub(async_f16_total + RW_F16_SCRATCH_PER_SLOT) / 3)
+                .clamp(16, MAX_GROUPS_SLOT0);
+        let slot0_f16 = RW_F16_SCRATCH_PER_SLOT + slot0_max_groups * 3;
+        let total_rw_f16_slots = slot0_f16 + async_f16_total;
+
+        let storage_descs = TOTAL_PLS_LAYERS + TOTAL_RW_TARGETS + total_rw_f16_slots;
+        let per_set_budget = ctx
+            .caps
+            .max_per_set_descriptors
+            .saturating_sub(storage_descs);
         let sampled_budget = per_set_budget.min(ctx.caps.max_sampled_images);
-        let max_rgba_slots = 16_384u32
-            .min((sampled_budget * 3 / 4).max(FIRST_DYNAMIC_RGBA_SLOT + 32))
-            .min(
-                sampled_budget
-                    .saturating_sub(16)
-                    .max(FIRST_DYNAMIC_RGBA_SLOT + 16),
-            );
-        let max_bitplane_slots = 4_096u32
-            .min(sampled_budget.saturating_sub(max_rgba_slots))
-            .max(16);
+        let dynamic_budget = sampled_budget.saturating_sub(FIRST_DYNAMIC_RGBA_SLOT);
+        let max_bitplane_slots = if dynamic_budget >= 20_480 {
+            4_096u32
+        } else {
+            (dynamic_budget / 6).clamp(16, 128)
+        };
+        let max_rgba_slots = sampled_budget
+            .saturating_sub(max_bitplane_slots)
+            .clamp(FIRST_DYNAMIC_RGBA_SLOT, 16_384);
 
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
@@ -391,7 +452,7 @@ impl VulkanMemory {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(4)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(TOTAL_RW_F16_SLOTS)
+                .descriptor_count(total_rw_f16_slots)
                 .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE),
         ];
         let bind_flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
@@ -411,7 +472,7 @@ impl VulkanMemory {
                 .descriptor_count(max_rgba_slots + max_bitplane_slots),
             vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(TOTAL_PLS_LAYERS + TOTAL_RW_TARGETS + TOTAL_RW_F16_SLOTS),
+                .descriptor_count(TOTAL_PLS_LAYERS + TOTAL_RW_TARGETS + total_rw_f16_slots),
         ];
         let dp_ci = vk::DescriptorPoolCreateInfo::default()
             .flags(vk::DescriptorPoolCreateFlags::UPDATE_AFTER_BIND)
@@ -463,9 +524,16 @@ impl VulkanMemory {
             nearest_sampler,
             max_rgba_slots,
             max_bitplane_slots,
+            slot0_max_groups,
+            async_max_groups,
             next_rgba_slot: FIRST_DYNAMIC_RGBA_SLOT,
             next_bitplane_slot: 1,
+            current_epoch: 1,
             cache: HashMap::new(),
+            rgba_entries: HashMap::new(),
+            bitplane_entries: HashMap::new(),
+            free_rgba_slots: Vec::new(),
+            free_bitplane_slots: Vec::new(),
             owned_images: Vec::new(),
         };
 
@@ -475,6 +543,7 @@ impl VulkanMemory {
             frame_slabs,
             staging_buf,
             staging_in_flight_timeline: 0,
+            last_graphics_timeline: 0,
             atlas_gpu,
             bindless,
             transfer_pool,
@@ -693,6 +762,92 @@ impl VulkanMemory {
         Ok(())
     }
 
+    /// Advance the bindless texture usage epoch at the start of a new page so stale entries
+    /// from completed prior pages can be safely reclaimed if the bindless pool fills up.
+    #[inline]
+    pub fn begin_page_bindless_epoch(&mut self) {
+        self.bindless.current_epoch = self.bindless.current_epoch.wrapping_add(1).max(1);
+    }
+
+    /// Maximum timeline value currently referenced by any in-flight graphics submission.
+    #[inline]
+    pub fn max_in_flight_graphics_timeline(&self) -> u64 {
+        let mut m = self.last_graphics_timeline;
+        for slab in &self.frame_slabs {
+            m = m.max(slab.in_flight_timeline);
+        }
+        m
+    }
+
+    /// Wait for all currently submitted graphics work to finish before overwriting shared GPU
+    /// resources (e.g., atlas reset across documents or bindless slot reclamation).
+    pub fn wait_all_graphics_in_flight(&self) -> Result<()> {
+        let max_tv = self.max_in_flight_graphics_timeline();
+        if max_tv > 0 {
+            self.ctx.wait_timeline(max_tv)?;
+        }
+        Ok(())
+    }
+
+    /// Allocate a bindless RGBA/R8 sampled image slot, reclaiming unused slots from prior pages
+    /// when the pool reaches `max_rgba_slots`.
+    fn alloc_rgba_slot(&mut self) -> Result<Option<u32>> {
+        if let Some(slot) = self.bindless.free_rgba_slots.pop() {
+            return Ok(Some(slot));
+        }
+        if self.bindless.next_rgba_slot < self.bindless.max_rgba_slots {
+            let slot = self.bindless.next_rgba_slot;
+            self.bindless.next_rgba_slot += 1;
+            return Ok(Some(slot));
+        }
+        // Wait for all in-flight graphics work and reclaim entries not used by the current page.
+        self.wait_all_graphics_in_flight()?;
+        let cur_epoch = self.bindless.current_epoch;
+        let stale: Vec<u32> = self
+            .bindless
+            .rgba_entries
+            .iter()
+            .filter_map(|(&slot, e)| (e.last_used_epoch < cur_epoch).then_some(slot))
+            .collect();
+        for slot in stale {
+            if let Some(entry) = self.bindless.rgba_entries.remove(&slot) {
+                self.bindless.cache.remove(&entry.key);
+                entry.img.destroy(&self.ctx.device, &mut self.allocator);
+                self.bindless.free_rgba_slots.push(slot);
+            }
+        }
+        Ok(self.bindless.free_rgba_slots.pop())
+    }
+
+    /// Allocate a bindless 1-bpp `R8_UINT` bitplane slot, reclaiming unused slots from prior pages
+    /// when the pool reaches `max_bitplane_slots`.
+    fn alloc_bitplane_slot(&mut self) -> Result<Option<u32>> {
+        if let Some(slot) = self.bindless.free_bitplane_slots.pop() {
+            return Ok(Some(slot));
+        }
+        if self.bindless.next_bitplane_slot < self.bindless.max_bitplane_slots {
+            let slot = self.bindless.next_bitplane_slot;
+            self.bindless.next_bitplane_slot += 1;
+            return Ok(Some(slot));
+        }
+        self.wait_all_graphics_in_flight()?;
+        let cur_epoch = self.bindless.current_epoch;
+        let stale: Vec<u32> = self
+            .bindless
+            .bitplane_entries
+            .iter()
+            .filter_map(|(&slot, e)| (e.last_used_epoch < cur_epoch).then_some(slot))
+            .collect();
+        for slot in stale {
+            if let Some(entry) = self.bindless.bitplane_entries.remove(&slot) {
+                self.bindless.cache.remove(&entry.key);
+                entry.img.destroy(&self.ctx.device, &mut self.allocator);
+                self.bindless.free_bitplane_slots.push(slot);
+            }
+        }
+        Ok(self.bindless.free_bitplane_slots.pop())
+    }
+
     /// Upload a `Pod` slice into the current ReBAR `FrameUploadSlab`, transparently overflowing
     /// giant CAD slices (`> 32 MiB`) into a `GpuOnly` buffer streamed via `transfer_queue`.
     pub fn upload_frame_slice<T: Pod>(
@@ -707,7 +862,7 @@ impl VulkanMemory {
 
         // Giant CAD page overflow: allocate `GpuOnly` buffer & stream in <=16 MiB chunks via `transfer_queue`!
         let raw: &[u8] = bytemuck::cast_slice(items);
-        let size = (raw.len() as u64).max(16);
+        let size = ((raw.len() as u64).max(16) + 3) & !3;
         let gpu_buf = create_buffer(
             &self.ctx,
             &mut self.allocator,
@@ -721,7 +876,7 @@ impl VulkanMemory {
             true,
         )?;
         let bda = gpu_buf.bda;
-        let last_signal = self.stream_bytes_to_gpu_buffer(raw, gpu_buf.buffer, 0)?;
+        let last_signal = self.stream_bytes_to_gpu_buffer(raw, gpu_buf.buffer, 0, size)?;
         self.frame_slabs[frame_idx].overflow_buffers.push(gpu_buf);
         Ok((bda, last_signal))
     }
@@ -730,6 +885,32 @@ impl VulkanMemory {
     /// buffers on `transfer_queue`, returning the timeline semaphore value to wait on (if any).
     pub fn sync_atlas_deltas(&mut self, snap: &SlugAtlasSnapshot) -> Result<Option<u64>> {
         let mut last_signal: Option<u64> = None;
+
+        // Detect atlas identity/generation change or shrink across documents: wait for any
+        // in-flight graphics work and re-upload cleanly from offset 0.
+        let atlas_replaced = self.atlas_gpu.atlas_id != snap.atlas_id
+            || snap.headers.len() < self.atlas_gpu.uploaded_headers
+            || snap.bands.len() < self.atlas_gpu.uploaded_bands
+            || snap.curve_indices.len() < self.atlas_gpu.uploaded_indices
+            || snap.curves_f16.len() < self.atlas_gpu.uploaded_curves;
+        if atlas_replaced {
+            self.wait_all_graphics_in_flight()?;
+            self.atlas_gpu.atlas_id = snap.atlas_id;
+            self.atlas_gpu.generation = snap.generation;
+            self.atlas_gpu.uploaded_headers = 0;
+            self.atlas_gpu.uploaded_bands = 0;
+            self.atlas_gpu.uploaded_indices = 0;
+            self.atlas_gpu.uploaded_curves = 0;
+        } else if self.atlas_gpu.generation == snap.generation
+            && snap.headers.len() == self.atlas_gpu.uploaded_headers
+            && snap.bands.len() == self.atlas_gpu.uploaded_bands
+            && snap.curve_indices.len() == self.atlas_gpu.uploaded_indices
+            && snap.curves_f16.len() == self.atlas_gpu.uploaded_curves
+        {
+            return Ok(None);
+        } else {
+            self.atlas_gpu.generation = snap.generation;
+        }
 
         // 1. Headers
         if snap.headers.len() > self.atlas_gpu.uploaded_headers {
@@ -744,6 +925,7 @@ impl VulkanMemory {
                 delta,
                 self.atlas_gpu.headers.buffer,
                 (old * elem_sz) as u64,
+                self.atlas_gpu.headers.size,
             )? {
                 last_signal = Some(s);
             }
@@ -763,25 +945,28 @@ impl VulkanMemory {
                 delta,
                 self.atlas_gpu.bands.buffer,
                 (old * elem_sz) as u64,
+                self.atlas_gpu.bands.size,
             )? {
                 last_signal = Some(s);
             }
             self.atlas_gpu.uploaded_bands = snap.bands.len();
         }
 
-        // 3. Curve indices (`u16`, padded to 4 bytes so `f32` fallback `uint` loads never read OOB)
+        // 3. Curve indices (`u16`): align copy offset & length to 4-byte multiples for
+        //    Metal/MoltenVK `vkCmdCopyBuffer` compliance and safe `f32`-fallback `uint` loads!
         if snap.curve_indices.len() > self.atlas_gpu.uploaded_indices {
-            let old = self.atlas_gpu.uploaded_indices;
+            let start = self.atlas_gpu.uploaded_indices & !1usize;
             let elem_sz = core::mem::size_of::<u16>();
             let req = ((snap.curve_indices.len() * elem_sz) + 4).max(64) as u64;
             if req > self.atlas_gpu.indices.size {
                 last_signal = self.grow_atlas_buffer(AtlasBufKind::Indices, req)?;
             }
-            let delta: &[u8] = bytemuck::cast_slice(&snap.curve_indices[old..]);
+            let delta: &[u8] = bytemuck::cast_slice(&snap.curve_indices[start..]);
             if let Some(s) = self.stream_bytes_to_gpu_buffer(
                 delta,
                 self.atlas_gpu.indices.buffer,
-                (old * elem_sz) as u64,
+                (start * elem_sz) as u64,
+                self.atlas_gpu.indices.size,
             )? {
                 last_signal = Some(s);
             }
@@ -801,6 +986,7 @@ impl VulkanMemory {
                 delta,
                 self.atlas_gpu.curves.buffer,
                 (old * elem_sz) as u64,
+                self.atlas_gpu.curves.size,
             )? {
                 last_signal = Some(s);
             }
@@ -872,6 +1058,24 @@ impl VulkanMemory {
             self.ctx
                 .device
                 .cmd_copy_buffer(cmd, cur_buf, new_buf.buffer, &copy);
+            if self.ctx.transfer_family_index == self.ctx.gfx_family_index {
+                let b = [vk::BufferMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::VERTEX_SHADER
+                            | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                    )
+                    .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
+                    .buffer(new_buf.buffer)
+                    .offset(0)
+                    .size(cur_size)];
+                self.ctx.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().buffer_memory_barriers(&b),
+                );
+            }
             self.ctx
                 .device
                 .end_command_buffer(cmd)
@@ -887,7 +1091,8 @@ impl VulkanMemory {
             AtlasBufKind::Indices => std::mem::replace(&mut self.atlas_gpu.indices, new_buf),
             AtlasBufKind::Curves => std::mem::replace(&mut self.atlas_gpu.curves, new_buf),
         };
-        self.atlas_gpu.retired.push((signal_val, old_buf));
+        let retire_tv = signal_val.max(self.max_in_flight_graphics_timeline());
+        self.atlas_gpu.retired.push((retire_tv, old_buf));
         Ok(Some(signal_val))
     }
 
@@ -896,19 +1101,30 @@ impl VulkanMemory {
         bytes: &[u8],
         dst_buffer: vk::Buffer,
         dst_base_offset: u64,
+        dst_buffer_size: u64,
     ) -> Result<Option<u64>> {
         if bytes.is_empty() {
             return Ok(None);
         }
         let mut offset = 0usize;
         let mut last_signal = None;
-        let chunk_max = self.staging_buf.size as usize;
+        let chunk_max = (self.staging_buf.size as usize) & !3usize;
 
         while offset < bytes.len() {
             if self.staging_in_flight_timeline > 0 {
                 self.ctx.wait_timeline(self.staging_in_flight_timeline)?;
             }
             let chunk_len = (bytes.len() - offset).min(chunk_max);
+            let padded_len = (chunk_len + 3) & !3;
+            let dst_off = dst_base_offset + offset as u64;
+            let copy_len = if dst_off + (padded_len as u64) <= dst_buffer_size
+                && (padded_len as u64) <= self.staging_buf.size
+            {
+                padded_len
+            } else {
+                chunk_len
+            };
+
             let dst_ptr = self
                 .staging_buf
                 .mapped_ptr
@@ -919,6 +1135,9 @@ impl VulkanMemory {
                     dst_ptr.as_ptr(),
                     chunk_len,
                 );
+                if copy_len > chunk_len {
+                    std::ptr::write_bytes(dst_ptr.as_ptr().add(chunk_len), 0, copy_len - chunk_len);
+                }
             }
 
             let cmd = self.transfer_cmd;
@@ -938,11 +1157,29 @@ impl VulkanMemory {
                     .map_err(|e| PdfError::Gpu(format!("begin transfer cmd: {e}")))?;
                 let copy = [vk::BufferCopy::default()
                     .src_offset(0)
-                    .dst_offset(dst_base_offset + offset as u64)
-                    .size(chunk_len as u64)];
+                    .dst_offset(dst_off)
+                    .size(copy_len as u64)];
                 self.ctx
                     .device
                     .cmd_copy_buffer(cmd, self.staging_buf.buffer, dst_buffer, &copy);
+                if self.ctx.transfer_family_index == self.ctx.gfx_family_index {
+                    let b = [vk::BufferMemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(
+                            vk::PipelineStageFlags2::VERTEX_SHADER
+                                | vk::PipelineStageFlags2::FRAGMENT_SHADER
+                                | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                        )
+                        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
+                        .buffer(dst_buffer)
+                        .offset(dst_off)
+                        .size(copy_len as u64)];
+                    self.ctx.device.cmd_pipeline_barrier2(
+                        cmd,
+                        &vk::DependencyInfo::default().buffer_memory_barriers(&b),
+                    );
+                }
                 self.ctx
                     .device
                     .end_command_buffer(cmd)
@@ -972,11 +1209,243 @@ impl VulkanMemory {
     where
         I: IntoIterator<Item = &'a TransducedImage>,
     {
-        let mut slots = Vec::new();
+        let imgs: Vec<&'a TransducedImage> = images.into_iter().collect();
+        let (slots, _uvs, desc_updates, sig) =
+            self.ensure_all_images_with_atlas(&imgs, imgs.len(), 0)?;
+        Ok((slots, desc_updates, sig))
+    }
+
+    /// Ensure all page images (`0..base_image_count`) and trailing tiling tiles
+    /// (`base_image_count..`) live in the persistent bindless texture pool.
+    ///
+    /// When a page has more unique `Rgba8` images than fit inside `max_rgba_slots` (e.g.
+    /// descriptor-constrained adapters like MoltenVK with `maxPerSetDescriptors = 1212` on pages
+    /// containing 500–10,000+ distinct stencil/bitmap images), packable `ImageQuad` `Rgba8` images
+    /// are automatically FFDH shelf-packed into power-of-two `RGBA8` atlas textures and returned
+    /// with exact texel-aligned normalized UV rects `[u0, v0, u1, v1]` for `PaintShadingRecord::params0`!
+    #[allow(clippy::type_complexity)]
+    pub fn ensure_all_images_with_atlas(
+        &mut self,
+        images: &[&TransducedImage],
+        base_image_count: usize,
+        reserved_smask_layers: u32,
+    ) -> Result<(Vec<u32>, HashMap<u32, [f32; 4]>, u32, Option<u64>)> {
+        let mut slots = vec![WHITE_TEXTURE_SLOT; images.len()];
+        let mut uv_overrides: HashMap<u32, [f32; 4]> = HashMap::new();
         let mut desc_updates = 0u32;
         let mut last_signal: Option<u64> = None;
 
-        for img in images {
+        // Count unique RGBA/16-bit images on this page to decide whether shelf-packing is needed.
+        let avail_rgba = self
+            .bindless
+            .max_rgba_slots
+            .saturating_sub(FIRST_DYNAMIC_RGBA_SLOT)
+            .saturating_sub(reserved_smask_layers)
+            .saturating_sub(8) as usize;
+
+        let mut unique_rgba_keys: std::collections::HashSet<(u64, u32, u32, u8)> =
+            std::collections::HashSet::new();
+        let mut packable_indices: Vec<usize> = Vec::new();
+        let atlas_max_dim = self.ctx.caps.max_image_dimension_2d.clamp(512, 4096);
+        let max_pack_item = (atlas_max_dim / 2).min(2048);
+        for (idx, img) in images.iter().enumerate() {
+            match img {
+                TransducedImage::Rgba8 { width, height, .. } => {
+                    unique_rgba_keys.insert((img.content_hash(), *width, *height, 0));
+                    if idx < base_image_count && *width <= max_pack_item && *height <= max_pack_item
+                    {
+                        packable_indices.push(idx);
+                    }
+                }
+                TransducedImage::Rgba16Straight { width, height, .. } => {
+                    unique_rgba_keys.insert((img.content_hash(), *width, *height, 2));
+                }
+                TransducedImage::Bilevel1Bpp { .. } => {}
+            }
+        }
+
+        let mut packed_mask = vec![false; images.len()];
+        if unique_rgba_keys.len() > avail_rgba && !packable_indices.is_empty() {
+            // Deduplicate packable RGBA8 images by `(hash, w, h)` and FFDH shelf-pack into
+            // power-of-two atlas textures (exact IEEE-754 power-of-two division -> bit-exact
+            // `round(params0 * dims)` in `abi.glsl` with zero texel bleeding!).
+            let mut uniq_map: HashMap<(u64, u32, u32), usize> =
+                HashMap::with_capacity(packable_indices.len());
+            let mut uniq_imgs: Vec<(u32, u32, &[u8])> = Vec::new();
+            let mut idx_to_uid: Vec<(usize, usize)> = Vec::with_capacity(packable_indices.len());
+
+            for &img_idx in &packable_indices {
+                if let TransducedImage::Rgba8 {
+                    width,
+                    height,
+                    data,
+                    ..
+                } = images[img_idx]
+                {
+                    let key = (images[img_idx].content_hash(), *width, *height);
+                    let uid = *uniq_map.entry(key).or_insert_with(|| {
+                        let id = uniq_imgs.len();
+                        uniq_imgs.push(((*width).max(1), (*height).max(1), data.as_slice()));
+                        id
+                    });
+                    idx_to_uid.push((img_idx, uid));
+                    packed_mask[img_idx] = true;
+                }
+            }
+
+            let mut order: Vec<usize> = (0..uniq_imgs.len()).collect();
+            order.sort_unstable_by(|&a, &b| {
+                uniq_imgs[b]
+                    .1
+                    .cmp(&uniq_imgs[a].1)
+                    .then_with(|| uniq_imgs[b].0.cmp(&uniq_imgs[a].0))
+            });
+
+            #[derive(Copy, Clone, Default)]
+            struct AtlasTile {
+                page: usize,
+                x: u32,
+                y: u32,
+                w: u32,
+                h: u32,
+            }
+            let mut placements = vec![AtlasTile::default(); uniq_imgs.len()];
+            let mut page_dims: Vec<(u32, u32)> = Vec::new();
+            let mut cur_page = 0usize;
+            let mut cur_x = 0u32;
+            let mut cur_y = 0u32;
+            let mut shelf_h = 0u32;
+            let mut used_w = 0u32;
+            let mut used_h = 0u32;
+
+            for &uid in &order {
+                let (iw, ih, _) = uniq_imgs[uid];
+                if cur_x > 0 && cur_x + iw > atlas_max_dim {
+                    cur_x = 0;
+                    cur_y += shelf_h;
+                    shelf_h = 0;
+                }
+                if cur_y + ih > atlas_max_dim {
+                    let pw = used_w.next_power_of_two().clamp(64, atlas_max_dim);
+                    let ph = used_h.next_power_of_two().clamp(64, atlas_max_dim);
+                    page_dims.push((pw, ph));
+                    cur_page += 1;
+                    cur_x = 0;
+                    cur_y = 0;
+                    shelf_h = 0;
+                    used_w = 0;
+                    used_h = 0;
+                }
+                placements[uid] = AtlasTile {
+                    page: cur_page,
+                    x: cur_x,
+                    y: cur_y,
+                    w: iw,
+                    h: ih,
+                };
+                cur_x += iw;
+                shelf_h = shelf_h.max(ih);
+                used_w = used_w.max(cur_x);
+                used_h = used_h.max(cur_y + shelf_h);
+            }
+            if used_w > 0 && used_h > 0 {
+                let pw = used_w.next_power_of_two().clamp(64, atlas_max_dim);
+                let ph = used_h.next_power_of_two().clamp(64, atlas_max_dim);
+                page_dims.push((pw, ph));
+            }
+
+            let num_pages = page_dims.len();
+            let mut page_bufs: Vec<Vec<u8>> = page_dims
+                .iter()
+                .map(|&(pw, ph)| vec![0u8; (pw as usize) * (ph as usize) * 4])
+                .collect();
+            for (uid, &(iw, ih, src)) in uniq_imgs.iter().enumerate() {
+                let pl = placements[uid];
+                if pl.page >= num_pages {
+                    continue;
+                }
+                let pw = page_dims[pl.page].0 as usize;
+                let dst = &mut page_bufs[pl.page];
+                let row_bytes = (iw as usize) * 4;
+                for y in 0..(ih as usize) {
+                    let s0 = y * row_bytes;
+                    let d0 = ((pl.y as usize + y) * pw + pl.x as usize) * 4;
+                    if s0 + row_bytes <= src.len() && d0 + row_bytes <= dst.len() {
+                        dst[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+                    }
+                }
+            }
+
+            let cur_epoch = self.bindless.current_epoch;
+            let mut page_bindless_slots = vec![WHITE_TEXTURE_SLOT; num_pages];
+            for p_idx in 0..num_pages {
+                let (pw, ph) = page_dims[p_idx];
+                let pixels = &page_bufs[p_idx];
+                let hash = hash_bytes_fnv1a(pixels);
+                let key = (hash, pw, ph, 4u8);
+                if let Some(&slot) = self.bindless.cache.get(&key) {
+                    if let Some(e) = self.bindless.rgba_entries.get_mut(&slot) {
+                        e.last_used_epoch = cur_epoch;
+                    }
+                    page_bindless_slots[p_idx] = slot;
+                    continue;
+                }
+                let Some(slot) = self.alloc_rgba_slot()? else {
+                    continue;
+                };
+                let alloc_img = self.create_optimal_image(
+                    "pedefeitor_bindless_rgba8_atlas",
+                    pw,
+                    ph,
+                    vk::Format::R8G8B8A8_UNORM,
+                    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+                )?;
+                let sig = self.upload_image_bytes_async(&alloc_img, pixels, pw, ph)?;
+                last_signal = sig.or(last_signal);
+                self.write_bindless_sampled_image(
+                    0,
+                    slot,
+                    alloc_img.view,
+                    self.bindless.linear_sampler,
+                );
+                self.bindless.rgba_entries.insert(
+                    slot,
+                    BindlessSlotEntry {
+                        key,
+                        img: alloc_img,
+                        last_used_epoch: cur_epoch,
+                    },
+                );
+                self.bindless.cache.insert(key, slot);
+                desc_updates += 1;
+                page_bindless_slots[p_idx] = slot;
+            }
+
+            for &(img_idx, uid) in &idx_to_uid {
+                let pl = placements[uid];
+                if pl.page < num_pages {
+                    let (pw, ph) = page_dims[pl.page];
+                    let inv_w = 1.0 / (pw as f32);
+                    let inv_h = 1.0 / (ph as f32);
+                    slots[img_idx] = page_bindless_slots[pl.page];
+                    uv_overrides.insert(
+                        img_idx as u32,
+                        [
+                            pl.x as f32 * inv_w,
+                            pl.y as f32 * inv_h,
+                            (pl.x + pl.w) as f32 * inv_w,
+                            (pl.y + pl.h) as f32 * inv_h,
+                        ],
+                    );
+                }
+            }
+        }
+
+        let cur_epoch = self.bindless.current_epoch;
+        for (idx, img) in images.iter().enumerate() {
+            if packed_mask[idx] {
+                continue;
+            }
             let hash = img.content_hash();
             match img {
                 TransducedImage::Rgba8 {
@@ -987,15 +1456,16 @@ impl VulkanMemory {
                 } => {
                     let key = (hash, *width, *height, 0u8);
                     if let Some(&slot) = self.bindless.cache.get(&key) {
-                        slots.push(slot);
+                        if let Some(e) = self.bindless.rgba_entries.get_mut(&slot) {
+                            e.last_used_epoch = cur_epoch;
+                        }
+                        slots[idx] = slot;
                         continue;
                     }
-                    let slot = self.bindless.next_rgba_slot;
-                    if slot >= self.bindless.max_rgba_slots {
-                        slots.push(WHITE_TEXTURE_SLOT);
+                    let Some(slot) = self.alloc_rgba_slot()? else {
+                        slots[idx] = WHITE_TEXTURE_SLOT;
                         continue;
-                    }
-                    self.bindless.next_rgba_slot += 1;
+                    };
 
                     let alloc_img = self.create_optimal_image(
                         "pedefeitor_bindless_rgba8",
@@ -1017,10 +1487,17 @@ impl VulkanMemory {
                         alloc_img.view,
                         self.bindless.linear_sampler,
                     );
-                    self.bindless.owned_images.push(alloc_img);
+                    self.bindless.rgba_entries.insert(
+                        slot,
+                        BindlessSlotEntry {
+                            key,
+                            img: alloc_img,
+                            last_used_epoch: cur_epoch,
+                        },
+                    );
                     self.bindless.cache.insert(key, slot);
                     desc_updates += 1;
-                    slots.push(slot);
+                    slots[idx] = slot;
                 }
                 TransducedImage::Rgba16Straight {
                     width,
@@ -1030,15 +1507,16 @@ impl VulkanMemory {
                 } => {
                     let key = (hash, *width, *height, 2u8);
                     if let Some(&slot) = self.bindless.cache.get(&key) {
-                        slots.push(slot);
+                        if let Some(e) = self.bindless.rgba_entries.get_mut(&slot) {
+                            e.last_used_epoch = cur_epoch;
+                        }
+                        slots[idx] = slot;
                         continue;
                     }
-                    let slot = self.bindless.next_rgba_slot;
-                    if slot >= self.bindless.max_rgba_slots {
-                        slots.push(WHITE_TEXTURE_SLOT);
+                    let Some(slot) = self.alloc_rgba_slot()? else {
+                        slots[idx] = WHITE_TEXTURE_SLOT;
                         continue;
-                    }
-                    self.bindless.next_rgba_slot += 1;
+                    };
 
                     let alloc_img = self.create_optimal_image(
                         "pedefeitor_bindless_rgba16u",
@@ -1061,10 +1539,17 @@ impl VulkanMemory {
                         alloc_img.view,
                         self.bindless.nearest_sampler,
                     );
-                    self.bindless.owned_images.push(alloc_img);
+                    self.bindless.rgba_entries.insert(
+                        slot,
+                        BindlessSlotEntry {
+                            key,
+                            img: alloc_img,
+                            last_used_epoch: cur_epoch,
+                        },
+                    );
                     self.bindless.cache.insert(key, slot);
                     desc_updates += 1;
-                    slots.push(slot);
+                    slots[idx] = slot;
                 }
                 TransducedImage::Bilevel1Bpp {
                     width: _,
@@ -1077,15 +1562,16 @@ impl VulkanMemory {
                     let h_px = (*height).max(1);
                     let key = (hash, w, h_px, 1u8);
                     if let Some(&slot) = self.bindless.cache.get(&key) {
-                        slots.push(slot);
+                        if let Some(e) = self.bindless.bitplane_entries.get_mut(&slot) {
+                            e.last_used_epoch = cur_epoch;
+                        }
+                        slots[idx] = slot;
                         continue;
                     }
-                    let slot = self.bindless.next_bitplane_slot;
-                    if slot >= self.bindless.max_bitplane_slots {
-                        slots.push(0);
+                    let Some(slot) = self.alloc_bitplane_slot()? else {
+                        slots[idx] = 0;
                         continue;
-                    }
-                    self.bindless.next_bitplane_slot += 1;
+                    };
 
                     let alloc_img = self.create_optimal_image(
                         "pedefeitor_bindless_1bpp_r8u",
@@ -1103,15 +1589,22 @@ impl VulkanMemory {
                         alloc_img.view,
                         self.bindless.nearest_sampler,
                     );
-                    self.bindless.owned_images.push(alloc_img);
+                    self.bindless.bitplane_entries.insert(
+                        slot,
+                        BindlessSlotEntry {
+                            key,
+                            img: alloc_img,
+                            last_used_epoch: cur_epoch,
+                        },
+                    );
                     self.bindless.cache.insert(key, slot);
                     desc_updates += 1;
-                    slots.push(slot);
+                    slots[idx] = slot;
                 }
             }
         }
 
-        Ok((slots, desc_updates, last_signal))
+        Ok((slots, uv_overrides, desc_updates, last_signal))
     }
 
     /// Upload packed `R8_UNORM` soft-mask atlas layers into bindless `u_textures[]` slots
@@ -1129,6 +1622,7 @@ impl VulkanMemory {
         let mut layer_slots = Vec::with_capacity(atlas.layers as usize);
         let mut desc_updates = 0u32;
         let mut last_signal: Option<u64> = None;
+        let cur_epoch = self.bindless.current_epoch;
 
         for layer in 0..(atlas.layers as usize) {
             let start = layer * layer_bytes;
@@ -1137,15 +1631,16 @@ impl VulkanMemory {
             let hash = hash_bytes_fnv1a(slice);
             let key = (hash, w, h, 3u8);
             if let Some(&slot) = self.bindless.cache.get(&key) {
+                if let Some(e) = self.bindless.rgba_entries.get_mut(&slot) {
+                    e.last_used_epoch = cur_epoch;
+                }
                 layer_slots.push(slot);
                 continue;
             }
-            let slot = self.bindless.next_rgba_slot;
-            if slot >= self.bindless.max_rgba_slots {
+            let Some(slot) = self.alloc_rgba_slot()? else {
                 layer_slots.push(WHITE_TEXTURE_SLOT);
                 continue;
-            }
-            self.bindless.next_rgba_slot += 1;
+            };
 
             let alloc_img = self.create_optimal_image(
                 "pedefeitor_bindless_smask_r8",
@@ -1162,7 +1657,14 @@ impl VulkanMemory {
                 alloc_img.view,
                 self.bindless.nearest_sampler,
             );
-            self.bindless.owned_images.push(alloc_img);
+            self.bindless.rgba_entries.insert(
+                slot,
+                BindlessSlotEntry {
+                    key,
+                    img: alloc_img,
+                    last_used_epoch: cur_epoch,
+                },
+            );
             self.bindless.cache.insert(key, slot);
             desc_updates += 1;
             layer_slots.push(slot);
@@ -1293,9 +1795,11 @@ impl VulkanMemory {
                 );
 
                 if is_last {
-                    // Use TRANSFER -> ALL_COMMANDS barrier (transfer queue may lack FRAGMENT_SHADER stage!)
+                    // Transition uploaded textures for both FRAGMENT_SHADER and COMPUTE_SHADER
+                    // (e.g. `pedefeitor_resolve.comp` sampling soft masks from `u_textures[]`).
                     let dst_stage = if self.ctx.transfer_family_index == self.ctx.gfx_family_index {
                         vk::PipelineStageFlags2::FRAGMENT_SHADER
+                            | vk::PipelineStageFlags2::COMPUTE_SHADER
                     } else {
                         vk::PipelineStageFlags2::NONE
                     };
@@ -1365,6 +1869,12 @@ impl Drop for VulkanMemory {
         // Destroy all images & buffers cleanly before `self.allocator` drops!
         for img in self.bindless.owned_images.drain(..) {
             img.destroy(&self.ctx.device, &mut self.allocator);
+        }
+        for (_, entry) in self.bindless.rgba_entries.drain() {
+            entry.img.destroy(&self.ctx.device, &mut self.allocator);
+        }
+        for (_, entry) in self.bindless.bitplane_entries.drain() {
+            entry.img.destroy(&self.ctx.device, &mut self.allocator);
         }
         unsafe {
             self.ctx

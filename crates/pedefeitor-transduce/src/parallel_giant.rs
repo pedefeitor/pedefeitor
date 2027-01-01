@@ -3056,9 +3056,89 @@ fn find_head_cut_after(slice: &[u8], after_pos: usize) -> Option<usize> {
     find_safe_seam_cut(&slice[pos..]).map(|rel| pos + rel)
 }
 
-/// Transduce already-decompressed monolithic stream chunks (`Vec<Vec<u8>>`) in parallel across all
-/// primary cores. Returns `Ok(true)` if handled cleanly, or `Ok(false)` to fall back to sequential
-/// `L1InflateStream` without modifying `page`!
+#[inline]
+fn is_state_parallel_clean(state: &StreamTransduceState) -> bool {
+    state.operands.is_empty()
+        && state.path.is_empty()
+        && state.pending_clip.is_none()
+        && state.oc_hidden_depth == 0
+        && !state.text_clip.active
+        && state.gs.group_slot == 0
+        && !state.gs.in_knockout_group
+        && state.gs.smask_idx.is_none()
+        && state.gs.soft_mask.is_none()
+        && state.gs.fill_pattern.is_none()
+        && state.gs.stroke_pattern.is_none()
+        && state.stack.iter().all(|f| {
+            f.group_slot == 0
+                && !f.in_knockout_group
+                && f.smask_idx.is_none()
+                && f.soft_mask.is_none()
+                && f.fill_pattern.is_none()
+                && f.stroke_pattern.is_none()
+        })
+}
+
+/// Split an oversized slice (`> max_slice_bytes`) at safe PDF statement/subpath seams.
+fn split_into_balanced_slices<'a>(
+    raw_slices: &[&'a [u8]],
+    max_slice_bytes: usize,
+) -> Vec<&'a [u8]> {
+    let mut slices: Vec<&'a [u8]> = Vec::with_capacity(raw_slices.len() * 2);
+    for &sl in raw_slices {
+        if sl.is_empty() {
+            continue;
+        }
+        if sl.len() <= max_slice_bytes {
+            slices.push(sl);
+        } else {
+            let n_sub = sl.len().div_ceil(max_slice_bytes);
+            let mut prev = 0usize;
+            for p in 1..n_sub {
+                let target = (sl.len() * p) / n_sub;
+                if target > prev
+                    && target < sl.len()
+                    && let Some(rel) = find_safe_seam_cut(&sl[target..])
+                {
+                    let cut = target + rel;
+                    if cut > prev && cut < sl.len() {
+                        slices.push(&sl[prev..cut]);
+                        prev = cut;
+                    }
+                }
+            }
+            if prev < sl.len() {
+                slices.push(&sl[prev..]);
+            }
+        }
+    }
+    slices
+}
+
+/// Transduce an uncompressed monolithic content slice (`>= 4 MiB`, zero-copy) in parallel across
+/// all primary cores by partitioning into sequential barrier chunks and parallel clean spans.
+pub fn transduce_parallel_giant_raw(
+    raw: &[u8],
+    state: &mut StreamTransduceState,
+    res: &dyn TransduceResources,
+    atlas: &BandCurveAtlas,
+    page: &mut TransducedPage,
+    limits: &RenderLimits,
+) -> Result<bool> {
+    if raw.len() < 4 * 1024 * 1024 {
+        return Ok(false);
+    }
+    const MAX_SLICE_BYTES: usize = 8 * 1024 * 1024;
+    let slices = split_into_balanced_slices(&[raw], MAX_SLICE_BYTES);
+    if slices.len() < 2 {
+        return Ok(false);
+    }
+    transduce_parallel_slices(slices, state, res, atlas, page, limits)
+}
+
+/// Transduce already-decompressed monolithic stream chunks (`Vec<InflateChunkBuf>`) in parallel
+/// across all primary cores. Never discards/re-inflates on interior barriers: partitions chunks
+/// into sequential barrier slices interleaved with Rayon parallel prefix-sum spans!
 pub fn transduce_parallel_giant_chunks(
     chunks: &mut [pedefeitor_codec::InflateChunkBuf],
     state: &mut StreamTransduceState,
@@ -3083,31 +3163,53 @@ pub fn transduce_parallel_giant_chunks(
         starts[i] = cut;
     }
 
-    let mut raw_slices: Vec<&[u8]> = chunks
+    let raw_slices: Vec<&[u8]> = chunks
         .iter()
         .enumerate()
         .map(|(i, c)| &c[starts[i]..])
         .collect();
 
-    // Fast pre-trim of tiny head/tail barrier wrappers (`<= 32 KiB` at stream start/end) BEFORE Step 1
-    // so we never re-summarize 50 MiB of chunk 0 and chunk k-1!
+    const MAX_SLICE_BYTES: usize = 8 * 1024 * 1024;
+    let slices = split_into_balanced_slices(&raw_slices, MAX_SLICE_BYTES);
+    if slices.is_empty() {
+        return Ok(true);
+    }
+    transduce_parallel_slices(slices, state, res, atlas, page, limits)
+}
+
+/// Unified span executor over already-inflated statement-aligned `slices`.
+/// Executes isolated barrier slices sequentially in-place (zero re-inflation!) and runs every
+/// maximal contiguous span of `>= 2` barrier-free slices in parallel across all P-cores.
+fn transduce_parallel_slices(
+    mut slices: Vec<&[u8]>,
+    state: &mut StreamTransduceState,
+    res: &dyn TransduceResources,
+    atlas: &BandCurveAtlas,
+    page: &mut TransducedPage,
+    limits: &RenderLimits,
+) -> Result<bool> {
+    // Fast pre-trim of tiny head/tail barrier wrappers (`<= 64 KiB` at stream start/end) so a
+    // preamble/epilogue wrapper never forces an entire 8 MiB leading/trailing chunk sequential!
     let mut head_slice: Option<&[u8]> = None;
     let mut tail_slice: Option<&[u8]> = None;
-    if raw_slices[0].len() > 64 * 1024 {
-        let probe_len = raw_slices[0].len().min(65_536);
-        let probe_sum = summarize_giant_chunk(&raw_slices[0][..probe_len]);
+    if let Some(first) = slices.first_mut()
+        && first.len() > 64 * 1024
+    {
+        let probe_len = first.len().min(65_536);
+        let probe_sum = summarize_giant_chunk(&first[..probe_len]);
         if probe_sum.has_barrier
             && let Some(after) = probe_sum.last_barrier_pos
-            && let Some(hcut) = find_head_cut_after(raw_slices[0], after)
-            && hcut < raw_slices[0].len()
+            && let Some(hcut) = find_head_cut_after(first, after)
+            && hcut < first.len()
         {
-            head_slice = Some(&raw_slices[0][..hcut]);
-            raw_slices[0] = &raw_slices[0][hcut..];
+            head_slice = Some(&first[..hcut]);
+            *first = &first[hcut..];
         }
     }
-    if raw_slices[k - 1].len() > 64 * 1024 {
-        let sl = raw_slices[k - 1];
-        // Locate a clean boundary roughly `64 KiB` before EOF to probe only the tail!
+    if let Some(last) = slices.last_mut()
+        && last.len() > 64 * 1024
+    {
+        let sl = *last;
         let approx = sl.len().saturating_sub(65_536);
         if let Some(rel) = find_safe_seam_cut(&sl[approx..]) {
             let probe_start = approx + rel;
@@ -3117,40 +3219,10 @@ pub fn transduce_parallel_giant_chunks(
                 && let Some(tcut) = find_tail_cut_before(sl, probe_start + rel_first)
             {
                 tail_slice = Some(&sl[tcut..]);
-                raw_slices[k - 1] = &sl[..tcut];
+                *last = &sl[..tcut];
             }
         }
     }
-
-    // Sub-split any oversized chunks (`> 8 MiB`, e.g. high-compression-ratio stream segments)
-    // at safe subpath seams so all worker cores get balanced `~6..8 MiB` work items!
-    const MAX_SLICE_BYTES: usize = 8 * 1024 * 1024;
-    let mut slices: Vec<&[u8]> = Vec::with_capacity(k * 2);
-    for &sl in &raw_slices {
-        if sl.len() <= MAX_SLICE_BYTES {
-            slices.push(sl);
-        } else {
-            let n_sub = sl.len().div_ceil(MAX_SLICE_BYTES);
-            let mut prev = 0usize;
-            for p in 1..n_sub {
-                let target = (sl.len() * p) / n_sub;
-                if target > prev
-                    && target < sl.len()
-                    && let Some(rel) = find_safe_seam_cut(&sl[target..])
-                {
-                    let cut = target + rel;
-                    if cut > prev && cut < sl.len() {
-                        slices.push(&sl[prev..cut]);
-                        prev = cut;
-                    }
-                }
-            }
-            if prev < sl.len() {
-                slices.push(&sl[prev..]);
-            }
-        }
-    }
-    let k = slices.len();
 
     // Step 1: Parallel chunk summary across all balanced `<= 8 MiB` slices!
     let mut summaries: Vec<GiantChunkSummary> = pedefeitor_core::pools::install_p_cores(|| {
@@ -3160,287 +3232,284 @@ pub fn transduce_parallel_giant_chunks(
             .collect()
     });
 
-    // Interior chunks `1..k-1` MUST be barrier-free; chunk `0` and chunk `k-1` fallback split if
-    // a barrier lay outside the fast 64 KiB head/tail probe!
-    if summaries[1..k - 1].iter().any(|s| s.has_barrier) {
-        return Ok(false);
-    }
-
+    // If a barrier lies inside chunk 0 or chunk k-1 beyond the 64 KiB probe, trim it into
+    // `head_slice` / `tail_slice` if reasonably sized (`<= 2 MiB`) so the rest joins the span!
+    let k = slices.len();
     let mut re_sum_first = false;
-    if summaries[0].has_barrier {
-        if head_slice.is_some() {
-            return Ok(false);
-        }
+    if k >= 1 && summaries[0].has_barrier && head_slice.is_none() {
         let after = summaries[0].last_barrier_pos.unwrap_or(slices[0].len());
-        let Some(hcut) = find_head_cut_after(slices[0], after) else {
-            return Ok(false);
-        };
-        if hcut > 2 * 1024 * 1024 {
-            return Ok(false);
+        if let Some(hcut) = find_head_cut_after(slices[0], after)
+            && hcut > 0
+            && hcut < slices[0].len()
+            && hcut <= 2 * 1024 * 1024
+        {
+            head_slice = Some(&slices[0][..hcut]);
+            slices[0] = &slices[0][hcut..];
+            re_sum_first = true;
         }
-        head_slice = Some(&slices[0][..hcut]);
-        slices[0] = &slices[0][hcut..];
-        re_sum_first = true;
     }
-
     let mut re_sum_last = false;
-    if summaries[k - 1].has_barrier {
-        if tail_slice.is_some() {
-            return Ok(false);
-        }
+    if k >= 1 && summaries[k - 1].has_barrier && tail_slice.is_none() {
         let before = summaries[k - 1].first_barrier_pos.unwrap_or(0);
-        let Some(tcut) = find_tail_cut_before(slices[k - 1], before) else {
-            return Ok(false);
-        };
-        if slices[k - 1].len() - tcut > 2 * 1024 * 1024 {
-            return Ok(false);
+        if let Some(tcut) = find_tail_cut_before(slices[k - 1], before)
+            && tcut > 0
+            && tcut < slices[k - 1].len()
+            && slices[k - 1].len() - tcut <= 2 * 1024 * 1024
+        {
+            tail_slice = Some(&slices[k - 1][tcut..]);
+            slices[k - 1] = &slices[k - 1][..tcut];
+            re_sum_last = true;
         }
-        tail_slice = Some(&slices[k - 1][tcut..]);
-        slices[k - 1] = &slices[k - 1][..tcut];
-        re_sum_last = true;
     }
     if re_sum_first || re_sum_last {
         let s0 = slices[0];
         let sl = slices[k - 1];
         let (r0, rl) = pedefeitor_core::pools::install_p_cores(|| {
             rayon::join(
-                || {
-                    if re_sum_first {
-                        Some(summarize_giant_chunk(s0))
-                    } else {
-                        None
-                    }
-                },
-                || {
-                    if re_sum_last {
-                        Some(summarize_giant_chunk(sl))
-                    } else {
-                        None
-                    }
-                },
+                || re_sum_first.then(|| summarize_giant_chunk(s0)),
+                || re_sum_last.then(|| summarize_giant_chunk(sl)),
             )
         });
         if let Some(ns0) = r0 {
-            if ns0.has_barrier {
-                return Ok(false);
-            }
             summaries[0] = ns0;
         }
         if let Some(nsl) = rl {
-            if nsl.has_barrier {
-                return Ok(false);
-            }
             summaries[k - 1] = nsl;
         }
     }
 
-    // Run optional `head_slice` sequentially on the main thread (capturing exact entry state & clips!)
-    let mut base_gs = state.gs.clone();
-    let mut base_stack: Vec<GraphicsState> = state.stack.clone();
-    let mut base_clip_depth: u16 = state.active_clip_depth;
-    let mut head_page = if head_slice.is_some() {
-        Some(TransducedPage::new(
-            page.page_width_px(),
-            page.page_height_px(),
-        ))
-    } else {
-        None
-    };
+    // Check DefaultGray/DefaultRGB/DefaultCMYK resources once upfront.
+    let has_default_cs = res.resolve_default_device_cs(0).is_some()
+        || res.resolve_default_device_cs(1).is_some()
+        || res.resolve_default_device_cs(2).is_some();
+
+    let run_sequential_slice =
+        |sl: &[u8], state: &mut StreamTransduceState, page: &mut TransducedPage| -> Result<()> {
+            if sl.is_empty() {
+                return Ok(());
+            }
+            let mut ring = pedefeitor_codec::L1InflateStream::new_raw(sl);
+            transduce_l1_stream(&mut ring, state, res, atlas, page, limits)
+        };
+
+    // Execute optional head preamble sequentially on the already-inflated slice!
     if let Some(hs) = head_slice {
-        let hp = head_page.as_mut().unwrap();
-        let mut st = StreamTransduceState::new(base_gs);
-        st.stack = base_stack;
-        st.active_clip_depth = base_clip_depth;
-        let mut ring = pedefeitor_codec::L1InflateStream::new_raw(hs);
-        transduce_l1_stream(&mut ring, &mut st, res, atlas, hp, limits)?;
-        if !st.path.is_empty() || st.pending_clip.is_some() || st.oc_hidden_depth != 0 {
-            return Ok(false);
-        }
-        st.flush_deferred(hp);
-        base_gs = st.gs;
-        base_stack = st.stack;
-        base_clip_depth = st.active_clip_depth;
+        run_sequential_slice(hs, state, page)?;
     }
 
-    // Pre-resolve every referenced font name on the main thread, then snapshot lock-free font table!
+    if has_default_cs {
+        for &sl in &slices {
+            run_sequential_slice(sl, state, page)?;
+        }
+        if let Some(ts) = tail_slice {
+            run_sequential_slice(ts, state, page)?;
+        }
+        return Ok(true);
+    }
+
+    // Pre-resolve every font referenced in clean chunks and snapshot lock-free font table once!
     let mut any_font = false;
     for s in &summaries {
-        for fname in &s.font_names {
-            any_font = true;
-            let _ = res.resolve_font(fname);
+        if !s.has_barrier {
+            for fname in &s.font_names {
+                any_font = true;
+                let _ = res.resolve_font(fname);
+            }
         }
-    }
-    if res.resolve_default_device_cs(0).is_some()
-        || res.resolve_default_device_cs(1).is_some()
-        || res.resolve_default_device_cs(2).is_some()
-    {
-        return Ok(false);
     }
     let parallel_res_box: Option<Box<dyn TransduceResources + Send + Sync>> = if any_font {
-        match res.snapshot_parallel_text() {
-            Some(b) => Some(b),
-            None => return Ok(false),
-        }
+        res.snapshot_parallel_text()
     } else {
         None
     };
+    let can_parallel_text = !any_font || parallel_res_box.is_some();
     let parallel_res: &(dyn TransduceResources + Sync) = match parallel_res_box.as_deref() {
         Some(r) => r,
         None => &crate::stream::NoTransduceResources,
     };
 
-    // Step 2: Sequential prefix resolution of exact entry GraphicsState stack + open-path `S` split!
     let page_w = page.page_width_px();
     let page_h = page.page_height_px();
-    let mut cur_stack: Vec<GraphicsState> = base_stack;
-    let mut cur_gs = base_gs;
-    let mut cur_clip_depth: u16 = base_clip_depth;
-    let mut entry_states: Vec<(GraphicsState, Vec<GraphicsState>, u16)> = Vec::with_capacity(k);
-    let mut exit_gs: Vec<GraphicsState> = Vec::with_capacity(k);
 
-    for sum in &summaries {
-        entry_states.push((cur_gs.clone(), cur_stack.clone(), cur_clip_depth));
-        let pops = (-sum.min_rel_depth) as usize;
-        for _ in 0..pops {
-            cur_clip_depth = cur_clip_depth.saturating_sub(cur_gs.clip_pushes_in_frame);
-            if let Some(p) = cur_stack.pop() {
-                cur_gs = p;
-            }
+    // Walk chunks `[0..k)`, executing barrier chunks sequentially in-place and launching Rayon
+    // parallel prefix-sum runs on every maximal contiguous clean span of `>= 2` chunks!
+    let mut idx = 0usize;
+    while idx < k {
+        if summaries[idx].has_barrier || !can_parallel_text || !is_state_parallel_clean(state) {
+            run_sequential_slice(slices[idx], state, page)?;
+            idx += 1;
+            continue;
         }
-        if let Some(first) = sum.surviving_frames.first() {
-            first.apply_to(&mut cur_gs, page_w, page_h);
-            if (first.dirty_mask & dirty::TEXT_FONT) != 0 && !first.font_name_raw.is_empty() {
-                cur_gs.text.font_id = parallel_res.resolve_font(&first.font_name_raw);
-            }
-        }
-        for delta in sum.surviving_frames.iter().skip(1) {
-            let mut saved = cur_gs.clone();
-            saved.clip_pushes_in_frame = 0;
-            cur_stack.push(saved);
-            delta.apply_to(&mut cur_gs, page_w, page_h);
-            if (delta.dirty_mask & dirty::TEXT_FONT) != 0 && !delta.font_name_raw.is_empty() {
-                cur_gs.text.font_id = parallel_res.resolve_font(&delta.font_name_raw);
-            }
-        }
-        exit_gs.push(cur_gs.clone());
-    }
-    let final_exit_gs = cur_gs;
-    let final_exit_stack = cur_stack;
-    let final_clip_depth = cur_clip_depth;
 
-    // Validate any open paths spanning chunk boundaries!
-    let mut auto_stroke_at_end = vec![false; k];
-    let mut streaming_hairline_hint = vec![false; k];
-    for i in 0..k {
-        if summaries[i].ends_with_open_path {
-            if summaries[i].open_subpath_incomplete || i + 1 >= k {
-                return Ok(false);
-            }
-            let eg = &exit_gs[i];
-            if eg.blend_mode != PdfBlendMode::Normal
-                || eg.stroke_alpha < 0.999
-                || !eg.dash_array.is_empty()
-                || eg.stroke_pattern.is_some()
-                || eg.smask_idx.is_some()
-            {
-                return Ok(false);
-            }
-            let mut found_s = false;
-            for sum in summaries.iter().take(k).skip(i + 1) {
-                if sum.has_state_before_first_paint {
-                    return Ok(false);
+        let span_start = idx;
+        while idx < k && !summaries[idx].has_barrier {
+            idx += 1;
+        }
+        let span_end = idx;
+        let span_len = span_end - span_start;
+
+        if span_len < 2 {
+            run_sequential_slice(slices[span_start], state, page)?;
+            continue;
+        }
+
+        // Step 2: Sequential prefix resolution of exact entry GraphicsState stack for this span!
+        let mut cur_stack: Vec<GraphicsState> = state.stack.clone();
+        let mut cur_gs = state.gs.clone();
+        let mut cur_clip_depth: u16 = state.active_clip_depth;
+        let mut entry_states: Vec<(GraphicsState, Vec<GraphicsState>, u16)> =
+            Vec::with_capacity(span_len);
+        let mut exit_gs: Vec<GraphicsState> = Vec::with_capacity(span_len);
+
+        for sum in &summaries[span_start..span_end] {
+            entry_states.push((cur_gs.clone(), cur_stack.clone(), cur_clip_depth));
+            let pops = (-sum.min_rel_depth) as usize;
+            for _ in 0..pops {
+                cur_clip_depth = cur_clip_depth.saturating_sub(cur_gs.clip_pushes_in_frame);
+                if let Some(p) = cur_stack.pop() {
+                    cur_gs = p;
                 }
-                if let Some(p_op) = sum.first_paint_op {
-                    if p_op == b'S' {
-                        found_s = true;
-                    }
+            }
+            if let Some(first) = sum.surviving_frames.first() {
+                first.apply_to(&mut cur_gs, page_w, page_h);
+                if (first.dirty_mask & dirty::TEXT_FONT) != 0 && !first.font_name_raw.is_empty() {
+                    cur_gs.text.font_id = parallel_res.resolve_font(&first.font_name_raw);
+                }
+            }
+            for delta in sum.surviving_frames.iter().skip(1) {
+                let mut saved = cur_gs.clone();
+                saved.clip_pushes_in_frame = 0;
+                cur_stack.push(saved);
+                delta.apply_to(&mut cur_gs, page_w, page_h);
+                if (delta.dirty_mask & dirty::TEXT_FONT) != 0 && !delta.font_name_raw.is_empty() {
+                    cur_gs.text.font_id = parallel_res.resolve_font(&delta.font_name_raw);
+                }
+            }
+            exit_gs.push(cur_gs.clone());
+        }
+        let final_exit_gs = cur_gs;
+        let final_exit_stack = cur_stack;
+        let final_clip_depth = cur_clip_depth;
+
+        // Validate any open paths spanning chunk boundaries within this clean span!
+        let mut auto_stroke_at_end = vec![false; span_len];
+        let mut streaming_hairline_hint = vec![false; span_len];
+        let mut span_valid = true;
+        for local_i in 0..span_len {
+            let sum_i = &summaries[span_start + local_i];
+            if sum_i.ends_with_open_path {
+                if sum_i.open_subpath_incomplete || local_i + 1 >= span_len {
+                    span_valid = false;
                     break;
                 }
-                if !sum.ends_with_open_path || sum.open_subpath_incomplete {
-                    return Ok(false);
+                let eg = &exit_gs[local_i];
+                if eg.blend_mode != PdfBlendMode::Normal
+                    || eg.stroke_alpha < 0.999
+                    || !eg.dash_array.is_empty()
+                    || eg.stroke_pattern.is_some()
+                    || eg.smask_idx.is_some()
+                {
+                    span_valid = false;
+                    break;
+                }
+                let mut found_s = false;
+                for sum_next in &summaries[(span_start + local_i + 1)..span_end] {
+                    if sum_next.has_state_before_first_paint {
+                        span_valid = false;
+                        break;
+                    }
+                    if let Some(p_op) = sum_next.first_paint_op {
+                        if p_op == b'S' {
+                            found_s = true;
+                        }
+                        break;
+                    }
+                    if !sum_next.ends_with_open_path || sum_next.open_subpath_incomplete {
+                        span_valid = false;
+                        break;
+                    }
+                }
+                if !span_valid || !found_s {
+                    span_valid = false;
+                    break;
+                }
+                auto_stroke_at_end[local_i] = true;
+                if can_splat_hairline_stroke(eg, 0, 0).is_some() {
+                    streaming_hairline_hint[local_i + 1] = true;
                 }
             }
-            if !found_s {
-                return Ok(false);
-            }
-            auto_stroke_at_end[i] = true;
-            if can_splat_hairline_stroke(eg, 0, 0).is_some() {
-                streaming_hairline_hint[i + 1] = true;
-            }
         }
-    }
 
-    // Step 3: Parallel 16-core fast slice transduction (c0 first, then remaining chunks in order
-    // so the heaviest leading chunk c0 starts at t=0 with zero tail stall!).
-    type ChunkWorkItem<'a> = (usize, &'a [u8], GraphicsState, Vec<GraphicsState>, u16);
-    let work_items: Vec<ChunkWorkItem<'_>> = slices
-        .iter()
-        .zip(entry_states)
-        .enumerate()
-        .map(|(i, (&slice, (gs_in, stack_in, cd_in)))| (i, slice, gs_in, stack_in, cd_in))
-        .collect();
-    let chunk_outs_raw: Result<Vec<(usize, ChunkOut)>> =
-        pedefeitor_core::pools::install_p_cores(|| {
-            work_items
-                .into_par_iter()
-                .map(|(i, slice, gs_in, stack_in, cd_in)| {
-                    let co = transduce_chunk_fast_slice(
-                        slice,
-                        gs_in,
-                        stack_in,
-                        cd_in,
-                        auto_stroke_at_end[i],
-                        streaming_hairline_hint[i],
-                        page_w,
-                        page_h,
-                        parallel_res,
-                        atlas,
-                    )?;
-                    Ok((i, co))
-                })
-                .collect()
-        });
-    let mut chunk_outs_indexed = chunk_outs_raw?;
-    chunk_outs_indexed.sort_unstable_by_key(|(i, _)| *i);
-    let chunk_outs: Vec<ChunkOut> = chunk_outs_indexed.into_iter().map(|(_, co)| co).collect();
-
-    // Step 4: Ordered painter's-order merge (head -> parallel chunks -> tail)!
-    state.flush_deferred(page);
-    if let Some(hp) = head_page {
-        page.merge_from(hp);
-    }
-    let mut pending_canvases: Vec<MicroSplatCanvas> = Vec::new();
-    for co in chunk_outs {
-        if !co.page.instances.is_empty() {
-            if !pending_canvases.is_empty() {
-                merge_and_emit_canvases(&pending_canvases, page);
-                pending_canvases.clear();
+        if !span_valid {
+            // Execute this span sequentially on the already-inflated slices (zero re-inflation!)
+            for &sl in &slices[span_start..span_end] {
+                run_sequential_slice(sl, state, page)?;
             }
-            page.merge_from(co.page);
+            continue;
         }
-        if let Some(c) = co.trailing_canvas {
-            pending_canvases.push(c);
+
+        // Step 3: Parallel multi-core fast slice transduction across the clean span!
+        type ChunkWorkItem<'a> = (usize, &'a [u8], GraphicsState, Vec<GraphicsState>, u16);
+        let work_items: Vec<ChunkWorkItem<'_>> = slices[span_start..span_end]
+            .iter()
+            .zip(entry_states)
+            .enumerate()
+            .map(|(local_i, (&slice, (gs_in, stack_in, cd_in)))| {
+                (local_i, slice, gs_in, stack_in, cd_in)
+            })
+            .collect();
+        let chunk_outs_raw: Result<Vec<(usize, ChunkOut)>> =
+            pedefeitor_core::pools::install_p_cores(|| {
+                work_items
+                    .into_par_iter()
+                    .map(|(local_i, slice, gs_in, stack_in, cd_in)| {
+                        let co = transduce_chunk_fast_slice(
+                            slice,
+                            gs_in,
+                            stack_in,
+                            cd_in,
+                            auto_stroke_at_end[local_i],
+                            streaming_hairline_hint[local_i],
+                            page_w,
+                            page_h,
+                            parallel_res,
+                            atlas,
+                        )?;
+                        Ok((local_i, co))
+                    })
+                    .collect()
+            });
+        let mut chunk_outs_indexed = chunk_outs_raw?;
+        chunk_outs_indexed.sort_unstable_by_key(|(i, _)| *i);
+        let chunk_outs: Vec<ChunkOut> = chunk_outs_indexed.into_iter().map(|(_, co)| co).collect();
+
+        // Step 4: Ordered painter's-order merge into `page` + live state handoff!
+        state.flush_deferred(page);
+        let mut pending_canvases: Vec<MicroSplatCanvas> = Vec::new();
+        for co in chunk_outs {
+            if !co.page.instances.is_empty() {
+                if !pending_canvases.is_empty() {
+                    merge_and_emit_canvases(&pending_canvases, page);
+                    pending_canvases.clear();
+                }
+                page.merge_from(co.page);
+            }
+            if let Some(c) = co.trailing_canvas {
+                pending_canvases.push(c);
+            }
         }
-    }
-    if !pending_canvases.is_empty() {
-        merge_and_emit_canvases(&pending_canvases, page);
+        if !pending_canvases.is_empty() {
+            merge_and_emit_canvases(&pending_canvases, page);
+        }
+
+        state.gs = final_exit_gs;
+        state.stack = final_exit_stack;
+        state.active_clip_depth = final_clip_depth;
     }
 
     // Run optional `tail_slice` sequentially on the main thread!
     if let Some(ts) = tail_slice {
-        let mut st = StreamTransduceState::new(final_exit_gs);
-        st.stack = final_exit_stack;
-        st.active_clip_depth = final_clip_depth;
-        let mut ring = pedefeitor_codec::L1InflateStream::new_raw(ts);
-        transduce_l1_stream(&mut ring, &mut st, res, atlas, page, limits)?;
-        st.flush_deferred(page);
-        state.gs = st.gs;
-        state.stack = st.stack;
-        state.active_clip_depth = st.active_clip_depth;
-    } else {
-        state.gs = final_exit_gs;
-        state.stack = final_exit_stack;
-        state.active_clip_depth = final_clip_depth;
+        run_sequential_slice(ts, state, page)?;
     }
 
     Ok(true)
@@ -3449,6 +3518,41 @@ pub fn transduce_parallel_giant_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_from_previous_stream_finishes_before_parallel_span() {
+        let atlas = BandCurveAtlas::new();
+        let mut page = TransducedPage::new(48, 16);
+        let mut state =
+            StreamTransduceState::new(GraphicsState::initial(Affine2DF64::IDENTITY, 48, 16));
+        let limits = RenderLimits::default();
+        let resources = crate::stream::NoTransduceResources;
+        let mut ring =
+            pedefeitor_codec::L1InflateStream::new_raw(b"1 0 0 rg 0 0 m 16 0 l 16 16 l\n");
+        transduce_l1_stream(
+            &mut ring, &mut state, &resources, &atlas, &mut page, &limits,
+        )
+        .unwrap();
+        assert!(!is_state_parallel_clean(&state));
+        let slices: Vec<&[u8]> = vec![
+            b"0 16 l h f\n",
+            b"0 1 0 rg 16 0 16 16 re f\n",
+            b"0 0 1 rg 32 0 16 16 re f\n",
+        ];
+        assert!(
+            transduce_parallel_slices(slices, &mut state, &resources, &atlas, &mut page, &limits)
+                .unwrap()
+        );
+        assert!(is_state_parallel_clean(&state));
+        let mut rgba = vec![0; 48 * 16 * 4];
+        atlas.with_snapshot(|snap| {
+            crate::cpu_render::render_transduced_page_cpu(&page, snap, &mut rgba)
+        });
+        for (x, expected) in [(8, [255, 0, 0]), (24, [0, 255, 0]), (40, [0, 0, 255])] {
+            let off = (8 * 48 + x) * 4;
+            assert_eq!(rgba[off..off + 3], expected);
+        }
+    }
 
     #[test]
     fn closed_large_polygon_with_thin_stroke_state_still_fills_on_f() {

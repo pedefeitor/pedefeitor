@@ -41,6 +41,15 @@ void main() {
     uint out_col_slot = rpc.out_slots_packed & 0xFFFFu;
     uint out_fg_slot  = rpc.out_slots_packed >> 16u;
 
+    // op_mode == 4: ISO 32000-1 §11.4.2 transparent Page Group -> opaque paper backdrop resolve.
+    if (op_mode == 4u) {
+        vec4 pg = imageLoad(u_rw_targets[out_col_slot], coord);
+        vec4 bg = unpack_premul_rgba8(meta_bg_rgba8(rpc.paints_bda));
+        vec4 resolved = clamp(pg + bg * (1.0 - pg.a), vec4(0.0), vec4(1.0));
+        imageStore(u_rw_targets[out_col_slot], coord, resolved);
+        return;
+    }
+
     bool to_group = (op_mode == 1u || op_mode == 3u);
     vec4 dst_col = to_group
         ? imageLoad(u_rw_f16[nonuniformEXT(rpc.dst_col_in_slot)], coord)

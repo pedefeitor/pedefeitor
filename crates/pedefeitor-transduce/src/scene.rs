@@ -696,6 +696,10 @@ pub struct TransducedPage {
     /// When true (CPU rasterizer target), route large vector paths directly to exact `f32`
     /// analytical `DirectPathData` (`SparseTileCov`) instead of compiling into `BandCurveAtlas`.
     pub prefer_cpu_direct_paths: bool,
+    /// Host memory budget (bytes) enforced against unbounded scene growth (e.g. Form DAG bombs).
+    pub max_page_scene_bytes: usize,
+    /// O(1) `Arc`-pointer deduplication cache `(data_ptr, width, height, tag) -> images[idx]`.
+    image_ptr_dedup: HashMap<(usize, u32, u32, u8), u32>,
 }
 
 impl TransducedPage {
@@ -733,6 +737,53 @@ impl TransducedPage {
             slug_atlas_hits: 0,
             slug_atlas_misses: 0,
             prefer_cpu_direct_paths: false,
+            max_page_scene_bytes: usize::MAX,
+            image_ptr_dedup: HashMap::new(),
+        }
+    }
+
+    /// Fast O(1) estimate of host memory (bytes) currently occupied by this page's scene slabs.
+    #[inline]
+    pub fn estimated_scene_bytes(&self) -> usize {
+        self.instances
+            .len()
+            .saturating_mul(core::mem::size_of::<PrimitiveInstance>())
+            .saturating_add(
+                self.transforms
+                    .len()
+                    .saturating_mul(core::mem::size_of::<TransformEntry>()),
+            )
+            .saturating_add(
+                self.paints
+                    .len()
+                    .saturating_mul(core::mem::size_of::<PaintShadingRecord>()),
+            )
+            .saturating_add(
+                self.shading_colors
+                    .len()
+                    .saturating_mul(core::mem::size_of::<ShadingColorEntry>()),
+            )
+            .saturating_add(
+                self.clip_segs_f32
+                    .len()
+                    .saturating_mul(core::mem::size_of::<ClipSegF32>()),
+            )
+            .saturating_add(self.instance_smasks.len().saturating_mul(2))
+    }
+
+    /// Enforce `max_page_scene_bytes` (plus an optional prospective batch of `extra_instances`).
+    #[inline]
+    pub fn check_scene_budget(&self, extra_instances: usize) -> Result<()> {
+        if self.max_page_scene_bytes == usize::MAX {
+            return Ok(());
+        }
+        let extra = extra_instances.saturating_mul(
+            core::mem::size_of::<PrimitiveInstance>() + core::mem::size_of::<TransformEntry>(),
+        );
+        if self.estimated_scene_bytes().saturating_add(extra) > self.max_page_scene_bytes {
+            Err(PdfError::LimitExceeded("max_page_scene_bytes"))
+        } else {
+            Ok(())
         }
     }
 
@@ -759,6 +810,7 @@ impl TransducedPage {
         self.paints.clear();
         self.shading_colors.clear();
         self.images.clear();
+        self.image_ptr_dedup.clear();
         self.soft_masks.clear();
         self.instance_smasks.clear();
         self.active_smask_idx = None;
@@ -817,6 +869,7 @@ impl TransducedPage {
         self.shading_colors
             .extend_from_slice(other.shading_colors.as_slice());
         self.images.append(&mut other.images);
+        self.image_ptr_dedup.clear();
         self.soft_masks.append(&mut other.soft_masks);
         self.group_metas.append(&mut other.group_metas);
         self.direct_paths.append(&mut other.direct_paths);
@@ -954,11 +1007,44 @@ impl TransducedPage {
         idx
     }
 
-    /// Append a `TransducedImage` and return its image table index.
+    /// Append a `TransducedImage` (deduplicating repeated clones backed by the same `Arc` buffer
+    /// in O(1)) and return its image table index.
     #[inline]
     pub fn push_image(&mut self, img: TransducedImage) -> u32 {
+        let key = match &img {
+            TransducedImage::Rgba8 {
+                width,
+                height,
+                data,
+                ..
+            } => (Arc::as_ptr(data) as usize, *width, *height, 0u8),
+            TransducedImage::Rgba16Straight {
+                width,
+                height,
+                data,
+                ..
+            } => (Arc::as_ptr(data) as usize, *width, *height, 1u8),
+            TransducedImage::Bilevel1Bpp {
+                width,
+                height,
+                black_is_1,
+                data,
+                ..
+            } => (
+                Arc::as_ptr(data) as usize,
+                *width,
+                *height,
+                2u8 + u8::from(*black_is_1),
+            ),
+        };
+        if let Some(&existing) = self.image_ptr_dedup.get(&key)
+            && (existing as usize) < self.images.len()
+        {
+            return existing;
+        }
         let idx = self.images.len() as u32;
         self.images.push(img);
+        self.image_ptr_dedup.insert(key, idx);
         idx
     }
 
@@ -1985,6 +2071,9 @@ impl TransducedPage {
         let end = (template.instance_range.end as usize).min(self.instances.len());
         if start >= end {
             return true;
+        }
+        if self.check_scene_budget(end - start).is_err() {
+            return false;
         }
         // Do not replay templates that contain sidecar extras (DirectPath, TilingPattern, GroupPush/Pop)
         // or per-instance soft masks, since those reference absolute coordinates / sidecar tables.

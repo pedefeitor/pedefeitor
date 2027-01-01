@@ -135,8 +135,17 @@ impl<'a> MeshColorMap<'a> {
             } => {
                 let u =
                     ((comps.first().copied().unwrap_or(0.0) - *cmin) * *inv_span).clamp(0.0, 1.0);
-                let idx = (u * (lut.len() - 1) as f32 + 0.5) as usize;
-                lut[idx.min(lut.len() - 1)]
+                let fidx = u * (lut.len() - 1) as f32;
+                let i0 = (fidx.floor() as usize).min(lut.len() - 1);
+                let i1 = (i0 + 1).min(lut.len() - 1);
+                let t = fidx - i0 as f32;
+                let c0 = lut[i0];
+                let c1 = lut[i1];
+                [
+                    (c0[0] as f32 + (c1[0] as f32 - c0[0] as f32) * t + 0.5) as u8,
+                    (c0[1] as f32 + (c1[1] as f32 - c0[1] as f32) * t + 0.5) as u8,
+                    (c0[2] as f32 + (c1[2] as f32 - c0[2] as f32) * t + 0.5) as u8,
+                ]
             }
             Self::General {
                 nc,
@@ -477,7 +486,7 @@ pub fn stream_rasterize_patch_mesh_type6_7(
     let mut prev_cols = [[0.0f32; 4]; 4];
     let mut have_prev = false;
     let mut drew_any = background_rgb.is_some();
-    let mut grid_v = [[MeshVertex::default(); 17]; 17];
+    let mut grid_v = [[MeshVertex::default(); 33]; 33];
 
     const MAX_PATCHES: usize = 1_000_000;
     let mut patches = 0usize;
@@ -613,8 +622,10 @@ pub fn stream_rasterize_patch_mesh_type6_7(
             4
         } else if max_span <= 64.0 {
             8
-        } else {
+        } else if max_span <= 160.0 {
             16
+        } else {
+            32
         };
 
         let mut g = [[(0.0f32, 0.0f32); 4]; 4];
@@ -1661,8 +1672,10 @@ fn stream_rasterize_wide_patch_mesh_type6_7(
             4
         } else if max_span <= 64.0 {
             8
-        } else {
+        } else if max_span <= 160.0 {
             16
+        } else {
+            32
         };
 
         let mut g = [[(0.0f32, 0.0f32); 4]; 4];

@@ -106,6 +106,7 @@ pub fn standard14_width_encoded(
                 _ => None,
             },
             BaseEncoding::WinAnsi => match code {
+                0x7F | 0x81 | 0x8D | 0x8F | 0x90 | 0x9D => Some("bullet"),
                 0x80 => Some("Euro"),
                 0x82 => Some("quotesinglbase"),
                 0x83 => Some("florin"),
@@ -113,6 +114,7 @@ pub fn standard14_width_encoded(
                 0x85 => Some("ellipsis"),
                 0x86 => Some("dagger"),
                 0x87 => Some("daggerdbl"),
+                0x88 => Some("circumflex"),
                 0x89 => Some("perthousand"),
                 0x8A => Some("Scaron"),
                 0x8B => Some("guilsinglleft"),
@@ -125,6 +127,7 @@ pub fn standard14_width_encoded(
                 0x95 => Some("bullet"),
                 0x96 => Some("endash"),
                 0x97 => Some("emdash"),
+                0x98 => Some("tilde"),
                 0x99 => Some("trademark"),
                 0x9A => Some("scaron"),
                 0x9B => Some("guilsinglright"),
@@ -137,21 +140,96 @@ pub fn standard14_width_encoded(
                 0xA3 => Some("sterling"),
                 0xA4 => Some("currency"),
                 0xA5 => Some("yen"),
+                0xA6 => Some("brokenbar"),
                 0xA7 => Some("section"),
+                0xA8 => Some("dieresis"),
                 0xA9 => Some("copyright"),
                 0xAA => Some("ordfeminine"),
                 0xAB => Some("guillemotleft"),
+                0xAC => Some("logicalnot"),
+                0xAD => Some("sfthyphen"),
                 0xAE => Some("registered"),
+                0xAF => Some("macron"),
                 0xB0 => Some("degree"),
+                0xB1 => Some("plusminus"),
+                0xB2 => Some("twosuperior"),
+                0xB3 => Some("threesuperior"),
+                0xB4 => Some("acute"),
+                0xB5 => Some("mu"),
+                0xB6 => Some("paragraph"),
                 0xB7 => Some("periodcentered"),
+                0xB8 => Some("cedilla"),
+                0xB9 => Some("onesuperior"),
                 0xBA => Some("ordmasculine"),
                 0xBB => Some("guillemotright"),
+                0xBC => Some("onequarter"),
+                0xBD => Some("onehalf"),
+                0xBE => Some("threequarters"),
                 0xBF => Some("questiondown"),
+                0xC0 => Some("Agrave"),
+                0xC1 => Some("Aacute"),
+                0xC2 => Some("Acircumflex"),
+                0xC3 => Some("Atilde"),
+                0xC4 => Some("Adieresis"),
+                0xC5 => Some("Aring"),
                 0xC6 => Some("AE"),
+                0xC7 => Some("Ccedilla"),
+                0xC8 => Some("Egrave"),
+                0xC9 => Some("Eacute"),
+                0xCA => Some("Ecircumflex"),
+                0xCB => Some("Edieresis"),
+                0xCC => Some("Igrave"),
+                0xCD => Some("Iacute"),
+                0xCE => Some("Icircumflex"),
+                0xCF => Some("Idieresis"),
+                0xD0 => Some("Eth"),
+                0xD1 => Some("Ntilde"),
+                0xD2 => Some("Ograve"),
+                0xD3 => Some("Oacute"),
+                0xD4 => Some("Ocircumflex"),
+                0xD5 => Some("Otilde"),
+                0xD6 => Some("Odieresis"),
+                0xD7 => Some("multiply"),
                 0xD8 => Some("Oslash"),
+                0xD9 => Some("Ugrave"),
+                0xDA => Some("Uacute"),
+                0xDB => Some("Ucircumflex"),
+                0xDC => Some("Udieresis"),
+                0xDD => Some("Yacute"),
+                0xDE => Some("Thorn"),
                 0xDF => Some("germandbls"),
+                0xE0 => Some("agrave"),
+                0xE1 => Some("aacute"),
+                0xE2 => Some("acircumflex"),
+                0xE3 => Some("atilde"),
+                0xE4 => Some("adieresis"),
+                0xE5 => Some("aring"),
                 0xE6 => Some("ae"),
+                0xE7 => Some("ccedilla"),
+                0xE8 => Some("egrave"),
+                0xE9 => Some("eacute"),
+                0xEA => Some("ecircumflex"),
+                0xEB => Some("edieresis"),
+                0xEC => Some("igrave"),
+                0xED => Some("iacute"),
+                0xEE => Some("icircumflex"),
+                0xEF => Some("idieresis"),
+                0xF0 => Some("eth"),
+                0xF1 => Some("ntilde"),
+                0xF2 => Some("ograve"),
+                0xF3 => Some("oacute"),
+                0xF4 => Some("ocircumflex"),
+                0xF5 => Some("otilde"),
+                0xF6 => Some("odieresis"),
+                0xF7 => Some("divide"),
                 0xF8 => Some("oslash"),
+                0xF9 => Some("ugrave"),
+                0xFA => Some("uacute"),
+                0xFB => Some("ucircumflex"),
+                0xFC => Some("udieresis"),
+                0xFD => Some("yacute"),
+                0xFE => Some("thorn"),
+                0xFF => Some("ydieresis"),
                 _ => None,
             },
             BaseEncoding::MacRoman => match code {
@@ -237,6 +315,7 @@ fn standard14_glyph_name_width(base_font: &str, is_times: bool, name: &str) -> O
     }
     let low = base_font.to_ascii_lowercase();
     let bold = low.contains("bold") || low.contains("-bd");
+    let italic = low.contains("italic") || low.contains("oblique");
     let w = match name {
         "space" | "nbspace" | "uni0020" | "uni00A0" => {
             if is_times {
@@ -362,8 +441,120 @@ fn standard14_glyph_name_width(base_font: &str, is_times: bool, name: &str) -> O
                 737.0
             }
         }
-        "section" | "dagger" | "daggerdbl" | "sterling" | "yen" | "cent" | "currency" => {
-            if is_times { 500.0 } else { 556.0 }
+        "section" | "dagger" | "daggerdbl" | "sterling" | "yen" | "cent" | "currency"
+        | "florin" => {
+            if is_times {
+                500.0
+            } else {
+                556.0
+            }
+        }
+        "brokenbar" => {
+            if is_times {
+                match (bold, italic) {
+                    (false, false) => 200.0,
+                    (false, true) => 275.0,
+                    _ => 220.0,
+                }
+            } else if bold {
+                280.0
+            } else {
+                260.0
+            }
+        }
+        "dieresis" | "macron" | "acute" | "cedilla" | "circumflex" | "tilde" | "grave"
+        | "breve" | "dotaccent" | "ring" | "hungarumlaut" | "ogonek" | "caron" => 333.0,
+        "plusminus" | "multiply" | "divide" | "logicalnot" | "minus" => {
+            if is_times {
+                match (bold, italic) {
+                    (false, false) => 564.0,
+                    (true, false) => 570.0,
+                    (false, true) => 675.0,
+                    (true, true) => {
+                        if matches!(name, "logicalnot" | "minus") {
+                            606.0
+                        } else {
+                            570.0
+                        }
+                    }
+                }
+            } else {
+                584.0
+            }
+        }
+        "onesuperior" | "twosuperior" | "threesuperior" => {
+            if is_times {
+                300.0
+            } else {
+                333.0
+            }
+        }
+        "onequarter" | "onehalf" | "threequarters" => {
+            if is_times {
+                750.0
+            } else {
+                834.0
+            }
+        }
+        "mu" => {
+            if is_times {
+                match (bold, italic) {
+                    (false, _) => 500.0,
+                    (true, false) => 556.0,
+                    (true, true) => 576.0,
+                }
+            } else if bold {
+                611.0
+            } else {
+                556.0
+            }
+        }
+        "paragraph" => {
+            if is_times {
+                match (bold, italic) {
+                    (false, false) => 453.0,
+                    (true, false) => 540.0,
+                    (false, true) => 523.0,
+                    (true, true) => 500.0,
+                }
+            } else if bold {
+                556.0
+            } else {
+                537.0
+            }
+        }
+        "fraction" => {
+            if is_times {
+                167.0
+            } else {
+                278.0
+            }
+        }
+        "Eth" => 722.0,
+        "Thorn" => {
+            if is_times {
+                if !bold && !italic { 556.0 } else { 611.0 }
+            } else {
+                667.0
+            }
+        }
+        "eth" => {
+            if is_times {
+                500.0
+            } else if bold {
+                611.0
+            } else {
+                556.0
+            }
+        }
+        "thorn" => {
+            if is_times {
+                if bold && !italic { 556.0 } else { 500.0 }
+            } else if bold {
+                611.0
+            } else {
+                556.0
+            }
         }
         "exclamdown" => 333.0,
         "questiondown" => {
@@ -545,15 +736,80 @@ fn symbol_width(code: u8) -> u16 {
     }
 }
 
+// Exact Adobe ZapfDingbats AFM advance widths for byte codes 0x20..=0xFE (1/1000 em).
+const ZAPF_DINGBATS_WIDTHS: [u16; 223] = [
+    278, 974, 961, 974, 980, 719, 789, 790, 791, 690, 960, 939, 549, 855, 911, 933, 911, 945, 974,
+    755, 846, 762, 761, 571, 677, 763, 760, 759, 754, 494, 552, 537, 577, 692, 786, 788, 788, 790,
+    793, 794, 816, 823, 789, 841, 823, 833, 816, 831, 923, 744, 723, 749, 790, 792, 695, 776, 768,
+    792, 759, 707, 708, 682, 701, 826, 815, 789, 789, 707, 687, 696, 689, 786, 787, 713, 791, 785,
+    791, 873, 761, 762, 762, 759, 759, 892, 892, 788, 784, 438, 138, 277, 415, 392, 392, 668, 668,
+    278, 390, 390, 317, 317, 276, 276, 509, 509, 410, 410, 234, 234, 334, 334, 278, 278, 278, 278,
+    278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 732, 544, 544, 910,
+    667, 760, 760, 776, 595, 694, 626, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788,
+    788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788,
+    788, 788, 788, 788, 788, 788, 788, 788, 788, 894, 838, 1016, 458, 748, 924, 748, 918, 927, 928,
+    928, 834, 873, 828, 924, 924, 917, 930, 931, 463, 883, 836, 836, 867, 867, 696, 696, 874, 278,
+    874, 760, 946, 771, 865, 771, 888, 967, 888, 831, 873, 927, 970, 918,
+];
+
 fn zapf_dingbats_width(code: u8) -> u16 {
-    // ZapfDingbats AFM average widths (~780-960 for glyphs, 278 for space)
-    match code {
-        0x20 => 278,
-        0x21..=0x24 => 974,
-        0x25..=0x2F => 960,
-        0x30..=0x3F => 800,
-        0x40..=0x6F => 780,
-        0x70..=0x7E => 760,
-        _ => 780,
+    if (0x20..=0xFE).contains(&code) {
+        ZAPF_DINGBATS_WIDTHS[(code - 0x20) as usize]
+    } else {
+        278
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pedefeitor_glyph::SimpleEncodingKind;
+
+    #[test]
+    fn winansi_extended_and_zapf_afm_widths_match_spec() {
+        let win = SimpleEncodingKind::WinAnsi;
+        // Helvetica WinAnsi superscripts & vulgar fractions (exact Core14 AFM)
+        assert_eq!(
+            standard14_width_encoded("Helvetica", win, None, 0xB9),
+            Some(333.0)
+        );
+        assert_eq!(
+            standard14_width_encoded("Helvetica", win, None, 0xB2),
+            Some(333.0)
+        );
+        assert_eq!(
+            standard14_width_encoded("Helvetica", win, None, 0xB3),
+            Some(333.0)
+        );
+        assert_eq!(
+            standard14_width_encoded("Helvetica", win, None, 0xBC),
+            Some(834.0)
+        );
+        assert_eq!(
+            standard14_width_encoded("Helvetica", win, None, 0xBD),
+            Some(834.0)
+        );
+        assert_eq!(
+            standard14_width_encoded("Helvetica", win, None, 0xBE),
+            Some(834.0)
+        );
+        assert_eq!(
+            standard14_width_encoded("Times-Roman", win, None, 0xB9),
+            Some(300.0)
+        );
+        assert_eq!(
+            standard14_width_encoded("Times-Roman", win, None, 0xBD),
+            Some(750.0)
+        );
+        // ZapfDingbats AFM widths (0x33 check mark = 755, 0x6C black circle = 791)
+        let zb = SimpleEncodingKind::ZapfDingbats;
+        assert_eq!(
+            standard14_width_encoded("ZapfDingbats", zb, None, 0x33),
+            Some(755.0)
+        );
+        assert_eq!(
+            standard14_width_encoded("ZapfDingbats", zb, None, 0x6C),
+            Some(791.0)
+        );
     }
 }

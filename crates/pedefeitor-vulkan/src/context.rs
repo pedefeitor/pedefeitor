@@ -488,7 +488,7 @@ impl VulkanContext {
 
         let default_blend_path = if caps.supports_roaa {
             BlendPath::TileLocalReadRoaa
-        } else if caps.supports_fsi {
+        } else if caps.supports_fsi && !caps.supports_portability_subset {
             BlendPath::FragmentShaderInterlock
         } else {
             BlendPath::HybridComputeFallback

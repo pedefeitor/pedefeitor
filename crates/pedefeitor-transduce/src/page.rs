@@ -17,14 +17,13 @@ use std::sync::Arc;
 use bumpalo::Bump;
 use pedefeitor_codec::{
     BilevelSource, CcittParams, FilterKind, FilterSpec, L1InflateStream, PredictorConfig,
-    StreamFilterMode, StreamingImageRowReader, decode_ascii_hex, decode_ascii85,
-    decode_bilevel_bitplane, decode_filter_chain, decode_jpeg_scaled_with_transform,
-    decode_jpx_with_options,
+    StreamFilterMode, StreamingImageRowReader, decode_bilevel_bitplane, decode_filter_chain,
+    decode_jpeg_scaled_with_transform, decode_jpx_with_options,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use pedefeitor_codec::{
-    PARALLEL_DEFLATE_THRESHOLD, decode_flate, decompress_zlib_parallel_chunks,
-    decompress_zlib_parallel_high_ratio, png_sub_row_into,
+    PARALLEL_DEFLATE_THRESHOLD, decode_ascii_hex, decode_ascii85, decode_flate,
+    decompress_zlib_parallel_chunks, decompress_zlib_parallel_high_ratio, png_sub_row_into,
 };
 use pedefeitor_core::{
     Affine2D, Affine2DF64, Atom, ObjId, PageAlignedSlab, PaintShadingRecord, PdfBlendMode,
@@ -333,6 +332,7 @@ fn transduce_page_entry_inner(
 
     let mut out_page = TransducedPage::new(page_w, page_h);
     out_page.prefer_cpu_direct_paths = prefer_cpu_direct_paths;
+    out_page.max_page_scene_bytes = doc.limits.max_page_scene_bytes;
     let initial_gs = GraphicsState::initial(base_ctm, page_w, page_h);
 
     let ctx = PageTransducerCtx {
@@ -361,6 +361,7 @@ fn transduce_page_entry_inner(
         smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
         tiling_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
         form_calls: std::rc::Rc::new(Cell::new(0)),
+        ops_executed: std::rc::Rc::new(Cell::new(0)),
         inline_tiling_visits: std::rc::Rc::new(RefCell::new(HashMap::new())),
     };
 
@@ -464,7 +465,9 @@ fn transduce_page_entry_inner(
             const MAX_STREAMING_RING_BYTES: usize = 512 * 1024 * 1024;
             let mut batch_start = 0usize;
             for i in 0..chain_segs.len() {
-                let (slice, mode, orig_idx) = chain_segs[i];
+                let orig_idx = chain_segs[i].2;
+                #[cfg(not(target_arch = "wasm32"))]
+                let (slice, mode, _) = chain_segs[i];
                 #[cfg(not(target_arch = "wasm32"))]
                 let is_giant = slice.len() >= PARALLEL_DEFLATE_THRESHOLD
                     && matches!(
@@ -616,8 +619,10 @@ fn transduce_page_entry_inner(
 /// soft masks, or patterns).
 #[cfg(not(target_arch = "wasm32"))]
 fn can_run_parallel_giant(state: &StreamTransduceState) -> bool {
+    // A path may continue across /Contents streams. The span executor consumes
+    // slices serially until is_state_parallel_clean observes an empty path.
+    // Requiring it here would serialize inflation and every subsequent span.
     state.operands.is_empty()
-        && state.path.is_empty()
         && state.pending_clip.is_none()
         && state.oc_hidden_depth == 0
         && !state.text_clip.active
@@ -689,6 +694,21 @@ fn stream_content_meta_into_page(
 
     let res = match stream_mode {
         Some(StreamFilterMode::Raw) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if effective_raw.len() >= 4 * 1024 * 1024 && can_run_parallel_giant(state) {
+                match crate::parallel_giant::transduce_parallel_giant_raw(
+                    effective_raw,
+                    state,
+                    ctx,
+                    atlas,
+                    page,
+                    &doc.limits,
+                ) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) => return Err(e),
+                }
+            }
             let mut ring = L1InflateStream::new_raw(effective_raw);
             transduce_l1_stream(&mut ring, state, ctx, atlas, page, &doc.limits)
         }
@@ -729,7 +749,7 @@ fn stream_content_meta_into_page(
             if let Some(flate_raw) = flate_slice_opt {
                 const PARALLEL_PREFIX_SUM_COMPRESSED_MIN: usize = 65_536;
                 if flate_raw.len() >= PARALLEL_DEFLATE_THRESHOLD && can_run_parallel_giant(state) {
-                    let par_cap = (flate_raw.len().saturating_mul(16))
+                    let par_cap = (flate_raw.len().saturating_mul(128))
                         .max(doc.limits.max_stream_bytes)
                         .min(1024 * 1024 * 1024);
                     if let Ok(Some(mut inflated)) =
@@ -1235,6 +1255,7 @@ struct PageTransducerCtx<'doc, 'bump> {
     smask_cache: std::rc::Rc<RefCell<HashMap<SmaskCacheKey, Arc<SoftMaskBuffer>>>>,
     tiling_cache: std::rc::Rc<RefCell<HashMap<TilingCacheKey, TilingPatternData>>>,
     form_calls: std::rc::Rc<Cell<usize>>,
+    ops_executed: std::rc::Rc<Cell<usize>>,
     inline_tiling_visits: std::rc::Rc<RefCell<HashMap<u32, u32>>>,
 }
 
@@ -3167,6 +3188,19 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
         if cached_meta.is_empty || !cached_meta.oc_visible {
             return Ok(());
         }
+        // Enforce global scene memory budget at all depths, and cap nested (`depth > 0`) Form
+        // invocations unconditionally BEFORE DAG memoization so uncacheable exponential Form
+        // DAG bombs can never escape limits, while flat top-level (`depth == 0`) template
+        // invocations remain bounded by `ops_executed` and `max_page_scene_bytes`.
+        if self.depth > 0 {
+            let form_calls = self.form_calls.get().saturating_add(1);
+            self.form_calls.set(form_calls);
+            if form_calls > 100_000 {
+                return Err(PdfError::LimitExceeded("max_form_invocations"));
+            }
+        }
+        page.check_scene_budget(0)?;
+
         let bbox = cached_meta.bbox;
         let mut form_mat = cached_meta.matrix;
         let group_info = cached_meta.group_info;
@@ -3226,8 +3260,18 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             stroke_style_sig,
         );
 
-        // Template instancing fast path for repeated `/FmX Do` calls with matching inherited state!
-        if is_plain_reusable
+        // Record Form visit count BEFORE template instancing so recursive Form DAGs
+        // transition promptly to O(1) bitmap memoization instead of compounding instance copies.
+        let dmc_visits = self
+            .doc_media_cache
+            .map(|dmc| dmc.record_form_visit(form_id.0))
+            .unwrap_or(0);
+
+        // Template instancing fast path for flat top-level repeated `/FmX Do` calls with matching
+        // inherited state (nested recursive DAG nodes at `depth >= 1` are evaluated by the
+        // O(depth) Form DAG bitmap cache below first so 10^N DAGs never copy instances!).
+        if self.depth == 0
+            && is_plain_reusable
             && let Some(tmpl) = self.form_templates.borrow().get(&tmpl_key).cloned()
             && page.instantiate_form_template(&tmpl, eff_ctm.to_f32(), gs.scissor)
         {
@@ -3263,13 +3307,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             && annot_rect.is_none()
             && gs.fill_pattern.is_none()
             && gs.stroke_pattern.is_none()
-            && gs.text.font_id.is_none()
             && fw > 1e-4
             && fh > 1e-4
         {
             const MAX_INLINE_DAG_DEPTH: u32 = 3;
             const MAX_DAG_SUPERSAMPLE: f64 = 32.0;
-            let visits = dmc.record_form_visit(form_id.0);
+            let visits = dmc_visits;
             let is_isolated_non_knockout = matches!(group_info, Some((true, false)));
             let is_root_blend_dag = self.depth == 0
                 && !self.exact_blend_dag
@@ -3313,7 +3356,12 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                 && !dmc.form_has_hairline(form_id.0)
                 && (is_root_blend_dag || dmc.should_cache_form_bitmap(form_id.0))
             {
-                let state_sig = hash_form_state(gs);
+                let page_tag = if gs.text.font_id.is_some() {
+                    self.fallback_res_owner.map_or(1, |(id, _)| id.0)
+                } else {
+                    0
+                };
+                let state_sig = hash_form_state(gs, page_tag);
                 let page_aligned_root = is_root_blend_dag && !eff_ctm.is_axis_aligned();
                 let (tex_w, tex_h) = if page_aligned_root {
                     // Render rotated root recursive transparency DAG directly in output
@@ -3482,12 +3530,15 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
                             tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
                             form_calls: std::rc::Rc::clone(&self.form_calls),
+                            ops_executed: std::rc::Rc::clone(&self.ops_executed),
                             inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
                         };
                         let mut sub_page = TransducedPage::new(tw_u32, th_u32);
                         sub_page.viewport.bg_rgba8 = 0x0000_0000;
+                        sub_page.max_page_scene_bytes = self.doc.limits.max_page_scene_bytes;
                         let mut sub_state = StreamTransduceState::new(sub_gs);
-                        match stream_content_meta_into_page(
+                        sub_state.ops_executed = self.ops_executed.get();
+                        let sub_res_exec = stream_content_meta_into_page(
                             self.doc,
                             sub_meta,
                             Some(form_id),
@@ -3495,7 +3546,10 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
                             &sub_ctx,
                             atlas,
                             &mut sub_page,
-                        ) {
+                        );
+                        self.ops_executed
+                            .set(self.ops_executed.get().max(sub_state.ops_executed));
+                        match sub_res_exec {
                             Err(PdfError::LimitExceeded(msg)) => {
                                 return Err(PdfError::LimitExceeded(msg));
                             }
@@ -3639,10 +3693,14 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             }
         }
 
-        let form_calls = self.form_calls.get().saturating_add(1);
-        self.form_calls.set(form_calls);
-        if form_calls > 100_000 {
-            return Err(PdfError::LimitExceeded("max_form_invocations"));
+        // Fallback template replay for nested forms that weren't bitmap-memoized (e.g. tiny
+        // `< 8 px` icons or hairlines), still strictly bounded by `form_calls` and scene budget.
+        if self.depth > 0
+            && is_plain_reusable
+            && let Some(tmpl) = self.form_templates.borrow().get(&tmpl_key).cloned()
+            && page.instantiate_form_template(&tmpl, eff_ctm.to_f32(), gs.scissor)
+        {
+            return Ok(());
         }
 
         // Clip non-axis-aligned Forms precisely to their transformed `/BBox` quad!
@@ -3784,11 +3842,13 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             smask_cache: std::rc::Rc::clone(&self.smask_cache),
             tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
             form_calls: std::rc::Rc::clone(&self.form_calls),
+            ops_executed: std::rc::Rc::clone(&self.ops_executed),
             inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
         };
 
         let mut child_state = StreamTransduceState::new(child_gs);
-        stream_content_meta_into_page(
+        child_state.ops_executed = self.ops_executed.get();
+        let child_res = stream_content_meta_into_page(
             self.doc,
             child_meta,
             Some(form_id),
@@ -3796,7 +3856,10 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             &child_ctx,
             atlas,
             page,
-        )?;
+        );
+        self.ops_executed
+            .set(self.ops_executed.get().max(child_state.ops_executed));
+        child_res?;
         child_state.finish(page);
 
         page.active_smask_idx = prev_active_smask;
@@ -8055,6 +8118,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
             tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
             form_calls: std::rc::Rc::clone(&self.form_calls),
+            ops_executed: std::rc::Rc::clone(&self.ops_executed),
             inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
         };
         let mut st = StreamTransduceState::new(sm_gs);
@@ -8229,6 +8293,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
             tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
             form_calls: std::rc::Rc::clone(&self.form_calls),
+            ops_executed: std::rc::Rc::clone(&self.ops_executed),
             inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
         };
 
@@ -8641,6 +8706,7 @@ impl<'doc, 'bump> PageTransducerCtx<'doc, 'bump> {
             smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
             tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
             form_calls: std::rc::Rc::clone(&self.form_calls),
+            ops_executed: std::rc::Rc::clone(&self.ops_executed),
             inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
         };
 
@@ -9752,6 +9818,7 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                                 smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
                                 tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
                                 form_calls: std::rc::Rc::clone(&self.form_calls),
+                                ops_executed: std::rc::Rc::clone(&self.ops_executed),
                                 inline_tiling_visits: std::rc::Rc::clone(
                                     &self.inline_tiling_visits,
                                 ),
@@ -10799,6 +10866,7 @@ impl TransduceResources for PageTransducerCtx<'_, '_> {
                 smask_cache: std::rc::Rc::new(RefCell::new(HashMap::new())),
                 tiling_cache: std::rc::Rc::clone(&self.tiling_cache),
                 form_calls: std::rc::Rc::clone(&self.form_calls),
+                ops_executed: std::rc::Rc::clone(&self.ops_executed),
                 inline_tiling_visits: std::rc::Rc::clone(&self.inline_tiling_visits),
             };
 
@@ -11750,9 +11818,9 @@ fn stream_downsample_giant_1bit_mask(
     Some(slab)
 }
 
-/// Hash caller-inherited fill/stroke attributes for Form XObject DAG raster memoization.
+/// Hash caller-inherited fill/stroke/text attributes for Form XObject DAG raster memoization.
 #[inline]
-fn hash_form_state(gs: &GraphicsState) -> u64 {
+fn hash_form_state(gs: &GraphicsState, page_tag: u32) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, v: u32| {
         *h ^= v as u64;
@@ -11770,6 +11838,16 @@ fn hash_form_state(gs: &GraphicsState) -> u64 {
     mix(&mut h, gs.dash_phase.to_bits());
     for &d in &gs.dash_array {
         mix(&mut h, d.to_bits());
+    }
+    if let Some(fid) = gs.text.font_id {
+        mix(&mut h, page_tag);
+        mix(&mut h, fid);
+        mix(&mut h, gs.text.font_size.to_bits());
+        mix(&mut h, gs.text.char_spacing.to_bits());
+        mix(&mut h, gs.text.word_spacing.to_bits());
+        mix(&mut h, gs.text.horiz_scale.to_bits());
+        mix(&mut h, gs.text.rise.to_bits());
+        mix(&mut h, gs.text.render_mode as u32);
     }
     if h == 0 { 1 } else { h }
 }

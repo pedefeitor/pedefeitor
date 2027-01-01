@@ -890,17 +890,11 @@ pub fn transduce_fill_path(
     }
 
     // General Path -> object-space `BandCurveAtlas` (`xxh3_64` deduplicated) -> `PrimKind::SlugShape`.
-    // Mega-paths (`> 512` elements) and giant curved paths (`> 768 px`, avoiding `f16` shift) route
-    // to exact `f32` `DirectPath`; when targeting the CPU renderer (`prefer_cpu_direct_paths`),
-    // large filled vector paths (`> 192 px` or `> 24_576 px²`) also bypass `BandCurveAtlas` directly
-    // into `SparseTileCov`.
-    let max_slug_els = if page.prefer_cpu_direct_paths {
-        512
-    } else {
-        8192
-    };
-    let mut prefer_direct = path.els.len() > max_slug_els;
-    if page.prefer_cpu_direct_paths && !prefer_direct && path.els.len() >= 4 {
+    // Unified geometry-driven precision rule shared by CPU and all 3 GPU backends:
+    // route to `f16` `BandCurveAtlas` ONLY when `els.len() <= 512 && max_side <= 192 px && area <= 24_576 px²`
+    // (guaranteeing `f16` ULP <= 0.19 px). Larger or denser paths route directly to exact `f32` `DirectPath`.
+    let mut prefer_direct = path.els.len() > 512;
+    if !prefer_direct && path.els.len() >= 4 {
         let mut bx0 = f64::INFINITY;
         let mut by0 = f64::INFINITY;
         let mut bx1 = f64::NEG_INFINITY;
@@ -946,12 +940,7 @@ pub fn transduce_fill_path(
         let dev_box =
             fwd.transform_rect(RectF32::new(bbox_em[0], bbox_em[1], bbox_em[2], bbox_em[3]));
         let max_side = dev_box.width().max(dev_box.height());
-        let force_direct = if page.prefer_cpu_direct_paths {
-            max_side > 768.0
-        } else {
-            path.has_curves && (max_side > 768.0 || (path.els.len() >= 64 && max_side > 256.0))
-        };
-        if !force_direct {
+        if max_side <= 192.0 {
             page.emit_slug_shape(
                 header_idx,
                 bbox_em,
@@ -982,6 +971,36 @@ pub fn transduce_fill_path(
     }
 }
 
+/// Exact effective length added to a dash by its end-caps in a gap of length `off` (in device px).
+/// - `LineCap::Butt`: `0.0`.
+/// - `LineCap::Square`: rectangular extension of total length `w`, clamped to `off`.
+/// - `LineCap::Round`: two semicircles of radius `r = w / 2` have area `(π / 4) * w²` when
+///   `off >= w`, and exact circle-lens overlap subtraction when `0 < off < w`.
+#[inline]
+fn dash_cap_effective_ext(line_cap: LineCap, stroke_width: f64, off: f64) -> f64 {
+    let w = stroke_width.max(0.0);
+    let gap = off.max(0.0);
+    if w <= 0.0 || gap <= 0.0 {
+        return 0.0;
+    }
+    match line_cap {
+        LineCap::Butt => 0.0,
+        LineCap::Square => w.min(gap),
+        LineCap::Round => {
+            if gap >= w {
+                core::f64::consts::FRAC_PI_4 * w
+            } else {
+                // Two disks of radius `r = w/2` at center spacing `gap < 2r`:
+                // union area inside the gap strip `[0, gap] × [-r, r]` divided by `w` equals:
+                // `(w/2) * asin(gap / w) + (gap/2) * sqrt(1 - (gap / w)²)`,
+                // smoothly matching `0` at `gap = 0` and `(π/4) * w` at `gap = w`.
+                let t = (gap / w).clamp(0.0, 1.0);
+                0.5 * w * t.asin() + 0.5 * gap * (1.0 - t * t).max(0.0).sqrt()
+            }
+        }
+    }
+}
+
 /// Return `Some(duty_cycle)` when a PDF dash pattern is sub-pixel microscopic (`period < 0.05`
 /// or `> 4096` dash cycles along `total_len`), matching `sanitize_dashes`'s analytical ink average.
 pub fn compute_subpixel_dash_duty(
@@ -994,7 +1013,7 @@ pub fn compute_subpixel_dash_duty(
     if raw_dashes.is_empty() {
         return None;
     }
-    let round_cap = line_cap == LineCap::Round;
+    let has_cap_dot = line_cap != LineCap::Butt;
     let mut paired: smallvec::SmallVec<[f64; 8]> = raw_dashes
         .iter()
         .map(|&d| (d.max(0.0) as f64) * (scale as f64))
@@ -1012,17 +1031,12 @@ pub fn compute_subpixel_dash_duty(
     let est_cycles = total_len / period;
     if period < 0.05 || est_cycles > 65_536.0 || !est_cycles.is_finite() {
         let mut covered = 0.0f64;
-        let cap_ext = if line_cap == LineCap::Butt {
-            0.0
-        } else {
-            stroke_width.max(0.0)
-        };
         let mut i = 0;
         while i + 1 < paired.len() {
             let on = paired[i];
             let off = paired[i + 1];
-            let eff_on = if on > 0.0 || round_cap {
-                (on + cap_ext.min(off)).min(on + off)
+            let eff_on = if on > 0.0 || has_cap_dot {
+                (on + dash_cap_effective_ext(line_cap, stroke_width, off)).min(on + off)
             } else {
                 0.0
             };
@@ -1036,8 +1050,9 @@ pub fn compute_subpixel_dash_duty(
 }
 
 /// Sanitize a PDF dash pattern for `kurbo::stroke`, enforcing bounded dash count (preventing OOM/hangs
-/// on microscopic subpixel dashes or `1e9`-pt lines!) and converting `[0 gap]` round-cap dots into
-/// tiny `1e-3` on-dashes so `kurbo` renders exact round dots.
+/// on microscopic subpixel dashes or `1e9`-pt lines!) and converting `[0 gap]` round/square-cap
+/// dashes into tiny `1e-3` on-dashes so `kurbo` renders exact round dots / square dots per
+/// ISO 32000-1 §8.4.3.6.
 ///
 /// Returns `Ok(Some((phase, dashes)))` to apply dashing, `Ok(None)` for solid stroke, or
 /// `Err(duty_cycle)` when subpixel microscopic dashes are replaced by exact average ink coverage.
@@ -1052,7 +1067,7 @@ fn sanitize_dashes(
     if raw_dashes.is_empty() {
         return Ok(None);
     }
-    let round_cap = line_cap == LineCap::Round;
+    let has_cap_dot = line_cap != LineCap::Butt;
     let mut dashes: Vec<f64> = raw_dashes
         .iter()
         .map(|&d| (d.max(0.0) as f64) * (scale as f64))
@@ -1073,17 +1088,12 @@ fn sanitize_dashes(
     let est_cycles = total_len / period;
     if period < 0.05 || est_cycles > 65_536.0 || !est_cycles.is_finite() {
         let mut covered = 0.0f64;
-        let cap_ext = if line_cap == LineCap::Butt {
-            0.0
-        } else {
-            stroke_width.max(0.0)
-        };
         let mut i = 0;
         while i + 1 < paired.len() {
             let on = paired[i];
             let off = paired[i + 1];
-            let eff_on = if on > 0.0 || round_cap {
-                (on + cap_ext.min(off)).min(on + off)
+            let eff_on = if on > 0.0 || has_cap_dot {
+                (on + dash_cap_effective_ext(line_cap, stroke_width, off)).min(on + off)
             } else {
                 0.0
             };
@@ -1094,7 +1104,7 @@ fn sanitize_dashes(
         return Err(duty);
     }
 
-    if round_cap {
+    if has_cap_dot {
         let mut i = 0;
         while i < paired.len() {
             if paired[i] < 1e-4 {
@@ -1792,7 +1802,7 @@ fn try_stroke_dashed_straight_segments(
                 let mut on = (idx & 1) == 0;
                 while s < vis_len - 1e-9 {
                     let step = rem_in_seg.min(vis_len - s);
-                    if on && (step > 1e-7 || cap == LineCap::Round) {
+                    if on && (step > 1e-7 || cap != LineCap::Butt) {
                         let a = (q0.0 + u.0 * s, q0.1 + u.1 * s);
                         let b = (q0.0 + u.0 * (s + step), q0.1 + u.1 * (s + step));
                         emit_dash_seg(&mut out, a, b, u);
@@ -2149,7 +2159,7 @@ pub fn expand_stroke_to_fill_path(
                 }
             }
         }
-        let tol = (0.25 / max_sv).clamp(1e-5, 1.0).max(user_lw * 1e-4);
+        let tol = (0.05 / max_sv).clamp(1e-5, 0.25).max(user_lw * 1e-4);
         let out = kurbo::stroke(
             user_path.elements().iter().copied(),
             &style,
@@ -2476,16 +2486,7 @@ pub fn transduce_stroke_path_opts(
         let scale = gs.ctm.isotropic_scale();
         let raw_w = (gs.line_width as f64 * scale).clamp(1e-3, 65_536.0);
         if has_dash && !path.has_curves {
-            let dev_lw = if gs.line_width <= 0.0
-                || (allow_hairline_snap
-                    && (0.10..1.0).contains(&raw_w)
-                    && path.els.len() < 1024
-                    && is_axis_aligned_stroke(&path.els, gs.ctm))
-            {
-                1.0
-            } else {
-                raw_w
-            };
+            let dev_lw = if gs.line_width <= 0.0 { 1.0 } else { raw_w };
             if let Some((out, duty)) = try_stroke_dashed_straight_segments(
                 &path.els,
                 gs.ctm,
@@ -2544,7 +2545,7 @@ pub fn transduce_stroke_path_opts(
                         cull_rect,
                     )
                 } else {
-                    let tol = 0.25_f64.max(dev_lw * 1e-4);
+                    let tol = 0.05_f64.max(dev_lw * 1e-4);
                     kurbo::stroke(
                         dev_path.elements().iter().copied(),
                         &style,
@@ -2610,7 +2611,8 @@ pub fn transduce_stroke_path_opts(
             (out, gs.ctm, 1.0)
         } else {
             let dev_lw = if gs.line_width <= 0.0
-                || (allow_hairline_snap
+                || (!has_dash
+                    && allow_hairline_snap
                     && (0.10..1.0).contains(&raw_w)
                     && path.els.len() < 1024
                     && is_axis_aligned_stroke(&path.els, gs.ctm))
@@ -2650,7 +2652,7 @@ pub fn transduce_stroke_path_opts(
                     }
                 }
             }
-            let tol = 0.25_f64.max(dev_lw * 1e-4);
+            let tol = 0.05_f64.max(dev_lw * 1e-4);
             let out = kurbo::stroke(
                 dev_path.elements().iter().copied(),
                 &style,
@@ -2696,7 +2698,7 @@ pub fn transduce_stroke_path_opts(
                 }
             }
         }
-        let tol = (0.25 / max_sv).clamp(1e-5, 1.0).max(user_lw * 1e-4);
+        let tol = (0.05 / max_sv).clamp(1e-5, 0.25).max(user_lw * 1e-4);
         let out = kurbo::stroke(
             user_path.elements().iter().copied(),
             &style,
@@ -2785,14 +2787,8 @@ pub fn transduce_stroke_path_opts(
     let color = base_color;
     let stroke_opacity = gs.stroke_alpha;
 
-    let max_slug_stroke_els = if page.prefer_cpu_direct_paths {
-        512
-    } else {
-        4096
-    };
-    let mut prefer_direct_stroke = expanded_bez.elements().len() > max_slug_stroke_els;
-    if page.prefer_cpu_direct_paths && !prefer_direct_stroke && expanded_bez.elements().len() >= 16
-    {
+    let mut prefer_direct_stroke = expanded_bez.elements().len() > 512;
+    if !prefer_direct_stroke && expanded_bez.elements().len() >= 16 {
         let bb = kurbo::Shape::bounding_box(&expanded_bez);
         let (p0x, p0y) = post_fwd.transform_point(bb.x0, bb.y0);
         let (p1x, p1y) = post_fwd.transform_point(bb.x1, bb.y0);
@@ -2800,7 +2796,7 @@ pub fn transduce_stroke_path_opts(
         let (p3x, p3y) = post_fwd.transform_point(bb.x1, bb.y1);
         let bw = p0x.max(p1x).max(p2x).max(p3x) - p0x.min(p1x).min(p2x).min(p3x);
         let bh = p0y.max(p1y).max(p2y).max(p3y) - p0y.min(p1y).min(p2y).min(p3y);
-        if bw.max(bh) > 256.0 || bw * bh > 32_768.0 {
+        if bw.max(bh) > 192.0 || bw * bh > 24_576.0 {
             prefer_direct_stroke = true;
         }
     }

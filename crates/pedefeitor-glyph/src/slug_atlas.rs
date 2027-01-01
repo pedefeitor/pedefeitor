@@ -515,8 +515,12 @@ pub fn compile_outline_to_slug_bands(verbs: &[u8], coords: &[f32]) -> Option<Com
     })
 }
 
+static NEXT_ATLAS_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Immutable `16 KiB`-aligned snapshot of `BandCurveAtlas` ready for zero-copy Metal / WebGPU binding.
 pub struct SlugAtlasSnapshot {
+    pub atlas_id: u64,
+    pub generation: u64,
     pub headers: PageAlignedSlab<SlugBandHeader>,
     pub bands: PageAlignedSlab<[u16; 2]>,
     pub curve_indices: PageAlignedSlab<u16>,
@@ -526,6 +530,8 @@ pub struct SlugAtlasSnapshot {
 impl SlugAtlasSnapshot {
     fn new() -> Self {
         Self {
+            atlas_id: NEXT_ATLAS_ID.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
             headers: PageAlignedSlab::with_capacity(512),
             bands: PageAlignedSlab::with_capacity(8192),
             curve_indices: PageAlignedSlab::with_capacity(32_768),
@@ -549,6 +555,7 @@ impl SlugAtlasSnapshot {
             index_base,
             curve_base,
         });
+        self.generation = self.generation.wrapping_add(1);
         header_idx
     }
 
@@ -678,6 +685,8 @@ impl BandCurveAtlas {
     pub fn snapshot(&self) -> SlugAtlasSnapshot {
         let st = self.storage.read().unwrap();
         SlugAtlasSnapshot {
+            atlas_id: st.atlas_id,
+            generation: st.generation,
             headers: st.headers.clone(),
             bands: st.bands.clone(),
             curve_indices: st.curve_indices.clone(),
@@ -728,6 +737,7 @@ impl BandCurveAtlas {
         st.bands.clear();
         st.curve_indices.clear();
         st.curves_f16.clear();
+        st.generation = st.generation.wrapping_add(1);
         self.reset_stats();
     }
 }

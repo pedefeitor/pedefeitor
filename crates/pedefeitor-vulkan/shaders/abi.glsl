@@ -96,7 +96,7 @@ struct ElemEval {
 
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer InstanceBuf  { PrimitiveInstance items[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer TransformBuf { TransformEntry xforms[]; };
-layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer PaintBuf     { vec4 paints[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer PaintBuf     { uvec4 paints[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer HeaderBuf    { SlugBandHeader headers[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 16) readonly buffer ShadingBuf   { vec4 lut[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 4)  readonly buffer TexMapBuf    { uint slots[]; };
@@ -132,7 +132,7 @@ layout(set = 0, binding = 4, rgba16f) coherent uniform image2D u_rw_f16[];
 //   paints[3] = (shading_lut_bda lo/hi, tex_map_bda lo/hi)
 //   paints[4] = (aux_u32_bda lo/hi, f32_headers_u32_offset, f32_bands_u32_offset)
 //   paints[5] = (f32_indices_u32_offset, f32_curves_u32_offset, tiling_records_u32_offset, smask_records_u32_offset)
-//   paints[6] = (aux_flags, 0, 0, 0)
+//   paints[6] = (aux_flags, bg_rgba8, 0, 0)
 //   paints[7] = reserved
 //   paints[8 + 4*idx .. +4] = PaintShadingRecord[idx]
 // ---------------------------------------------------------------------------
@@ -141,49 +141,61 @@ uint64_t pack_u64(uint lo, uint hi) {
 }
 
 vec4 meta_zoom_pan(uint64_t pbda) {
-    return PaintBuf(pbda).paints[0];
+    return uintBitsToFloat(PaintBuf(pbda).paints[0]);
 }
 
 vec2 meta_bbox_inv_scale(uint64_t pbda) {
-    return PaintBuf(pbda).paints[1].xy;
+    return uintBitsToFloat(PaintBuf(pbda).paints[1].xy);
 }
 
 uint64_t meta_headers_bda(uint64_t pbda) {
-    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[2]);
+    uvec4 w = PaintBuf(pbda).paints[2];
     return pack_u64(w.x, w.y);
 }
 
 uint64_t meta_indices_bda(uint64_t pbda) {
-    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[2]);
+    uvec4 w = PaintBuf(pbda).paints[2];
     return pack_u64(w.z, w.w);
 }
 
 uint64_t meta_shading_lut_bda(uint64_t pbda) {
-    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[3]);
+    uvec4 w = PaintBuf(pbda).paints[3];
     return pack_u64(w.x, w.y);
 }
 
 uint64_t meta_tex_map_bda(uint64_t pbda) {
-    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[3]);
+    uvec4 w = PaintBuf(pbda).paints[3];
     return pack_u64(w.z, w.w);
 }
 
 uint64_t meta_aux_u32_bda(uint64_t pbda) {
-    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[4]);
+    uvec4 w = PaintBuf(pbda).paints[4];
     return pack_u64(w.x, w.y);
 }
 
 uvec2 meta_aux_off0(uint64_t pbda) {
-    uvec4 w = floatBitsToUint(PaintBuf(pbda).paints[4]);
-    return w.zw; // (f32_headers_u32_offset, f32_bands_u32_offset)
+    return PaintBuf(pbda).paints[4].zw; // (f32_headers_u32_offset, f32_bands_u32_offset)
 }
 
 uvec4 meta_aux_off1(uint64_t pbda) {
-    return floatBitsToUint(PaintBuf(pbda).paints[5]); // (f32_indices, f32_curves, tiling_records, smask_records)
+    return PaintBuf(pbda).paints[5]; // (f32_indices, f32_curves, tiling_records, smask_records)
 }
 
 uint meta_aux_flags(uint64_t pbda) {
-    return floatBitsToUint(PaintBuf(pbda).paints[6]).x;
+    return PaintBuf(pbda).paints[6].x;
+}
+
+uint meta_bg_rgba8(uint64_t pbda) {
+    return PaintBuf(pbda).paints[6].y;
+}
+
+vec4 unpack_premul_rgba8(uint packed) {
+    return vec4(
+        float(packed & 0xFFu),
+        float((packed >> 8u) & 0xFFu),
+        float((packed >> 16u) & 0xFFu),
+        float((packed >> 24u) & 0xFFu)
+    ) * (1.0 / 255.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -367,16 +379,16 @@ uint64_t scene_shading_lut_bda() { return meta_shading_lut_bda(pc.paints_bda); }
 uint64_t scene_tex_map_bda() { return meta_tex_map_bda(pc.paints_bda); }
 
 uvec4 read_paint_header(uint idx) {
-    return floatBitsToUint(PaintBuf(pc.paints_bda).paints[8u + idx * 4u]);
+    return PaintBuf(pc.paints_bda).paints[8u + idx * 4u];
 }
 vec4 read_paint_params0(uint idx) {
-    return PaintBuf(pc.paints_bda).paints[8u + idx * 4u + 1u];
+    return uintBitsToFloat(PaintBuf(pc.paints_bda).paints[8u + idx * 4u + 1u]);
 }
 vec4 read_paint_params1(uint idx) {
-    return PaintBuf(pc.paints_bda).paints[8u + idx * 4u + 2u];
+    return uintBitsToFloat(PaintBuf(pc.paints_bda).paints[8u + idx * 4u + 2u]);
 }
 vec4 read_paint_params2(uint idx) {
-    return PaintBuf(pc.paints_bda).paints[8u + idx * 4u + 3u];
+    return uintBitsToFloat(PaintBuf(pc.paints_bda).paints[8u + idx * 4u + 3u]);
 }
 
 uvec4 unpack_inst_bbox_u16(PrimitiveInstance inst) {
@@ -450,14 +462,7 @@ void read_curve_pts(uint ci, out vec2 p0, out vec2 p1, out vec2 p2) {
 #endif
 }
 
-vec4 unpack_premul_rgba8(uint packed) {
-    return vec4(
-        float(packed & 0xFFu),
-        float((packed >> 8u) & 0xFFu),
-        float((packed >> 16u) & 0xFFu),
-        float((packed >> 24u) & 0xFFu)
-    ) * (1.0 / 255.0);
-}
+// `unpack_premul_rgba8` is defined above so both graphics and compute shaders can call it.
 
 // ---------------------------------------------------------------------------
 // Analytical SDF Rect & Line Capsule (with 4x4 sub-2px round discs)
@@ -758,21 +763,48 @@ float eval_slug_adaptive(vec2 page_px, vec2 zoom, TransformEntry tr, SlugBandHea
         return clamp(sum * 0.125, 0.0, 1.0);
     }
 
-    float min_proj = min(px_per_norm_x, px_per_norm_y);
-    if (min_proj < 12.0) {
+    float max_proj = max(px_per_norm_x, px_per_norm_y);
+    if (max_proj < 12.0) {
+        // Exact non-overlapping 3x3 sub-cell partition matching CPU `eval_slug_coverage_rgss`.
         float dnx_dx = (tr.m[0] * inv_zx) / ext_x;
         float dny_dx = (tr.m[1] * inv_zx) / ext_y;
         float dnx_dy = (tr.m[2] * inv_zy) / ext_x;
         float dny_dy = (tr.m[3] * inv_zy) / ext_y;
-        const vec2 rgss[4] = vec2[4](
-            vec2(-0.375, -0.125),
-            vec2( 0.125, -0.375),
-            vec2( 0.375,  0.125),
-            vec2(-0.125,  0.375)
+        const float third = 1.0 / 3.0;
+        const float off[3] = float[3](-third, 0.0, third);
+        float sum = 0.0;
+        for (int ky = 0; ky < 3; ++ky) {
+            float oy = off[ky];
+            for (int kx = 0; kx < 3; ++kx) {
+                float ox = off[kx];
+                sum += eval_slug_single_tap(
+                    nx + ox * dnx_dx + oy * dnx_dy,
+                    ny + ox * dny_dx + oy * dny_dy,
+                    px_per_norm_x * 3.0,
+                    px_per_norm_y * 3.0,
+                    hdr,
+                    even_odd
+                );
+            }
+        }
+        return clamp(sum * (1.0 / 9.0), 0.0, 1.0);
+    }
+
+    if (px_per_norm_x < 48.0 || px_per_norm_y < 48.0) {
+        // Exact non-overlapping 2x2 sub-cell partition of [-0.5, +0.5]^2 matching CPU!
+        float dnx_dx = (tr.m[0] * inv_zx) / ext_x;
+        float dny_dx = (tr.m[1] * inv_zx) / ext_y;
+        float dnx_dy = (tr.m[2] * inv_zy) / ext_x;
+        float dny_dy = (tr.m[3] * inv_zy) / ext_y;
+        const vec2 grid2[4] = vec2[4](
+            vec2(-0.25, -0.25),
+            vec2( 0.25, -0.25),
+            vec2(-0.25,  0.25),
+            vec2( 0.25,  0.25)
         );
         float sum = 0.0;
         for (int k = 0; k < 4; ++k) {
-            vec2 o = rgss[k];
+            vec2 o = grid2[k];
             sum += eval_slug_single_tap(
                 nx + o.x * dnx_dx + o.y * dnx_dy,
                 ny + o.x * dny_dx + o.y * dny_dy,
@@ -789,151 +821,10 @@ float eval_slug_adaptive(vec2 page_px, vec2 zoom, TransformEntry tr, SlugBandHea
 }
 
 // ---------------------------------------------------------------------------
-// Pure-GPU Exact `f32` Device-Space Curve-Band Evaluator (`DirectPathF32`, `CLIP_F32`)
+// Pure-GPU Exact `f32` Y-Monotonic `i32`-Winding 2D Scanline Evaluator (`DirectPathF32`, `CLIP_F32`)
+// Evaluates exact half-open `[y_min, y_max)` crossings across `K = 8` stratified sub-rows with
+// continuous-X analytical integration (up to 16 crossings/sub-row) + 16-bin overflow fallback!
 // ---------------------------------------------------------------------------
-float eval_f32_path_single_tap(
-    float px,
-    float py,
-    float scale_x,
-    float scale_y,
-    vec4 bbox_dev,
-    uint h_band_off,
-    uint num_h,
-    uint num_v,
-    uint index_base,
-    uint curve_base,
-    bool even_odd,
-    AuxBuf aux,
-    uint f32_bands_off,
-    uint f32_indices_off,
-    uint f32_curves_off
-) {
-    float ext_x = max(bbox_dev.z - bbox_dev.x, 1e-6);
-    float ext_y = max(bbox_dev.w - bbox_dev.y, 1e-6);
-    float nx = (px - bbox_dev.x) / ext_x;
-    float ny = (py - bbox_dev.y) / ext_y;
-
-    float xcov = 0.0;
-    float xwgt = 0.0;
-    float x_cut = px - 0.5 / max(scale_x, 1e-4) - 1e-4;
-    uint h_idx = uint(clamp(int(floor(ny * float(num_h))), 0, int(num_h) - 1));
-    uint hb_word = f32_bands_off + (h_band_off + h_idx) * 2u;
-    uint h_count = aux.words[hb_word];
-    uint h_start = f32_indices_off + index_base + aux.words[hb_word + 1u];
-
-    for (uint i = 0u; i < h_count; ++i) {
-        uint ci = curve_base + aux.words[h_start + i];
-        uint cw = f32_curves_off + ci * 8u;
-        float c0x = uintBitsToFloat(aux.words[cw + 0u]);
-        float c0y = uintBitsToFloat(aux.words[cw + 1u]);
-        float c1x = uintBitsToFloat(aux.words[cw + 2u]);
-        float c1y = uintBitsToFloat(aux.words[cw + 3u]);
-        float c2x = uintBitsToFloat(aux.words[cw + 4u]);
-        float c2y = uintBitsToFloat(aux.words[cw + 5u]);
-        if (max(max(c0x, c1x), c2x) < x_cut) { break; }
-        float y0 = c0y - py; float y1 = c1y - py; float y2 = c2y - py;
-        uint code = slug_root_code(y0, y1, y2);
-        if (code == 0u) { continue; }
-        float x0 = c0x - px; float x1 = c1x - px; float x2 = c2x - px;
-        bool is_line = (aux.words[cw + 6u] & 1u) != 0u;
-        float rx1 = 0.0; float rx2 = 0.0;
-        if (is_line) {
-            float denom = y0 - y2;
-            float s = (abs(denom) > 1e-7) ? (y0 / denom) : 0.0;
-            float rx = (x0 + s * (x2 - x0)) * scale_x;
-            rx1 = rx; rx2 = rx;
-        } else {
-            float a = y0 - 2.0 * y1 + y2;
-            float b = y0 - y1;
-            float t1 = 0.0; float t2 = 0.0;
-            if (abs(a) < 1e-5) {
-                float t = (abs(b) > 1e-7) ? (y0 / (2.0 * b)) : 0.0;
-                t1 = t; t2 = t;
-            } else {
-                float d = sqrt(max(b * b - a * y0, 0.0));
-                t1 = (b - d) / a;
-                t2 = (b + d) / a;
-            }
-            float ax = x0 - 2.0 * x1 + x2;
-            float bx = 2.0 * (x1 - x0);
-            rx1 = ((ax * t1 + bx) * t1 + x0) * scale_x;
-            rx2 = ((ax * t2 + bx) * t2 + x0) * scale_x;
-        }
-        if ((code & 1u) != 0u) {
-            xcov += clamp(rx1 + 0.5, 0.0, 1.0);
-            xwgt = max(xwgt, clamp(1.0 - abs(rx1) * 2.0, 0.0, 1.0));
-        }
-        if (code > 1u) {
-            xcov -= clamp(rx2 + 0.5, 0.0, 1.0);
-            xwgt = max(xwgt, clamp(1.0 - abs(rx2) * 2.0, 0.0, 1.0));
-        }
-    }
-
-    float ycov = 0.0;
-    float ywgt = 0.0;
-    float y_cut = py - 0.5 / max(scale_y, 1e-4) - 1e-4;
-    uint v_idx = uint(clamp(int(floor(nx * float(num_v))), 0, int(num_v) - 1));
-    uint vb_word = f32_bands_off + (h_band_off + num_h + v_idx) * 2u;
-    uint v_count = aux.words[vb_word];
-    uint v_start = f32_indices_off + index_base + aux.words[vb_word + 1u];
-
-    for (uint i = 0u; i < v_count; ++i) {
-        uint ci = curve_base + aux.words[v_start + i];
-        uint cw = f32_curves_off + ci * 8u;
-        float c0x = uintBitsToFloat(aux.words[cw + 0u]);
-        float c0y = uintBitsToFloat(aux.words[cw + 1u]);
-        float c1x = uintBitsToFloat(aux.words[cw + 2u]);
-        float c1y = uintBitsToFloat(aux.words[cw + 3u]);
-        float c2x = uintBitsToFloat(aux.words[cw + 4u]);
-        float c2y = uintBitsToFloat(aux.words[cw + 5u]);
-        if (max(max(c0y, c1y), c2y) < y_cut) { break; }
-        float x0 = c0x - px; float x1 = c1x - px; float x2 = c2x - px;
-        uint code = slug_root_code(x0, x1, x2);
-        if (code == 0u) { continue; }
-        float y0 = c0y - py; float y1 = c1y - py; float y2 = c2y - py;
-        bool is_line = (aux.words[cw + 6u] & 1u) != 0u;
-        float ry1 = 0.0; float ry2 = 0.0;
-        if (is_line) {
-            float denom = x0 - x2;
-            float s = (abs(denom) > 1e-7) ? (x0 / denom) : 0.0;
-            float ry = (y0 + s * (y2 - y0)) * scale_y;
-            ry1 = ry; ry2 = ry;
-        } else {
-            float a = x0 - 2.0 * x1 + x2;
-            float b = x0 - x1;
-            float t1 = 0.0; float t2 = 0.0;
-            if (abs(a) < 1e-5) {
-                float t = (abs(b) > 1e-7) ? (x0 / (2.0 * b)) : 0.0;
-                t1 = t; t2 = t;
-            } else {
-                float d = sqrt(max(b * b - a * x0, 0.0));
-                t1 = (b - d) / a;
-                t2 = (b + d) / a;
-            }
-            float ay = y0 - 2.0 * y1 + y2;
-            float by = 2.0 * (y1 - y0);
-            ry1 = ((ay * t1 + by) * t1 + y0) * scale_y;
-            ry2 = ((ay * t2 + by) * t2 + y0) * scale_y;
-        }
-        if ((code & 1u) != 0u) {
-            ycov -= clamp(ry1 + 0.5, 0.0, 1.0);
-            ywgt = max(ywgt, clamp(1.0 - abs(ry1) * 2.0, 0.0, 1.0));
-        }
-        if (code > 1u) {
-            ycov += clamp(ry2 + 0.5, 0.0, 1.0);
-            ywgt = max(ywgt, clamp(1.0 - abs(ry2) * 2.0, 0.0, 1.0));
-        }
-    }
-
-    float weighted = (xcov * xwgt + ycov * ywgt) / max(xwgt + ywgt, 1.0 / 65536.0);
-    float cov = max(abs(weighted), min(abs(xcov), abs(ycov)));
-    if (even_odd) {
-        float f = fract(cov * 0.5);
-        cov = 1.0 - abs(1.0 - 2.0 * f);
-    }
-    return clamp(cov, 0.0, 1.0);
-}
-
 float eval_f32_path_adaptive(vec2 page_px, vec2 zoom, uint f32_hdr_idx, bool even_odd) {
     uint64_t abda = meta_aux_u32_bda(pc.paints_bda);
     if (abda == 0ul) {
@@ -954,47 +845,159 @@ float eval_f32_path_adaptive(vec2 page_px, vec2 zoom, uint f32_hdr_idx, bool eve
     uint index_base  = aux.words[hw + 6u];
     uint curve_base  = aux.words[hw + 7u];
     uint num_h = band_counts & 0xFFFFu;
-    uint num_v = (band_counts >> 16u) & 0xFFFFu;
-    if (num_h == 0u || num_v == 0u) {
+    uint num_x = (band_counts >> 16u) & 0xFFFFu;
+    if (num_h == 0u || num_x == 0u) {
         return 0.0;
     }
 
-    float zx = max(zoom.x, 1e-4);
-    float zy = max(zoom.y, 1e-4);
-    float mx = 1.0 / zx;
-    float my = 1.0 / zy;
-    if (page_px.x < bbox_dev.x - mx || page_px.x > bbox_dev.z + mx ||
-        page_px.y < bbox_dev.y - my || page_px.y > bbox_dev.w + my) {
+    float inv_zx = 1.0 / max(abs(zoom.x), 1e-4);
+    float inv_zy = 1.0 / max(abs(zoom.y), 1e-4);
+    float px_lo = page_px.x - 0.5 * inv_zx;
+    float px_hi = page_px.x + 0.5 * inv_zx;
+    float py_lo = page_px.y - 0.5 * inv_zy;
+    float py_hi = page_px.y + 0.5 * inv_zy;
+    if (px_hi <= bbox_dev.x || px_lo >= bbox_dev.z || py_hi <= bbox_dev.y || py_lo >= bbox_dev.w) {
         return 0.0;
     }
 
-    float proj_w = (bbox_dev.z - bbox_dev.x) * zx;
-    float proj_h = (bbox_dev.w - bbox_dev.y) * zy;
-    if (min(proj_w, proj_h) < 12.0) {
-        const vec2 rgss[4] = vec2[4](
-            vec2(-0.375, -0.125),
-            vec2( 0.125, -0.375),
-            vec2( 0.375,  0.125),
-            vec2(-0.125,  0.375)
-        );
-        float sum = 0.0;
-        for (int k = 0; k < 4; ++k) {
-            sum += eval_f32_path_single_tap(
-                page_px.x + rgss[k].x / zx,
-                page_px.y + rgss[k].y / zy,
-                zx * 2.0, zy * 2.0,
-                bbox_dev, h_band_off, num_h, num_v, index_base, curve_base, even_odd,
-                aux, off0.y, off1.x, off1.y
-            );
+    float inv_px_w = 1.0 / max(px_hi - px_lo, 1e-6);
+    float inv_ext_x = 1.0 / max(bbox_dev.z - bbox_dev.x, 1e-6);
+    float inv_ext_y = 1.0 / max(bbox_dev.w - bbox_dev.y, 1e-6);
+    uint tx = (num_x > 1u)
+        ? uint(clamp(int(floor((page_px.x - bbox_dev.x) * inv_ext_x * float(num_x))), 0, int(num_x) - 1))
+        : 0u;
+
+    float cov_sum = 0.0;
+    float dy_sub = inv_zy * 0.125;
+
+    for (int sub = 0; sub < 8; ++sub) {
+        float y_s = py_lo + (float(sub) + 0.5) * dy_sub;
+        if (y_s < bbox_dev.y || y_s >= bbox_dev.w) {
+            continue;
         }
-        return clamp(sum * 0.25, 0.0, 1.0);
+        uint by = uint(clamp(int(floor((y_s - bbox_dev.y) * inv_ext_y * float(num_h))), 0, int(num_h) - 1));
+        uint cell_idx = (num_x > 1u) ? (by * num_x + tx) : by;
+        uint b_word = off0.y + (h_band_off + cell_idx) * 2u;
+        uint count = aux.words[b_word];
+        uint idx_pos = off1.x + index_base + aux.words[b_word + 1u];
+
+        int right_wind = 0;
+        if (num_x > 1u) {
+            right_wind = int(aux.words[idx_pos]);
+            idx_pos += 1u;
+        }
+
+        float xs[16];
+        int dirs[16];
+        int bins[16];
+        int n_cross = 0;
+        bool overflow = false;
+
+        for (uint k = 0u; k < count; ++k) {
+            uint ci = curve_base + aux.words[idx_pos + k];
+            uint cw = off1.y + ci * 8u;
+            float c0x = uintBitsToFloat(aux.words[cw + 0u]);
+            float c0y = uintBitsToFloat(aux.words[cw + 1u]);
+            float c1x = uintBitsToFloat(aux.words[cw + 2u]);
+            float c1y = uintBitsToFloat(aux.words[cw + 3u]);
+            float c2x = uintBitsToFloat(aux.words[cw + 4u]);
+            float c2y = uintBitsToFloat(aux.words[cw + 5u]);
+            if (max(max(c0x, c1x), c2x) < px_lo) {
+                break;
+            }
+            float ymin = min(c0y, c2y);
+            float ymax = max(c0y, c2y);
+            if (y_s < ymin || y_s >= ymax) {
+                continue;
+            }
+            bool geom_up = (c0y < c2y);
+            int dir = int(aux.words[cw + 7u]);
+            bool is_line = (aux.words[cw + 6u] & 1u) != 0u;
+            float x_hit;
+            if (is_line) {
+                float t = (y_s - c0y) / (c2y - c0y);
+                x_hit = c0x + t * (c2x - c0x);
+            } else {
+                float a = c0y - 2.0 * c1y + c2y;
+                float b = c0y - c1y;
+                float c = c0y - y_s;
+                float s_root = sqrt(max(b * b - a * c, 0.0));
+                float denom = geom_up ? (b - s_root) : (b + s_root);
+                float t = (abs(denom) > 1e-12) ? clamp(c / denom, 0.0, 1.0) : 0.0;
+                float mt = 1.0 - t;
+                x_hit = mt * (mt * c0x + t * c1x) + t * (mt * c1x + t * c2x);
+            }
+            if (x_hit >= px_hi) {
+                right_wind += dir;
+            } else if (x_hit > px_lo) {
+                if (!overflow) {
+                    if (n_cross < 16) {
+                        xs[n_cross] = x_hit;
+                        dirs[n_cross] = dir;
+                        n_cross += 1;
+                    } else {
+                        overflow = true;
+                        for (int m = 0; m < 16; ++m) { bins[m] = 0; }
+                        for (int j = 0; j < 16; ++j) {
+                            int b = clamp(int(floor((xs[j] - px_lo) * inv_px_w * 16.0 + 0.5)), 0, 16);
+                            if (b == 16) { right_wind += dirs[j]; }
+                            else if (b > 0) { bins[b - 1] += dirs[j]; }
+                        }
+                        int b = clamp(int(floor((x_hit - px_lo) * inv_px_w * 16.0 + 0.5)), 0, 16);
+                        if (b == 16) { right_wind += dir; }
+                        else if (b > 0) { bins[b - 1] += dir; }
+                    }
+                } else {
+                    int b = clamp(int(floor((x_hit - px_lo) * inv_px_w * 16.0 + 0.5)), 0, 16);
+                    if (b == 16) { right_wind += dir; }
+                    else if (b > 0) { bins[b - 1] += dir; }
+                }
+            }
+        }
+
+        if (!overflow) {
+            if (n_cross == 0) {
+                bool inside = even_odd ? ((right_wind & 1) != 0) : (right_wind != 0);
+                if (inside) { cov_sum += 1.0; }
+            } else {
+                for (int i = 1; i < n_cross; ++i) {
+                    float vx = xs[i];
+                    int vd = dirs[i];
+                    int j = i - 1;
+                    while (j >= 0 && xs[j] < vx) {
+                        xs[j + 1] = xs[j];
+                        dirs[j + 1] = dirs[j];
+                        j -= 1;
+                    }
+                    xs[j + 1] = vx;
+                    dirs[j + 1] = vd;
+                }
+                float prev_x = px_hi;
+                int w = right_wind;
+                float row_len = 0.0;
+                for (int j = 0; j < n_cross; ++j) {
+                    bool inside = even_odd ? ((w & 1) != 0) : (w != 0);
+                    if (inside) { row_len += (prev_x - xs[j]); }
+                    w += dirs[j];
+                    prev_x = xs[j];
+                }
+                bool inside_l = even_odd ? ((w & 1) != 0) : (w != 0);
+                if (inside_l) { row_len += (prev_x - px_lo); }
+                cov_sum += row_len * inv_px_w;
+            }
+        } else {
+            int w = right_wind;
+            float hits = 0.0;
+            for (int m = 15; m >= 0; --m) {
+                bool inside = even_odd ? ((w & 1) != 0) : (w != 0);
+                if (inside) { hits += 1.0; }
+                if (m > 0) { w += bins[m - 1]; }
+            }
+            cov_sum += hits * (1.0 / 16.0);
+        }
     }
 
-    return eval_f32_path_single_tap(
-        page_px.x, page_px.y, zx, zy,
-        bbox_dev, h_band_off, num_h, num_v, index_base, curve_base, even_odd,
-        aux, off0.y, off1.x, off1.y
-    );
+    return clamp(cov_sum * 0.125, 0.0, 1.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,10 +1112,6 @@ ElemEval eval_image_quad_split(
     float u = lx;
     float v = 1.0 - ly;
     bool is_mask = (flags & FLAG_STROKED_OR_MASK) != 0u;
-    bool inside_non_mask = !is_mask && (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0);
-    if (!inside_non_mask && !is_mask) {
-        return res;
-    }
 
     float inv_zx = 1.0 / max(zp.x, 1e-4);
     float inv_zy = 1.0 / max(zp.y, 1e-4);
@@ -1123,6 +1122,11 @@ ElemEval eval_image_quad_split(
     vec4 params2 = read_paint_params2(inst.paint_or_color);
     uint bindless_slot = TexMapBuf(scene_tex_map_bda()).slots[inst.payload_a];
 
+    bool inside_uv = (u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0);
+    if (!is_mask && !inside_uv) {
+        return res;
+    }
+
     if ((flags & FLAG_ONE_BPP_BITPLANE) != 0u) {
         int iw = max(int(params1.x), 1);
         int ih = max(int(params1.y), 1);
@@ -1130,28 +1134,33 @@ ElemEval eval_image_quad_split(
         float fh = float(ih);
         float fp_x = du_px * fw;
         float fp_y = dv_px * fh;
+        bool downsampled = (fp_x > 1.05 || fp_y > 1.05);
         float edge = 1.0;
         if (is_mask) {
-            if (fp_x > 1.05 || fp_y > 1.05) {
-                float x0_f = max(u * fw - 0.5 * fp_x, 0.0);
-                float x1_f = min(u * fw + 0.5 * fp_x, fw);
-                float y0_f = max(v * fh - 0.5 * fp_y, 0.0);
-                float y1_f = min(v * fh + 0.5 * fp_y, fh);
-                if (x1_f <= x0_f || y1_f <= y0_f) { return res; }
-                edge = clamp(((x1_f - x0_f) * (y1_f - y0_f)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
-            } else if (!(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0)) {
+            if (downsampled) {
+                float ex0 = max(u * fw - 0.5 * fp_x, 0.0);
+                float ex1 = min(u * fw + 0.5 * fp_x, fw);
+                float ey0 = max(v * fh - 0.5 * fp_y, 0.0);
+                float ey1 = min(v * fh + 0.5 * fp_y, fh);
+                if (ex1 <= ex0 || ey1 <= ey0) { return res; }
+                edge = clamp(((ex1 - ex0) * (ey1 - ey0)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
+            } else if (!inside_uv) {
                 return res;
             }
         }
-        bool black_is_1 = params1.z > 0.5;
         float uc = clamp(u, 0.0, 1.0);
         float vc = clamp(v, 0.0, 1.0);
+        float x0_f = max(uc * fw - 0.5 * fp_x, 0.0);
+        float x1_f = min(uc * fw + 0.5 * fp_x, fw);
+        float y0_f = max(vc * fh - 0.5 * fp_y, 0.0);
+        float y1_f = min(vc * fh + 0.5 * fp_y, fh);
+        bool black_is_1 = params1.z > 0.5;
         float ink_f = 0.0;
-        if (fp_x > 1.05 || fp_y > 1.05) {
-            int ix0 = clamp(int(floor(uc * fw - 0.5 * fp_x + 1e-4)), 0, iw - 1);
-            int ix1 = clamp(int(ceil(uc * fw + 0.5 * fp_x - 1e-4)), ix0 + 1, iw);
-            int iy0 = clamp(int(floor(vc * fh - 0.5 * fp_y + 1e-4)), 0, ih - 1);
-            int iy1 = clamp(int(ceil(vc * fh + 0.5 * fp_y - 1e-4)), iy0 + 1, ih);
+        if (downsampled && x1_f > x0_f && y1_f > y0_f) {
+            int ix0 = clamp(int(floor(x0_f + 1e-4)), 0, iw - 1);
+            int ix1 = clamp(int(ceil(x1_f - 1e-4)), ix0 + 1, iw);
+            int iy0 = clamp(int(floor(y0_f + 1e-4)), 0, ih - 1);
+            int iy1 = clamp(int(ceil(y1_f - 1e-4)), iy0 + 1, ih);
             int n_cols = ix1 - ix0;
             int n_rows = iy1 - iy0;
             int step_y = (n_rows > 64) ? max(n_rows / 32, 1) : 1;
@@ -1193,49 +1202,57 @@ ElemEval eval_image_quad_split(
         } else {
             float luma = 1.0 - ink_f;
             res.cs = vec3(luma);
-            res.f = edge;
+            res.f = 1.0;
             res.q = opacity * sm;
         }
         return res;
     }
 
+    vec4 params0 = read_paint_params0(inst.paint_or_color);
     ivec2 dims = textureSize(u_textures[nonuniformEXT(bindless_slot)], 0);
-    int iw = max(dims.x, 1);
-    int ih = max(dims.y, 1);
+    int x_base = clamp(int(round(params0.x * float(dims.x))), 0, max(dims.x - 1, 0));
+    int y_base = clamp(int(round(params0.y * float(dims.y))), 0, max(dims.y - 1, 0));
+    int iw = max(int(round((params0.z - params0.x) * float(dims.x))), 1);
+    int ih = max(int(round((params0.w - params0.y) * float(dims.y))), 1);
+    iw = min(iw, max(dims.x - x_base, 1));
+    ih = min(ih, max(dims.y - y_base, 1));
     float fw = float(iw);
     float fh = float(ih);
     float fp_x = du_px * fw;
     float fp_y = dv_px * fh;
+    bool is_straight_16 = (hdr.z & IMAGE_FLAG_STRAIGHT_16) != 0u;
+    uint mode_flag = hdr.w;
+    bool downsampled = (mode_flag != 3u) && (fp_x > 1.05 || fp_y > 1.05);
     float edge = 1.0;
     if (is_mask) {
         if (fp_x > 1.05 || fp_y > 1.05) {
-            float x0_f = max(u * fw - 0.5 * fp_x, 0.0);
-            float x1_f = min(u * fw + 0.5 * fp_x, fw);
-            float y0_f = max(v * fh - 0.5 * fp_y, 0.0);
-            float y1_f = min(v * fh + 0.5 * fp_y, fh);
-            if (x1_f <= x0_f || y1_f <= y0_f) { return res; }
-            edge = clamp(((x1_f - x0_f) * (y1_f - y0_f)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
-        } else if (!(u >= 0.0 && u <= 1.0 && v >= 0.0 && v <= 1.0)) {
+            float ex0 = max(u * fw - 0.5 * fp_x, 0.0);
+            float ex1 = min(u * fw + 0.5 * fp_x, fw);
+            float ey0 = max(v * fh - 0.5 * fp_y, 0.0);
+            float ey1 = min(v * fh + 0.5 * fp_y, fh);
+            if (ex1 <= ex0 || ey1 <= ey0) { return res; }
+            edge = clamp(((ex1 - ex0) * (ey1 - ey0)) / max(fp_x * fp_y, 1e-6), 0.0, 1.0);
+        } else if (!inside_uv) {
             return res;
         }
     }
-
-    bool is_straight_16 = (hdr.z & IMAGE_FLAG_STRAIGHT_16) != 0u;
-    uint mode_flag = hdr.w;
     float uc = clamp(u, 0.0, 1.0);
     float vc = clamp(v, 0.0, 1.0);
+    // Match image_box_span on CPU. Keep fractional mask coverage independent.
+    bool fit_edges = !is_mask && ((tr.m[1] == 0.0 && tr.m[2] == 0.0) || (tr.m[0] == 0.0 && tr.m[3] == 0.0));
+    float fx0 = (fit_edges && fp_x > 1.0 && uc * fw < fp_x) ? 0.0 : max(uc * fw - 0.5 * fp_x, 0.0);
+    float fx1 = (fit_edges && fp_x > 1.0 && uc * fw + fp_x > fw) ? fw : min(uc * fw + 0.5 * fp_x, fw);
+    float fy0 = (fit_edges && fp_y > 1.0 && vc * fh < fp_y) ? 0.0 : max(vc * fh - 0.5 * fp_y, 0.0);
+    float fy1 = (fit_edges && fp_y > 1.0 && vc * fh + fp_y > fh) ? fh : min(vc * fh + 0.5 * fp_y, fh);
+
     vec4 st = vec4(0.0);
 
-    if (mode_flag == 3u || (fp_x <= 1.05 && fp_y <= 1.05)) {
+    if (!downsampled || fx1 <= fx0 || fy1 <= fy0) {
         int sx = min(int(floor(uc * fw)), iw - 1);
         int sy = min(int(floor(vc * fh)), ih - 1);
-        vec4 p = texelFetch(u_textures[nonuniformEXT(bindless_slot)], ivec2(sx, sy), 0);
+        vec4 p = texelFetch(u_textures[nonuniformEXT(bindless_slot)], ivec2(x_base + sx, y_base + sy), 0);
         st = is_straight_16 ? clamp(p, vec4(0.0), vec4(1.0)) : premul_to_straight(p);
     } else {
-        float fx0 = clamp(uc * fw - 0.5 * fp_x, 0.0, fw);
-        float fx1 = clamp(uc * fw + 0.5 * fp_x, 0.0, fw);
-        float fy0 = clamp(vc * fh - 0.5 * fp_y, 0.0, fh);
-        float fy1 = clamp(vc * fh + 0.5 * fp_y, 0.0, fh);
         int ix0 = min(int(floor(fx0)), iw - 1);
         int ix1 = clamp(int(ceil(fx1)), ix0 + 1, iw);
         int iy0 = min(int(floor(fy0)), ih - 1);
@@ -1249,7 +1266,7 @@ ElemEval eval_image_quad_split(
             for (int sx = ix0; sx < ix1; sx += step_x) {
                 float wx = (step_x == 1) ? (min(float(sx + 1), fx1) - max(float(sx), fx0)) : 1.0;
                 float w = wx * wy;
-                vec4 p = texelFetch(u_textures[nonuniformEXT(bindless_slot)], ivec2(sx, sy), 0);
+                vec4 p = texelFetch(u_textures[nonuniformEXT(bindless_slot)], ivec2(x_base + sx, y_base + sy), 0);
                 if (is_straight_16) {
                     p = vec4(p.rgb * p.a, p.a);
                 }

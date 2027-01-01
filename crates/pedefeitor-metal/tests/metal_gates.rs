@@ -26,7 +26,14 @@ fn init_metal_or_skip() -> Option<Apple7MetalRenderer> {
     match Apple7MetalRenderer::new() {
         Ok(r) => Some(r),
         Err(e) => {
-            eprintln!("Skipping Metal hardware gate (no Metal GPU on host): {e}");
+            let msg = format!("{e}");
+            if msg.contains("MSL compilation failed")
+                || msg.contains("pipeline")
+                || msg.contains("function")
+            {
+                panic!("Metal GPU is available but shader/pipeline init failed: {msg}");
+            }
+            eprintln!("Skipping Metal hardware gate (no Metal GPU on host): {msg}");
             None
         }
     }

@@ -29,12 +29,13 @@ use objc2_foundation::NSString;
 use objc2_io_surface::IOSurfaceRef;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary,
-    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLScissorRect, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLCompileOptions,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDataType,
+    MTLDevice, MTLFunctionConstantValues, MTLLibrary, MTLLoadAction, MTLOrigin, MTLPixelFormat,
+    MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
+    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect,
+    MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType,
+    MTLTextureUsage,
 };
 use pedefeitor_core::{
     DARWIN_VM_PAGE_SIZE, GpuAuxHeader, PageAlignedSlab, PdfBlendMode, PdfError, PrimKind,
@@ -42,7 +43,8 @@ use pedefeitor_core::{
 };
 use pedefeitor_glyph::SlugAtlasSnapshot;
 use pedefeitor_transduce::{
-    PackedSoftMaskAtlas, PreparedGpuScene, TransducedImage, TransducedPage, compute_viewport_tiles,
+    PackedSoftMaskAtlas, PreparedGpuScene, PreparedGpuSceneOwnedSlabs, TransducedImage,
+    TransducedPage, compute_viewport_tiles,
 };
 
 use crate::SharedMetalBufferView;
@@ -356,27 +358,7 @@ impl RenderTargetSlot {
     }
 }
 
-type AtlasFingerprint = ([usize; 4], [u8; 32]);
-
-#[inline]
-fn atlas_fingerprint(slices: [&[u8]; 4]) -> AtlasFingerprint {
-    let lens = [
-        slices[0].len(),
-        slices[1].len(),
-        slices[2].len(),
-        slices[3].len(),
-    ];
-    let mut sig = [0u8; 32];
-    let h = slices[0];
-    let n0 = h.len().min(16);
-    sig[..n0].copy_from_slice(&h[..n0]);
-    let c = slices[3];
-    let n1 = c.len().min(16);
-    if n1 > 0 {
-        sig[16..16 + n1].copy_from_slice(&c[c.len() - n1..]);
-    }
-    (lens, sig)
-}
+type AtlasFingerprint = (u64, u64);
 
 struct MetalResourcePool {
     scene_ring: Vec<PreMappedBuffer>,
@@ -401,8 +383,22 @@ pub struct PendingMetalPage {
     active_capture_mgr: Option<Retained<objc2_metal::MTLCaptureManager>>,
     _atlas_keepalive: Arc<PreMappedBuffer>,
     _scene_keepalive: [MtlBuf; 5],
+    // SAFETY: `_owned_prep_slabs` MUST drop AFTER `_scene_keepalive` so zero-copy
+    // `newBufferWithBytesNoCopy` `MTLBuffer` wrappers release before backing slabs are unmapped!
+    _owned_prep_slabs: Option<PreparedGpuSceneOwnedSlabs>,
     _memless_keepalive: Option<[MtlTex; 3]>,
     _extra_keepalive: Vec<MtlTex>,
+    completed: bool,
+}
+
+impl Drop for PendingMetalPage {
+    fn drop(&mut self) {
+        if !self.completed && self._owned_prep_slabs.is_some() {
+            // Guarantee GPU finishes reading zero-copy slabs even if caller drops early.
+            self.cmd_buf.waitUntilCompleted();
+            self.completed = true;
+        }
+    }
 }
 
 unsafe impl Send for MetalResourcePool {}
@@ -413,6 +409,8 @@ pub struct Apple7MetalRenderer {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// Tier 2: Full 4-attachment (`root`, `grp1`, `grp2`, `masks`) programmable-blending TBDR pipeline.
     pipeline_tbdr: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// Tier 2: In-pass transparent Page Group -> `vp.bg_rgba8` resolve pipeline (ISO 32000-1 §11.4.2).
+    pipeline_tbdr_resolve_bg: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Tier 1: Specialized 1-attachment hardware-ROP pipelines `[mode: 0=SDF, 1=Slug, 2=General][blend: 0=Normal, 1=Multiply, 2=Screen]`.
     rop_pipelines: [[Retained<ProtocolObject<dyn MTLRenderPipelineState>>; 3]; 3],
     /// Tier 3: Unbounded R8Unorm clip push/intersect pipeline.
@@ -548,8 +546,11 @@ impl Apple7MetalRenderer {
             .ok_or_else(|| PdfError::Gpu("failed to create MTLCommandQueue".to_string()))?;
 
         let src = NSString::from_str(SLUG_TBDR_APPLE7_MSL);
+        let compile_opts = MTLCompileOptions::new();
+        #[allow(deprecated)]
+        compile_opts.setFastMathEnabled(false);
         let library = device
-            .newLibraryWithSource_options_error(&src, None)
+            .newLibraryWithSource_options_error(&src, Some(&compile_opts))
             .map_err(|e| PdfError::Gpu(format!("MSL compilation failed: {e:?}")))?;
 
         let get_fn = |name: &str| {
@@ -560,6 +561,7 @@ impl Apple7MetalRenderer {
 
         let vs_fn = get_fn("slug_tbdr_vs")?;
         let tbdr_fs_fn = get_fn("slug_tbdr_fs")?;
+        let tbdr_resolve_bg_fs_fn = get_fn("slug_tbdr_resolve_bg_fs")?;
         let clip_fs_fn = get_fn("slug_clip_r8_fs")?;
         let root_clipped_fs_fn = get_fn("slug_root_clipped_fs")?;
         let group_mrt_fs_fn = get_fn("slug_group_mrt_fs")?;
@@ -586,6 +588,26 @@ impl Apple7MetalRenderer {
         let pipeline_tbdr = device
             .newRenderPipelineStateWithDescriptor_error(&tbdr_desc)
             .map_err(|e| PdfError::Gpu(format!("Metal TBDR PSO creation failed: {e:?}")))?;
+
+        let tbdr_bg_desc = MTLRenderPipelineDescriptor::new();
+        tbdr_bg_desc.setVertexFunction(Some(&blit_vs_fn));
+        tbdr_bg_desc.setFragmentFunction(Some(&tbdr_resolve_bg_fs_fn));
+        unsafe {
+            let ca = tbdr_bg_desc.colorAttachments();
+            ca.objectAtIndexedSubscript(0)
+                .setPixelFormat(MTLPixelFormat::RGBA8Unorm);
+            ca.objectAtIndexedSubscript(1)
+                .setPixelFormat(MTLPixelFormat::RGBA16Float);
+            ca.objectAtIndexedSubscript(2)
+                .setPixelFormat(MTLPixelFormat::RGBA16Float);
+            ca.objectAtIndexedSubscript(3)
+                .setPixelFormat(MTLPixelFormat::RGBA16Float);
+        }
+        let pipeline_tbdr_resolve_bg = device
+            .newRenderPipelineStateWithDescriptor_error(&tbdr_bg_desc)
+            .map_err(|e| {
+                PdfError::Gpu(format!("Metal TBDR resolve_bg PSO creation failed: {e:?}"))
+            })?;
 
         // Tier 1: Specialized 1-attachment hardware-ROP PSOs
         let rop_pipelines = [
@@ -713,6 +735,7 @@ impl Apple7MetalRenderer {
             device,
             queue,
             pipeline_tbdr,
+            pipeline_tbdr_resolve_bg,
             rop_pipelines,
             pipeline_clip_r8,
             root_clipped_pipelines,
@@ -871,7 +894,7 @@ impl Apple7MetalRenderer {
         let mut agg = Apple7RenderMetrics::default();
         let mut hw_total = 0u64;
         let mut any_hw = false;
-        let prep = PreparedGpuScene::prepare(page, APPLE7_MAX_TEX_DIM);
+        let prep = PreparedGpuScene::prepare_with_limits(page, APPLE7_MAX_TEX_DIM, 2048);
 
         for tile in tiles {
             let pending = autoreleasepool(|_| {
@@ -920,16 +943,26 @@ impl Apple7MetalRenderer {
         atlas: &SlugAtlasSnapshot,
         enable_gpu_counters: bool,
     ) -> Result<PendingMetalPage> {
+        let w = (page.viewport.viewport_size_px[0].round() as u32).max(1);
+        let h = (page.viewport.viewport_size_px[1].round() as u32).max(1);
+        if w > APPLE7_MAX_TEX_DIM || h > APPLE7_MAX_TEX_DIM {
+            return Err(PdfError::LimitExceeded(
+                "metal_viewport_exceeds_max_tex_dim",
+            ));
+        }
         autoreleasepool(|_| {
-            let prep = PreparedGpuScene::prepare(page, APPLE7_MAX_TEX_DIM);
-            self.submit_prepared_async_inner(
+            let prep = PreparedGpuScene::prepare_with_limits(page, APPLE7_MAX_TEX_DIM, 2048);
+            let mut pending = self.submit_prepared_async_inner(
                 slot_idx % METAL_RING_SLOTS,
                 page,
                 &prep,
                 &page.viewport,
                 atlas,
                 enable_gpu_counters,
-            )
+            )?;
+            // Keep zero-copy prepared slabs alive until `cmd_buf.waitUntilCompleted()` finishes!
+            pending._owned_prep_slabs = Some(prep.into_owned_slabs());
+            Ok(pending)
         })
     }
 
@@ -963,16 +996,18 @@ impl Apple7MetalRenderer {
         mut pending: PendingMetalPage,
         visitor: impl FnOnce(&[u8], usize, usize, usize),
     ) -> Result<(Apple7RenderPlan, Apple7RenderMetrics)> {
-        autoreleasepool(|_| {
+        let cb_res = autoreleasepool(|_| -> Result<()> {
             pending.cmd_buf.waitUntilCompleted();
+            pending.completed = true;
+            if let Some(mgr) = pending.active_capture_mgr.take() {
+                mgr.stopCapture();
+            }
+            check_cmd_buf_status(&pending.cmd_buf)?;
             let gpu_start = pending.cmd_buf.GPUStartTime();
             let gpu_end = pending.cmd_buf.GPUEndTime();
             if gpu_end >= gpu_start && gpu_end > 0.0 {
                 pending.metrics.gpu_hw_exec_ns =
                     Some(((gpu_end - gpu_start) * 1_000_000_000.0).round() as u64);
-            }
-            if let Some(mgr) = pending.active_capture_mgr.take() {
-                mgr.stopCapture();
             }
             if let Some(ref rbuf) = pending.root_buf {
                 let len = pending.row_stride * pending.h;
@@ -1005,8 +1040,10 @@ impl Apple7MetalRenderer {
                 }
                 visitor(&tmp, pending.w, pending.h, row_bytes);
             }
+            Ok(())
         });
-        Ok((pending.plan, pending.metrics))
+        cb_res?;
+        Ok((pending.plan.clone(), std::mem::take(&mut pending.metrics)))
     }
 
     #[profiling::function]
@@ -1072,7 +1109,21 @@ impl Apple7MetalRenderer {
         let h = (vp.viewport_size_px[1].round() as usize).max(1);
 
         let use_rop = prep.reqs.can_use_rop_fast_path();
-        let use_full_state = !use_rop && prep.reqs.needs_full_state_pass();
+        // Tier 2 `Memoryless` TBDR discards on-chip tile SRAM (`DontCare`) at encoder end and
+        // therefore cannot chunk across multiple `MTLCommandBuffer`s. Route pages with heavy
+        // full-viewport clip chains or very large programmable-blend instance counts to Tier 3
+        // so chunked `MTLCommandBuffer` submission never triggers macOS's GPU watchdog timeout.
+        let tier2_exceeds_single_cb_budget = !use_rop
+            && !prep.reqs.needs_full_state_pass()
+            && (prep.instances().len() > 16_384
+                || prep
+                    .instances()
+                    .iter()
+                    .filter(|inst| inst.kind() == Some(PrimKind::ClipPush))
+                    .count()
+                    > 128);
+        let use_full_state =
+            !use_rop && (prep.reqs.needs_full_state_pass() || tier2_exceeds_single_cb_budget);
         let need_memless = !use_rop && !use_full_state;
 
         let mut pool = self
@@ -1091,7 +1142,7 @@ impl Apple7MetalRenderer {
             bytemuck::cast_slice(atlas.curve_indices.as_slice()),
             bytemuck::cast_slice(atlas.curves_f16.as_slice()),
         ];
-        let fp = atlas_fingerprint(atlas_slices);
+        let fp = (atlas.atlas_id, atlas.generation);
         if pool.atlas_key != Some(fp) {
             if let Some(ab) = Arc::get_mut(&mut pool.atlas_buf) {
                 pool.atlas_offsets = ab.pack(&self.device, atlas_slices)?;
@@ -1109,7 +1160,7 @@ impl Apple7MetalRenderer {
         // 2. Scene + Aux buffers: pack <= 2 MiB pages into pre-mapped ring slot; wrap giant pages zero-copy.
         let scene_slices: [&[u8]; 5] = [
             bytemuck::cast_slice(prep.instances()),
-            bytemuck::cast_slice(page.transforms.as_slice()),
+            bytemuck::cast_slice(prep.transforms()),
             bytemuck::cast_slice(prep.paints()),
             bytemuck::cast_slice(page.shading_colors.as_slice()),
             bytemuck::cast_slice(prep.aux_u32.as_slice()),
@@ -1122,12 +1173,13 @@ impl Apple7MetalRenderer {
                 ([b.clone(), b.clone(), b.clone(), b.clone(), b], offs)
             } else {
                 let inst_view = view_from_page_aligned_slab(prep.instances_slab())?;
+                let xform_view = view_from_page_aligned_slab(prep.transforms_slab())?;
                 let paint_view = view_from_page_aligned_slab(prep.paints_slab())?;
                 let aux_view = view_from_page_aligned_slab(&prep.aux_u32)?;
                 (
                     [
                         self.wrap_view_no_copy(inst_view)?,
-                        self.wrap_view_no_copy(views.transforms)?,
+                        self.wrap_view_no_copy(xform_view)?,
                         self.wrap_view_no_copy(paint_view)?,
                         self.wrap_view_no_copy(views.shading_colors)?,
                         self.wrap_view_no_copy(aux_view)?,
@@ -1198,17 +1250,17 @@ impl Apple7MetalRenderer {
             None
         };
 
-        let cmd_buf = self
+        let mut cmd_buf = self
             .queue
             .commandBuffer()
             .ok_or_else(|| PdfError::Gpu("failed to create MTLCommandBuffer".to_string()))?;
         cmd_buf.enqueue();
 
         if use_full_state {
-            // Tier 3: Exact Full-State ISO 32000-1 Multi-Pass Metal!
+            // Tier 3: Exact Full-State ISO 32000-1 Multi-Pass Metal with command-buffer chunking!
             let fs_targets = pool.rt_ring[slot_idx].full_state.as_mut().unwrap();
             self.encode_full_state_metal(
-                &cmd_buf,
+                &mut cmd_buf,
                 fs_targets,
                 &root_tex,
                 page,
@@ -1227,6 +1279,9 @@ impl Apple7MetalRenderer {
         } else {
             drop(pool);
             // Tier 1 (Hardware ROP) or Tier 2 (28.6 KiB Single-Pass Apple7 TBDR)
+            // ISO 32000-1 §11.4.2: On Tier 2 with non-Normal blends, clear `root_tex` to
+            // transparent `(0,0,0,0)` Page Group and composite over `vp.bg_rgba8` in-pass!
+            let tbdr_transparent_pg = !use_rop && prep.reqs.has_non_normal_blend;
             let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
             let cas = rpd.colorAttachments();
             unsafe {
@@ -1235,11 +1290,20 @@ impl Apple7MetalRenderer {
                 c0.setLoadAction(MTLLoadAction::Clear);
                 c0.setStoreAction(MTLStoreAction::Store);
                 let bg = vp.bg_rgba8.to_le_bytes();
-                c0.setClearColor(objc2_metal::MTLClearColor {
-                    red: bg[0] as f64 / 255.0,
-                    green: bg[1] as f64 / 255.0,
-                    blue: bg[2] as f64 / 255.0,
-                    alpha: bg[3] as f64 / 255.0,
+                c0.setClearColor(if tbdr_transparent_pg {
+                    objc2_metal::MTLClearColor {
+                        red: 0.0,
+                        green: 0.0,
+                        blue: 0.0,
+                        alpha: 0.0,
+                    }
+                } else {
+                    objc2_metal::MTLClearColor {
+                        red: bg[0] as f64 / 255.0,
+                        green: bg[1] as f64 / 255.0,
+                        blue: bg[2] as f64 / 255.0,
+                        alpha: bg[3] as f64 / 255.0,
+                    }
                 });
                 if let Some([ref g1, ref g2, ref mk]) = memless_keepalive {
                     for (slot, tex, clear_a) in [
@@ -1344,6 +1408,18 @@ impl Apple7MetalRenderer {
                 metrics.coalesced_draw_calls += 1;
                 run_start = run_end;
             }
+            if tbdr_transparent_pg {
+                enc.setRenderPipelineState(&self.pipeline_tbdr_resolve_bg);
+                let vp_bytes = bytemuck::bytes_of(vp);
+                unsafe {
+                    enc.setFragmentBytes_length_atIndex(
+                        NonNull::new_unchecked(vp_bytes.as_ptr() as *mut c_void),
+                        vp_bytes.len(),
+                        0,
+                    );
+                    enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+                }
+            }
             enc.endEncoding();
         }
 
@@ -1362,8 +1438,10 @@ impl Apple7MetalRenderer {
             active_capture_mgr,
             _atlas_keepalive: atlas_keepalive,
             _scene_keepalive: scene_bufs,
+            _owned_prep_slabs: None,
             _memless_keepalive: memless_keepalive,
             _extra_keepalive: extra_keepalive,
+            completed: false,
         })
     }
 
@@ -1415,10 +1493,12 @@ impl Apple7MetalRenderer {
     }
 
     /// Tier 3: Exact Full-State ISO 32000-1 Metal Multi-Pass Renderer.
+    /// Commits intermediate `MTLCommandBuffer`s every ~128 encoders so 100k clips / 5k groups
+    /// never exhaust macOS `IOGPUMetalDeviceShmem`.
     #[allow(clippy::too_many_arguments)]
     fn encode_full_state_metal(
         &self,
-        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+        cmd_buf: &mut Retained<ProtocolObject<dyn MTLCommandBuffer>>,
         fs: &mut FullStateTargets,
         root_tex: &MtlTex,
         page: &TransducedPage,
@@ -1435,10 +1515,40 @@ impl Apple7MetalRenderer {
     ) -> Result<()> {
         let w = fs.w;
         let h = fs.h;
-        let bg = vp.bg_rgba8.to_le_bytes();
-        let bg_opaque = bg[3] == 255;
+        let mut encoders_in_cb: u32 = 0;
+        // Bound concurrent in-flight chunked `MTLCommandBuffer`s to 4 (matching Vulkan's
+        // `CMD_CHUNK_RING`), preventing Apple Metal's 64-CB `MTLCommandQueue` ring exhaustion
+        // and driver shmem drops on extreme 100k-pass PDFs while adding zero stalls on normal pages.
+        let mut in_flight_cbs: std::collections::VecDeque<
+            Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        > = std::collections::VecDeque::with_capacity(4);
 
-        // Clear `fs.root_rw` (`RGBA16Float`) to `vp.bg_rgba8`
+        let mut flush_cb_if_needed =
+            |cmd_buf: &mut Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+             encoders_in_cb: &mut u32|
+             -> Result<()> {
+                if *encoders_in_cb >= 128 {
+                    let committed = cmd_buf.clone();
+                    committed.commit();
+                    in_flight_cbs.push_back(committed);
+                    if in_flight_cbs.len() >= 4
+                        && let Some(oldest) = in_flight_cbs.pop_front()
+                    {
+                        oldest.waitUntilCompleted();
+                        check_cmd_buf_status(&oldest)?;
+                    }
+                    let next = self.queue.commandBuffer().ok_or_else(|| {
+                        PdfError::Gpu("failed to create chunked MTLCommandBuffer".to_string())
+                    })?;
+                    next.enqueue();
+                    *cmd_buf = next;
+                    *encoders_in_cb = 0;
+                }
+                Ok(())
+            };
+
+        // ISO 32000-1 §11.4.2: Clear `fs.root_rw` (`RGBA16Float`) to transparent Page Group
+        // `(0, 0, 0, 0)`. Final `slug_blit_fs` composites the finished Page Group over `vp.bg_rgba8`.
         {
             let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
             unsafe {
@@ -1447,16 +1557,17 @@ impl Apple7MetalRenderer {
                 c0.setLoadAction(MTLLoadAction::Clear);
                 c0.setStoreAction(MTLStoreAction::Store);
                 c0.setClearColor(objc2_metal::MTLClearColor {
-                    red: bg[0] as f64 / 255.0,
-                    green: bg[1] as f64 / 255.0,
-                    blue: bg[2] as f64 / 255.0,
-                    alpha: bg[3] as f64 / 255.0,
+                    red: 0.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 0.0,
                 });
             }
             let enc = cmd_buf
                 .renderCommandEncoderWithDescriptor(&rpd)
                 .ok_or_else(|| PdfError::Gpu("clear root_rw encoder failed".into()))?;
             enc.endEncoding();
+            encoders_in_cb += 1;
         }
 
         #[derive(Copy, Clone)]
@@ -1464,14 +1575,17 @@ impl Apple7MetalRenderer {
             slot: usize, // 1-based index into `fs.groups`
             isolated: bool,
             knockout: bool,
+            entry_clip_depth: usize,
         }
 
         let mut clip_depth: usize = 0;
+        let mut clip_bboxes: Vec<[u32; 4]> = Vec::new();
         let mut group_stack: Vec<GroupState> = Vec::new();
         let insts = prep.instances();
         let mut i = 0usize;
 
         while i < insts.len() {
+            flush_cb_if_needed(cmd_buf, &mut encoders_in_cb)?;
             let inst = insts[i];
             let Some(kind) = inst.kind() else {
                 i += 1;
@@ -1481,48 +1595,71 @@ impl Apple7MetalRenderer {
             match kind {
                 PrimKind::ClipPush => {
                     metrics.draw_break_reasons.clip_mask_push += 1;
+                    let base_clip_depth = group_stack.last().map_or(0, |g| g.entry_clip_depth);
                     let is_intersect = (inst.flags() & prim_flags::CLIP_INTERSECT) != 0;
-                    if is_intersect && clip_depth > 0 {
+                    let inst_bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w as u32, h as u32);
+                    if is_intersect && clip_depth > base_clip_depth {
                         let top = clip_depth - 1;
+                        let eff_bbox = intersect_bbox(clip_bboxes[top], inst_bbox);
+                        clip_bboxes[top] = eff_bbox;
                         let parent_tex = fs.clip_stack[top].clone();
                         let dst_tex = fs.clip_scratch.clone();
-                        self.encode_clip_pass(
-                            cmd_buf,
-                            &dst_tex,
-                            &parent_tex,
-                            i as u32,
-                            vp,
-                            &prep.aux_header,
-                            scene_bufs,
-                            scene_offs,
-                            atlas_mtl,
-                            atlas_offs,
-                            smask_tex,
-                        )?;
+                        autoreleasepool(|_| {
+                            self.encode_clip_pass(
+                                cmd_buf,
+                                &dst_tex,
+                                &parent_tex,
+                                i as u32,
+                                eff_bbox,
+                                vp,
+                                &prep.aux_header,
+                                scene_bufs,
+                                scene_offs,
+                                atlas_mtl,
+                                atlas_offs,
+                                smask_tex,
+                            )
+                        })?;
                         std::mem::swap(&mut fs.clip_stack[top], &mut fs.clip_scratch);
                     } else {
                         fs.ensure_clip_level(&self.device, clip_depth)?;
-                        let parent_tex = if clip_depth == 0 {
-                            self.dummy_white_clip_tex.clone()
+                        let (parent_tex, parent_bbox) = if clip_depth <= base_clip_depth {
+                            (
+                                self.dummy_white_clip_tex.clone(),
+                                [0, 0, w as u32, h as u32],
+                            )
                         } else {
-                            fs.clip_stack[clip_depth - 1].clone()
+                            (
+                                fs.clip_stack[clip_depth - 1].clone(),
+                                clip_bboxes[clip_depth - 1],
+                            )
                         };
+                        let eff_bbox = intersect_bbox(parent_bbox, inst_bbox);
+                        if clip_bboxes.len() <= clip_depth {
+                            clip_bboxes.push(eff_bbox);
+                        } else {
+                            clip_bboxes[clip_depth] = eff_bbox;
+                        }
                         let dst_tex = fs.clip_stack[clip_depth].clone();
-                        self.encode_clip_pass(
-                            cmd_buf,
-                            &dst_tex,
-                            &parent_tex,
-                            i as u32,
-                            vp,
-                            &prep.aux_header,
-                            scene_bufs,
-                            scene_offs,
-                            atlas_mtl,
-                            atlas_offs,
-                            smask_tex,
-                        )?;
+                        autoreleasepool(|_| {
+                            self.encode_clip_pass(
+                                cmd_buf,
+                                &dst_tex,
+                                &parent_tex,
+                                i as u32,
+                                eff_bbox,
+                                vp,
+                                &prep.aux_header,
+                                scene_bufs,
+                                scene_offs,
+                                atlas_mtl,
+                                atlas_offs,
+                                smask_tex,
+                            )
+                        })?;
                         clip_depth += 1;
                     }
+                    encoders_in_cb += 1;
                     metrics.coalesced_draw_calls += 1;
                     i += 1;
                 }
@@ -1539,8 +1676,9 @@ impl Apple7MetalRenderer {
                     let knockout = (inst.flags() & prim_flags::KNOCKOUT_GROUP) != 0;
                     let gidx = slot - 1;
 
-                    // Clear `fg_ag` to (0, 0), and clear `col` & `init` to 0 when isolated
-                    {
+                    // Always clear `fg_ag`, `col`, and `init` to 0 so pooled group textures never
+                    // leak stale pixels outside `copy_box` on non-isolated groups!
+                    autoreleasepool(|_| -> Result<()> {
                         let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
                         unsafe {
                             let cas = rpd.colorAttachments();
@@ -1554,34 +1692,34 @@ impl Apple7MetalRenderer {
                                 blue: 0.0,
                                 alpha: 0.0,
                             });
-                            if isolated {
-                                let c1 = cas.objectAtIndexedSubscript(1);
-                                c1.setTexture(Some(&fs.groups[gidx].col));
-                                c1.setLoadAction(MTLLoadAction::Clear);
-                                c1.setStoreAction(MTLStoreAction::Store);
-                                c1.setClearColor(objc2_metal::MTLClearColor {
-                                    red: 0.0,
-                                    green: 0.0,
-                                    blue: 0.0,
-                                    alpha: 0.0,
-                                });
-                                let c2 = cas.objectAtIndexedSubscript(2);
-                                c2.setTexture(Some(&fs.groups[gidx].init));
-                                c2.setLoadAction(MTLLoadAction::Clear);
-                                c2.setStoreAction(MTLStoreAction::Store);
-                                c2.setClearColor(objc2_metal::MTLClearColor {
-                                    red: 0.0,
-                                    green: 0.0,
-                                    blue: 0.0,
-                                    alpha: 0.0,
-                                });
-                            }
+                            let c1 = cas.objectAtIndexedSubscript(1);
+                            c1.setTexture(Some(&fs.groups[gidx].col));
+                            c1.setLoadAction(MTLLoadAction::Clear);
+                            c1.setStoreAction(MTLStoreAction::Store);
+                            c1.setClearColor(objc2_metal::MTLClearColor {
+                                red: 0.0,
+                                green: 0.0,
+                                blue: 0.0,
+                                alpha: 0.0,
+                            });
+                            let c2 = cas.objectAtIndexedSubscript(2);
+                            c2.setTexture(Some(&fs.groups[gidx].init));
+                            c2.setLoadAction(MTLLoadAction::Clear);
+                            c2.setStoreAction(MTLStoreAction::Store);
+                            c2.setClearColor(objc2_metal::MTLClearColor {
+                                red: 0.0,
+                                green: 0.0,
+                                blue: 0.0,
+                                alpha: 0.0,
+                            });
                         }
                         let enc = cmd_buf
                             .renderCommandEncoderWithDescriptor(&rpd)
                             .ok_or_else(|| PdfError::Gpu("clear group encoder failed".into()))?;
                         enc.endEncoding();
-                    }
+                        Ok(())
+                    })?;
+                    encoders_in_cb += 1;
 
                     if !isolated {
                         // ISO 32000-1 §11.4.6: non-isolated group inside knockout parent inherits
@@ -1599,29 +1737,48 @@ impl Apple7MetalRenderer {
                         } else {
                             [0, 0, w as u32, h as u32]
                         };
-                        blit_copy_subrect(cmd_buf, &src_backdrop, &fs.groups[gidx].col, copy_box)?;
-                        blit_copy_subrect(cmd_buf, &src_backdrop, &fs.groups[gidx].init, copy_box)?;
+                        autoreleasepool(|_| -> Result<()> {
+                            blit_copy_subrect(
+                                cmd_buf,
+                                &src_backdrop,
+                                &fs.groups[gidx].col,
+                                copy_box,
+                            )?;
+                            blit_copy_subrect(
+                                cmd_buf,
+                                &src_backdrop,
+                                &fs.groups[gidx].init,
+                                copy_box,
+                            )
+                        })?;
+                        encoders_in_cb += 2;
                     }
 
                     group_stack.push(GroupState {
                         slot,
                         isolated,
                         knockout,
+                        entry_clip_depth: clip_depth,
                     });
                     i += 1;
                 }
                 PrimKind::GroupPop => {
                     if let Some(child) = group_stack.pop() {
-                        let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w as u32, h as u32);
+                        let parent_opt = group_stack.last().copied();
+                        let parent_base_clip = parent_opt.map_or(0, |p| p.entry_clip_depth);
+                        let has_active_clip = clip_depth > parent_base_clip;
+                        let mut bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w as u32, h as u32);
+                        if has_active_clip {
+                            bbox = intersect_bbox(bbox, clip_bboxes[clip_depth - 1]);
+                        }
                         if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
                             let cidx = child.slot - 1;
-                            let parent_opt = group_stack.last().copied();
                             let opacity = f16::from_bits(inst.aux_f16[1]).to_f32().clamp(0.0, 1.0);
                             let smask_p1 = inst.smask_idx_plus1() as u32;
-                            let clip_tex = if clip_depth == 0 {
-                                self.dummy_white_clip_tex.clone()
-                            } else {
+                            let clip_tex = if has_active_clip {
                                 fs.clip_stack[clip_depth - 1].clone()
+                            } else {
+                                self.dummy_white_clip_tex.clone()
                             };
 
                             let mut rp_flags = 0u32;
@@ -1631,7 +1788,7 @@ impl Apple7MetalRenderer {
                             if parent_opt.is_some_and(|p| p.knockout) {
                                 rp_flags |= 1 << 1;
                             }
-                            if clip_depth > 0 {
+                            if has_active_clip {
                                 rp_flags |= 1 << 2;
                             }
                             if smask_p1 > 0 {
@@ -1657,45 +1814,48 @@ impl Apple7MetalRenderer {
                                 }
                             };
 
-                            blit_copy_subrect(cmd_buf, &dst_col_tex, &fs.dst_col_copy, bbox)?;
-                            if parent_opt.is_some() {
-                                blit_copy_subrect(cmd_buf, &dst_fg_tex, &fs.dst_fg_copy, bbox)?;
-                            }
-
-                            let rp = ResolveParams {
-                                bbox_px: bbox,
-                                op_mode,
-                                blend_mode: inst.blend_mode() as u32,
-                                flags: rp_flags,
-                                smask_p1,
-                                opacity,
-                                zoom_x: vp.zoom_pan[0],
-                                zoom_y: vp.zoom_pan[1],
-                                pan_x: vp.zoom_pan[2],
-                                pan_y: vp.zoom_pan[3],
-                                _pad: [0; 3],
-                            };
-                            self.dispatch_resolve_cs(
-                                cmd_buf,
-                                &rp,
-                                &scene_bufs[4],
-                                scene_offs[4],
-                                &prep.aux_header,
-                                &fs.dst_col_copy,
+                            autoreleasepool(|_| -> Result<()> {
+                                blit_copy_subrect(cmd_buf, &dst_col_tex, &fs.dst_col_copy, bbox)?;
                                 if parent_opt.is_some() {
-                                    &fs.dst_fg_copy
-                                } else {
-                                    &self.dummy_rgba16f_tex
-                                },
-                                &dst_init_tex,
-                                &fs.groups[cidx].col,
-                                &fs.groups[cidx].fg_ag,
-                                &fs.groups[cidx].init,
-                                &clip_tex,
-                                smask_tex,
-                                &dst_col_tex,
-                                &dst_fg_tex,
-                            )?;
+                                    blit_copy_subrect(cmd_buf, &dst_fg_tex, &fs.dst_fg_copy, bbox)?;
+                                }
+
+                                let rp = ResolveParams {
+                                    bbox_px: bbox,
+                                    op_mode,
+                                    blend_mode: inst.blend_mode() as u32,
+                                    flags: rp_flags,
+                                    smask_p1,
+                                    opacity,
+                                    zoom_x: vp.zoom_pan[0],
+                                    zoom_y: vp.zoom_pan[1],
+                                    pan_x: vp.zoom_pan[2],
+                                    pan_y: vp.zoom_pan[3],
+                                    _pad: [0; 3],
+                                };
+                                self.dispatch_resolve_cs(
+                                    cmd_buf,
+                                    &rp,
+                                    &scene_bufs[4],
+                                    scene_offs[4],
+                                    &prep.aux_header,
+                                    &fs.dst_col_copy,
+                                    if parent_opt.is_some() {
+                                        &fs.dst_fg_copy
+                                    } else {
+                                        &self.dummy_rgba16f_tex
+                                    },
+                                    &dst_init_tex,
+                                    &fs.groups[cidx].col,
+                                    &fs.groups[cidx].fg_ag,
+                                    &fs.groups[cidx].init,
+                                    &clip_tex,
+                                    smask_tex,
+                                    &dst_col_tex,
+                                    &dst_fg_tex,
+                                )
+                            })?;
+                            encoders_in_cb += if parent_opt.is_some() { 3 } else { 2 };
                         }
                     }
                     i += 1;
@@ -1703,17 +1863,20 @@ impl Apple7MetalRenderer {
                 _ => {
                     let cur_grp = group_stack.last().copied();
                     let blend = inst.blend_mode();
-                    let clip_tex = if clip_depth == 0 {
-                        self.dummy_white_clip_tex.clone()
+                    let base_clip_depth = cur_grp.map_or(0, |g| g.entry_clip_depth);
+                    let (clip_tex, active_clip_bbox) = if clip_depth <= base_clip_depth {
+                        (self.dummy_white_clip_tex.clone(), None)
                     } else {
-                        fs.clip_stack[clip_depth - 1].clone()
+                        (
+                            fs.clip_stack[clip_depth - 1].clone(),
+                            Some(clip_bboxes[clip_depth - 1]),
+                        )
                     };
 
                     // Can we coalesce a contiguous hardware-blended run?
-                    let can_hw_root = cur_grp.is_none()
-                        && (blend == PdfBlendMode::Normal
-                            || blend == PdfBlendMode::Screen
-                            || (blend == PdfBlendMode::Multiply && bg_opaque));
+                    // Note: `fs.root_rw` starts transparent `(0,0,0,0)` (ISO 32000-1 §11.4.2),
+                    // so only `Normal` SrcOver is algebraically exact in hardware blend on root!
+                    let can_hw_root = cur_grp.is_none() && blend == PdfBlendMode::Normal;
                     let can_hw_group =
                         cur_grp.is_some_and(|g| !g.knockout) && blend == PdfBlendMode::Normal;
 
@@ -1749,114 +1912,55 @@ impl Apple7MetalRenderer {
                             run_end += 1;
                         }
 
-                        let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
-                        unsafe {
-                            let cas = rpd.colorAttachments();
-                            if let Some(g) = cur_grp {
-                                let gidx = g.slot - 1;
-                                let c0 = cas.objectAtIndexedSubscript(0);
-                                c0.setTexture(Some(&fs.groups[gidx].col));
-                                c0.setLoadAction(MTLLoadAction::Load);
-                                c0.setStoreAction(MTLStoreAction::Store);
-                                let c1 = cas.objectAtIndexedSubscript(1);
-                                c1.setTexture(Some(&fs.groups[gidx].fg_ag));
-                                c1.setLoadAction(MTLLoadAction::Load);
-                                c1.setStoreAction(MTLStoreAction::Store);
-                            } else {
-                                let c0 = cas.objectAtIndexedSubscript(0);
-                                c0.setTexture(Some(&fs.root_rw));
-                                c0.setLoadAction(MTLLoadAction::Load);
-                                c0.setStoreAction(MTLStoreAction::Store);
-                            }
+                        if let Some(cb) = active_clip_bbox
+                            && (cb[2] <= cb[0] || cb[3] <= cb[1])
+                        {
+                            i = run_end;
+                            continue;
                         }
 
-                        let enc = cmd_buf
-                            .renderCommandEncoderWithDescriptor(&rpd)
-                            .ok_or_else(|| PdfError::Gpu("tier3 hw run encoder failed".into()))?;
-                        if can_hw_group {
-                            enc.setRenderPipelineState(&self.pipeline_group_mrt);
-                        } else {
-                            enc.setRenderPipelineState(
-                                &self.root_clipped_pipelines[blend_to_rop_idx(blend)],
-                            );
-                        }
-                        self.bind_common_scene_state(
-                            &enc,
-                            vp,
-                            &prep.aux_header,
-                            scene_bufs,
-                            scene_offs,
-                            atlas_mtl,
-                            atlas_offs,
-                            smask_tex,
-                        );
-                        unsafe {
-                            enc.setFragmentTexture_atIndex(Some(&clip_tex), 3);
-                            if let Some(img_id) = active_img {
-                                if let Some(Some(t)) = gpu_rgba_textures.get(img_id) {
-                                    enc.setFragmentTexture_atIndex(Some(t), 0);
-                                }
-                                if let Some(Some(t)) = gpu_1bpp_textures.get(img_id) {
-                                    enc.setFragmentTexture_atIndex(Some(t), 1);
-                                }
-                            }
-                            let base_inst = run_start as u32;
-                            enc.setVertexBytes_length_atIndex(
-                                NonNull::new_unchecked((&base_inst as *const u32) as *mut c_void),
-                                4,
-                                7,
-                            );
-                            enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                                MTLPrimitiveType::TriangleStrip,
-                                0,
-                                4,
-                                run_end - run_start,
-                            );
-                        }
-                        enc.endEncoding();
-                        metrics.coalesced_draw_calls += 1;
-                        metrics.rop_fast_path_instances += (run_end - run_start) as u32;
-                        i = run_end;
-                    } else {
-                        // Exact 2-MRT split element raster + scissored compute resolve!
-                        let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w as u32, h as u32);
-                        if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                        autoreleasepool(|_| -> Result<()> {
                             let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
                             unsafe {
                                 let cas = rpd.colorAttachments();
-                                let c0 = cas.objectAtIndexedSubscript(0);
-                                c0.setTexture(Some(&fs.src_col));
-                                c0.setLoadAction(MTLLoadAction::Clear);
-                                c0.setStoreAction(MTLStoreAction::Store);
-                                c0.setClearColor(objc2_metal::MTLClearColor {
-                                    red: 0.0,
-                                    green: 0.0,
-                                    blue: 0.0,
-                                    alpha: 0.0,
-                                });
-                                let c1 = cas.objectAtIndexedSubscript(1);
-                                c1.setTexture(Some(&fs.src_shape));
-                                c1.setLoadAction(MTLLoadAction::Clear);
-                                c1.setStoreAction(MTLStoreAction::Store);
-                                c1.setClearColor(objc2_metal::MTLClearColor {
-                                    red: 0.0,
-                                    green: 0.0,
-                                    blue: 0.0,
-                                    alpha: 0.0,
-                                });
+                                if let Some(g) = cur_grp {
+                                    let gidx = g.slot - 1;
+                                    let c0 = cas.objectAtIndexedSubscript(0);
+                                    c0.setTexture(Some(&fs.groups[gidx].col));
+                                    c0.setLoadAction(MTLLoadAction::Load);
+                                    c0.setStoreAction(MTLStoreAction::Store);
+                                    let c1 = cas.objectAtIndexedSubscript(1);
+                                    c1.setTexture(Some(&fs.groups[gidx].fg_ag));
+                                    c1.setLoadAction(MTLLoadAction::Load);
+                                    c1.setStoreAction(MTLStoreAction::Store);
+                                } else {
+                                    let c0 = cas.objectAtIndexedSubscript(0);
+                                    c0.setTexture(Some(&fs.root_rw));
+                                    c0.setLoadAction(MTLLoadAction::Load);
+                                    c0.setStoreAction(MTLStoreAction::Store);
+                                }
                             }
+
                             let enc = cmd_buf
                                 .renderCommandEncoderWithDescriptor(&rpd)
                                 .ok_or_else(|| {
-                                    PdfError::Gpu("tier3 elem split encoder failed".into())
+                                    PdfError::Gpu("tier3 hw run encoder failed".into())
                                 })?;
-                            enc.setScissorRect(MTLScissorRect {
-                                x: bbox[0] as usize,
-                                y: bbox[1] as usize,
-                                width: (bbox[2] - bbox[0]) as usize,
-                                height: (bbox[3] - bbox[1]) as usize,
-                            });
-                            enc.setRenderPipelineState(&self.pipeline_elem_split);
+                            if let Some(cb) = active_clip_bbox {
+                                enc.setScissorRect(MTLScissorRect {
+                                    x: cb[0] as usize,
+                                    y: cb[1] as usize,
+                                    width: (cb[2] - cb[0]) as usize,
+                                    height: (cb[3] - cb[1]) as usize,
+                                });
+                            }
+                            if can_hw_group {
+                                enc.setRenderPipelineState(&self.pipeline_group_mrt);
+                            } else {
+                                enc.setRenderPipelineState(
+                                    &self.root_clipped_pipelines[blend_to_rop_idx(blend)],
+                                );
+                            }
                             self.bind_common_scene_state(
                                 &enc,
                                 vp,
@@ -1869,7 +1973,7 @@ impl Apple7MetalRenderer {
                             );
                             unsafe {
                                 enc.setFragmentTexture_atIndex(Some(&clip_tex), 3);
-                                if let Some(img_id) = inst_texture_id(inst) {
+                                if let Some(img_id) = active_img {
                                     if let Some(Some(t)) = gpu_rgba_textures.get(img_id) {
                                         enc.setFragmentTexture_atIndex(Some(t), 0);
                                     }
@@ -1877,7 +1981,7 @@ impl Apple7MetalRenderer {
                                         enc.setFragmentTexture_atIndex(Some(t), 1);
                                     }
                                 }
-                                let base_inst = i as u32;
+                                let base_inst = run_start as u32;
                                 enc.setVertexBytes_length_atIndex(
                                     NonNull::new_unchecked(
                                         (&base_inst as *const u32) as *mut c_void,
@@ -1889,69 +1993,157 @@ impl Apple7MetalRenderer {
                                     MTLPrimitiveType::TriangleStrip,
                                     0,
                                     4,
-                                    1,
+                                    run_end - run_start,
                                 );
                             }
                             enc.endEncoding();
-
-                            let (op_mode, dst_col_tex, dst_fg_tex, dst_init_tex, dst_ko) =
-                                match cur_grp {
-                                    None => (
-                                        0u32,
-                                        fs.root_rw.clone(),
-                                        self.dummy_rgba16f_tex.clone(),
-                                        self.dummy_rgba16f_tex.clone(),
-                                        false,
-                                    ),
-                                    Some(g) => {
-                                        let gidx = g.slot - 1;
-                                        (
-                                            1u32,
-                                            fs.groups[gidx].col.clone(),
-                                            fs.groups[gidx].fg_ag.clone(),
-                                            fs.groups[gidx].init.clone(),
-                                            g.knockout,
-                                        )
+                            Ok(())
+                        })?;
+                        encoders_in_cb += 1;
+                        metrics.coalesced_draw_calls += 1;
+                        metrics.rop_fast_path_instances += (run_end - run_start) as u32;
+                        i = run_end;
+                    } else {
+                        // Exact 2-MRT split element raster + scissored compute resolve!
+                        let mut bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w as u32, h as u32);
+                        if let Some(cb) = active_clip_bbox {
+                            bbox = intersect_bbox(bbox, cb);
+                        }
+                        if bbox[2] > bbox[0] && bbox[3] > bbox[1] {
+                            autoreleasepool(|_| -> Result<()> {
+                                let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
+                                unsafe {
+                                    let cas = rpd.colorAttachments();
+                                    let c0 = cas.objectAtIndexedSubscript(0);
+                                    c0.setTexture(Some(&fs.src_col));
+                                    c0.setLoadAction(MTLLoadAction::Clear);
+                                    c0.setStoreAction(MTLStoreAction::Store);
+                                    c0.setClearColor(objc2_metal::MTLClearColor {
+                                        red: 0.0,
+                                        green: 0.0,
+                                        blue: 0.0,
+                                        alpha: 0.0,
+                                    });
+                                    let c1 = cas.objectAtIndexedSubscript(1);
+                                    c1.setTexture(Some(&fs.src_shape));
+                                    c1.setLoadAction(MTLLoadAction::Clear);
+                                    c1.setStoreAction(MTLStoreAction::Store);
+                                    c1.setClearColor(objc2_metal::MTLClearColor {
+                                        red: 0.0,
+                                        green: 0.0,
+                                        blue: 0.0,
+                                        alpha: 0.0,
+                                    });
+                                }
+                                let enc = cmd_buf
+                                    .renderCommandEncoderWithDescriptor(&rpd)
+                                    .ok_or_else(|| {
+                                        PdfError::Gpu("tier3 elem split encoder failed".into())
+                                    })?;
+                                enc.setScissorRect(MTLScissorRect {
+                                    x: bbox[0] as usize,
+                                    y: bbox[1] as usize,
+                                    width: (bbox[2] - bbox[0]) as usize,
+                                    height: (bbox[3] - bbox[1]) as usize,
+                                });
+                                enc.setRenderPipelineState(&self.pipeline_elem_split);
+                                self.bind_common_scene_state(
+                                    &enc,
+                                    vp,
+                                    &prep.aux_header,
+                                    scene_bufs,
+                                    scene_offs,
+                                    atlas_mtl,
+                                    atlas_offs,
+                                    smask_tex,
+                                );
+                                unsafe {
+                                    enc.setFragmentTexture_atIndex(Some(&clip_tex), 3);
+                                    if let Some(img_id) = inst_texture_id(inst) {
+                                        if let Some(Some(t)) = gpu_rgba_textures.get(img_id) {
+                                            enc.setFragmentTexture_atIndex(Some(t), 0);
+                                        }
+                                        if let Some(Some(t)) = gpu_1bpp_textures.get(img_id) {
+                                            enc.setFragmentTexture_atIndex(Some(t), 1);
+                                        }
                                     }
-                                };
-                            blit_copy_subrect(cmd_buf, &dst_col_tex, &fs.dst_col_copy, bbox)?;
-                            if cur_grp.is_some() {
-                                blit_copy_subrect(cmd_buf, &dst_fg_tex, &fs.dst_fg_copy, bbox)?;
-                            }
-                            let rp = ResolveParams {
-                                bbox_px: bbox,
-                                op_mode,
-                                blend_mode: blend as u32,
-                                flags: u32::from(dst_ko) << 1,
-                                smask_p1: 0,
-                                opacity: 1.0,
-                                zoom_x: vp.zoom_pan[0],
-                                zoom_y: vp.zoom_pan[1],
-                                pan_x: vp.zoom_pan[2],
-                                pan_y: vp.zoom_pan[3],
-                                _pad: [0; 3],
-                            };
-                            self.dispatch_resolve_cs(
-                                cmd_buf,
-                                &rp,
-                                &scene_bufs[4],
-                                scene_offs[4],
-                                &prep.aux_header,
-                                &fs.dst_col_copy,
+                                    let base_inst = i as u32;
+                                    enc.setVertexBytes_length_atIndex(
+                                        NonNull::new_unchecked(
+                                            (&base_inst as *const u32) as *mut c_void,
+                                        ),
+                                        4,
+                                        7,
+                                    );
+                                    enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                                        MTLPrimitiveType::TriangleStrip,
+                                        0,
+                                        4,
+                                        1,
+                                    );
+                                }
+                                enc.endEncoding();
+
+                                let (op_mode, dst_col_tex, dst_fg_tex, dst_init_tex, dst_ko) =
+                                    match cur_grp {
+                                        None => (
+                                            0u32,
+                                            fs.root_rw.clone(),
+                                            self.dummy_rgba16f_tex.clone(),
+                                            self.dummy_rgba16f_tex.clone(),
+                                            false,
+                                        ),
+                                        Some(g) => {
+                                            let gidx = g.slot - 1;
+                                            (
+                                                1u32,
+                                                fs.groups[gidx].col.clone(),
+                                                fs.groups[gidx].fg_ag.clone(),
+                                                fs.groups[gidx].init.clone(),
+                                                g.knockout,
+                                            )
+                                        }
+                                    };
+                                blit_copy_subrect(cmd_buf, &dst_col_tex, &fs.dst_col_copy, bbox)?;
                                 if cur_grp.is_some() {
-                                    &fs.dst_fg_copy
-                                } else {
-                                    &self.dummy_rgba16f_tex
-                                },
-                                &dst_init_tex,
-                                &fs.src_col,
-                                &fs.src_shape,
-                                &self.dummy_rgba16f_tex,
-                                &self.dummy_white_clip_tex,
-                                smask_tex,
-                                &dst_col_tex,
-                                &dst_fg_tex,
-                            )?;
+                                    blit_copy_subrect(cmd_buf, &dst_fg_tex, &fs.dst_fg_copy, bbox)?;
+                                }
+                                let rp = ResolveParams {
+                                    bbox_px: bbox,
+                                    op_mode,
+                                    blend_mode: blend as u32,
+                                    flags: u32::from(dst_ko) << 1,
+                                    smask_p1: 0,
+                                    opacity: 1.0,
+                                    zoom_x: vp.zoom_pan[0],
+                                    zoom_y: vp.zoom_pan[1],
+                                    pan_x: vp.zoom_pan[2],
+                                    pan_y: vp.zoom_pan[3],
+                                    _pad: [0; 3],
+                                };
+                                self.dispatch_resolve_cs(
+                                    cmd_buf,
+                                    &rp,
+                                    &scene_bufs[4],
+                                    scene_offs[4],
+                                    &prep.aux_header,
+                                    &fs.dst_col_copy,
+                                    if cur_grp.is_some() {
+                                        &fs.dst_fg_copy
+                                    } else {
+                                        &self.dummy_rgba16f_tex
+                                    },
+                                    &dst_init_tex,
+                                    &fs.src_col,
+                                    &fs.src_shape,
+                                    &self.dummy_rgba16f_tex,
+                                    &self.dummy_white_clip_tex,
+                                    smask_tex,
+                                    &dst_col_tex,
+                                    &dst_fg_tex,
+                                )
+                            })?;
+                            encoders_in_cb += if cur_grp.is_some() { 4 } else { 3 };
                             metrics.coalesced_draw_calls += 1;
                             metrics.programmable_blend_instances += 1;
                         }
@@ -1961,7 +2153,9 @@ impl Apple7MetalRenderer {
             }
         }
 
-        // Final 1:1 fullscreen blit `fs.root_rw` (`RGBA16Float`) -> `root_tex` (`RGBA8Unorm`)
+        flush_cb_if_needed(cmd_buf, &mut encoders_in_cb)?;
+        // Final 1:1 fullscreen blit `fs.root_rw` (`RGBA16Float`) -> `root_tex` (`RGBA8Unorm`),
+        // compositing the finished transparent Page Group over `vp.bg_rgba8` (ISO 32000-1 §11.4.2).
         {
             let rpd = MTLRenderPassDescriptor::renderPassDescriptor();
             unsafe {
@@ -1974,11 +2168,21 @@ impl Apple7MetalRenderer {
                 .renderCommandEncoderWithDescriptor(&rpd)
                 .ok_or_else(|| PdfError::Gpu("final blit encoder failed".into()))?;
             enc.setRenderPipelineState(&self.pipeline_blit);
+            let vp_bytes = bytemuck::bytes_of(vp);
             unsafe {
+                enc.setFragmentBytes_length_atIndex(
+                    NonNull::new_unchecked(vp_bytes.as_ptr() as *mut c_void),
+                    vp_bytes.len(),
+                    0,
+                );
                 enc.setFragmentTexture_atIndex(Some(&fs.root_rw), 0);
                 enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
             }
             enc.endEncoding();
+        }
+        for cb in in_flight_cbs {
+            cb.waitUntilCompleted();
+            check_cmd_buf_status(&cb)?;
         }
         let _ = page;
         Ok(())
@@ -1991,6 +2195,7 @@ impl Apple7MetalRenderer {
         dst_clip: &MtlTex,
         parent_clip: &MtlTex,
         inst_idx: u32,
+        scissor_bbox: [u32; 4],
         vp: &ViewportUniforms,
         aux_hdr: &GpuAuxHeader,
         scene_bufs: &[MtlBuf; 5],
@@ -2015,23 +2220,31 @@ impl Apple7MetalRenderer {
         let enc = cmd_buf
             .renderCommandEncoderWithDescriptor(&rpd)
             .ok_or_else(|| PdfError::Gpu("clip pass encoder failed".into()))?;
-        enc.setRenderPipelineState(&self.pipeline_clip_r8);
-        self.bind_common_scene_state(
-            &enc, vp, aux_hdr, scene_bufs, scene_offs, atlas_mtl, atlas_offs, smask_tex,
-        );
-        unsafe {
-            enc.setFragmentTexture_atIndex(Some(parent_clip), 3);
-            enc.setVertexBytes_length_atIndex(
-                NonNull::new_unchecked((&inst_idx as *const u32) as *mut c_void),
-                4,
-                7,
+        if scissor_bbox[2] > scissor_bbox[0] && scissor_bbox[3] > scissor_bbox[1] {
+            enc.setScissorRect(MTLScissorRect {
+                x: scissor_bbox[0] as usize,
+                y: scissor_bbox[1] as usize,
+                width: (scissor_bbox[2] - scissor_bbox[0]) as usize,
+                height: (scissor_bbox[3] - scissor_bbox[1]) as usize,
+            });
+            enc.setRenderPipelineState(&self.pipeline_clip_r8);
+            self.bind_common_scene_state(
+                &enc, vp, aux_hdr, scene_bufs, scene_offs, atlas_mtl, atlas_offs, smask_tex,
             );
-            enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
-                MTLPrimitiveType::TriangleStrip,
-                0,
-                4,
-                1,
-            );
+            unsafe {
+                enc.setFragmentTexture_atIndex(Some(parent_clip), 3);
+                enc.setVertexBytes_length_atIndex(
+                    NonNull::new_unchecked((&inst_idx as *const u32) as *mut c_void),
+                    4,
+                    7,
+                );
+                enc.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                    MTLPrimitiveType::TriangleStrip,
+                    0,
+                    4,
+                    1,
+                );
+            }
         }
         enc.endEncoding();
         Ok(())
@@ -2151,6 +2364,29 @@ fn blit_copy_subrect(
     }
     blit.endEncoding();
     Ok(())
+}
+
+fn check_cmd_buf_status(cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>) -> Result<()> {
+    if cmd_buf.status() == MTLCommandBufferStatus::Error {
+        let detail = cmd_buf
+            .error()
+            .map(|e| e.localizedDescription().to_string())
+            .unwrap_or_else(|| "unknown MTLCommandBufferError".to_string());
+        return Err(PdfError::Gpu(format!(
+            "Metal command buffer failed: {detail}"
+        )));
+    }
+    Ok(())
+}
+
+#[inline]
+fn intersect_bbox(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
 }
 
 fn decode_bbox_px_vp(vp: &ViewportUniforms, q: [u16; 4], w: u32, h: u32) -> [u32; 4] {

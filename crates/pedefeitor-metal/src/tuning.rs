@@ -130,13 +130,13 @@ impl MetalDarwinTuningConfig {
         Self {
             use_rop_fast_path_specialization: true,
             keep_explicit_raster_order_group: true,
-            use_fp16_slug_solver_accumulators: true,
+            use_fp16_slug_solver_accumulators: false,
             use_oriented_quads_for_diagonal_lines: false,
             use_linear_uma_render_target: true,
             slug_small_contour_max_curves: 4,
             slug_small_contour_bands: 8,
             slug_default_bands: 32,
-            slug_rgss_minification_threshold_px: 8.0,
+            slug_rgss_minification_threshold_px: 12.0,
             metal_ring_slots: 4,
             scene_ring_inline_limit_bytes: 2 * 1024 * 1024,
             max_cached_image_textures: 64,
@@ -170,13 +170,13 @@ mod tests {
         assert_eq!(cfg, DEFAULT_APPLE_SILICON_TUNING);
         assert!(cfg.use_rop_fast_path_specialization);
         assert!(cfg.keep_explicit_raster_order_group);
-        assert!(cfg.use_fp16_slug_solver_accumulators);
+        assert!(!cfg.use_fp16_slug_solver_accumulators);
         assert!(!cfg.use_oriented_quads_for_diagonal_lines);
         assert!(cfg.use_linear_uma_render_target);
         assert_eq!(cfg.slug_small_contour_max_curves, 4);
         assert_eq!(cfg.slug_small_contour_bands, 8);
         assert_eq!(cfg.slug_default_bands, 32);
-        assert_eq!(cfg.slug_rgss_minification_threshold_px, 8.0);
+        assert_eq!(cfg.slug_rgss_minification_threshold_px, 12.0);
         assert!(cfg.async_inflight_command_buffers <= cfg.metal_ring_slots);
         assert_eq!(cfg.async_inflight_command_buffers, 2);
         assert_eq!(cfg.ecore_lookahead_pages, 2);

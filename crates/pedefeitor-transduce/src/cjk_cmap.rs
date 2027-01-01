@@ -167,51 +167,81 @@ pub fn infer_cjk_ordering_from_font_name(base_font: &str) -> CjkOrdering {
 }
 
 /// Lazily build an exact `Adobe CID -> Unicode` table for `ordering` by inverting the compiled
-/// Adobe `UniJIS/GB/CNS/KS-UTF16-H` CMap in `ADOBE_CMAP_STORE`.
+/// Adobe `UniJIS/GB/CNS/KS-UTF16-H` CMap (plus half-width / vertical supplements so half-width
+/// ASCII/katakana and vertical-form CIDs also resolve cleanly on non-embedded Identity-H/V fonts).
 pub fn adobe_cid_to_unicode(ordering: CjkOrdering) -> Option<&'static [(u16, char)]> {
-    let (idx, cmap_name): (usize, &[u8]) = match ordering {
-        CjkOrdering::Japan1 => (0, b"UniJIS-UTF16-H"),
-        CjkOrdering::Gb1 => (1, b"UniGB-UTF16-H"),
-        CjkOrdering::Cns1 => (2, b"UniCNS-UTF16-H"),
-        CjkOrdering::Korea1 => (3, b"UniKS-UTF16-H"),
+    let (idx, cmap_names): (usize, &[&[u8]]) = match ordering {
+        CjkOrdering::Japan1 => (
+            0,
+            &[
+                b"UniJIS-UTF16-H",
+                b"UniJIS-UCS2-HW-H",
+                b"UniJIS-UTF16-V",
+                b"UniJIS2004-UTF16-H",
+            ],
+        ),
+        CjkOrdering::Gb1 => (1, &[b"UniGB-UTF16-H", b"UniGB-UTF16-V"]),
+        CjkOrdering::Cns1 => (2, &[b"UniCNS-UTF16-H", b"UniCNS-UTF16-V"]),
+        CjkOrdering::Korea1 => (3, &[b"UniKS-UTF16-H", b"UniKS-UTF16-V"]),
         CjkOrdering::None => return None,
     };
     let tbl = CID_TO_UNI_CACHE[idx].get_or_init(|| {
-        let Some(cm) = load_predefined_adobe_cmap(cmap_name) else {
-            return Vec::new();
-        };
         let mut by_cid: Vec<u32> = Vec::new();
-        let mut cur: Option<&Type0CMap> = Some(&cm);
-        while let Some(c) = cur {
-            for &(bl, lo, hi, cid_start) in &c.cid_ranges {
-                let span = hi.saturating_sub(lo).min(65_535);
-                for off in 0..=span {
-                    let code = lo + off;
-                    let cid = cid_start.wrapping_add(off as u16) as usize;
-                    let ch_opt = if bl == 2 {
-                        char::from_u32(code)
-                    } else if bl == 4 {
-                        let u0 = (code >> 16) & 0xFFFF;
-                        let u1 = code & 0xFFFF;
-                        if (0xD800..=0xDBFF).contains(&u0) && (0xDC00..=0xDFFF).contains(&u1) {
-                            char::from_u32(0x10000 + ((u0 - 0xD800) << 10) + (u1 - 0xDC00))
+        for &cmap_name in cmap_names {
+            let Some(cm) = load_predefined_adobe_cmap(cmap_name) else {
+                continue;
+            };
+            let mut cur: Option<&Type0CMap> = Some(&cm);
+            while let Some(c) = cur {
+                for &(bl, lo, hi, cid_start) in &c.cid_ranges {
+                    let span = hi.saturating_sub(lo).min(65_535);
+                    for off in 0..=span {
+                        let code = lo + off;
+                        let cid = cid_start.wrapping_add(off as u16) as usize;
+                        let ch_opt = if bl == 2 {
+                            char::from_u32(code)
+                        } else if bl == 4 {
+                            let u0 = (code >> 16) & 0xFFFF;
+                            let u1 = code & 0xFFFF;
+                            if (0xD800..=0xDBFF).contains(&u0) && (0xDC00..=0xDFFF).contains(&u1) {
+                                char::from_u32(0x10000 + ((u0 - 0xD800) << 10) + (u1 - 0xDC00))
+                            } else {
+                                None
+                            }
                         } else {
                             None
-                        }
-                    } else {
-                        None
-                    };
-                    if let Some(ch) = ch_opt {
-                        if by_cid.len() <= cid {
-                            by_cid.resize(cid + 1, 0);
-                        }
-                        if by_cid[cid] == 0 {
-                            by_cid[cid] = ch as u32;
+                        };
+                        if let Some(ch) = ch_opt {
+                            if by_cid.len() <= cid {
+                                by_cid.resize(cid + 1, 0);
+                            }
+                            if by_cid[cid] == 0 {
+                                by_cid[cid] = ch as u32;
+                            }
                         }
                     }
                 }
+                cur = c.parent.as_deref();
             }
-            cur = c.parent.as_deref();
+        }
+        // Adobe-Japan1-x standard half-width Latin (CID 231..=325 -> U+0020..=U+007E) and
+        // half-width Katakana (CID 326..=389 -> U+FF61..=U+FF9F) fallback backfill.
+        if ordering == CjkOrdering::Japan1 {
+            if by_cid.len() <= 389 {
+                by_cid.resize(390, 0);
+            }
+            for off in 0..=94usize {
+                let cid = 231 + off;
+                if by_cid[cid] == 0 {
+                    by_cid[cid] = (0x0020 + off) as u32;
+                }
+            }
+            for off in 0..=63usize {
+                let cid = 326 + off;
+                if by_cid[cid] == 0 {
+                    by_cid[cid] = (0xFF61 + off) as u32;
+                }
+            }
         }
         let mut pairs = Vec::new();
         for (cid, &cp) in by_cid.iter().enumerate() {
@@ -768,5 +798,20 @@ mod tests {
                 .decode_next(&[0xA4, 0x40]),
             (595, 2)
         );
+
+        // Adobe-Japan1 half-width ASCII (CID 231..=325) and half-width katakana (CID 326..=389)
+        let jp = adobe_cid_to_unicode(CjkOrdering::Japan1).expect("Japan1 CID->Unicode table");
+        let lookup = |cid: u16| -> Option<char> {
+            jp.binary_search_by_key(&cid, |&(c, _)| c)
+                .ok()
+                .map(|i| jp[i].1)
+        };
+        assert_eq!(lookup(1), Some(' '));
+        assert_eq!(lookup(231), Some('\u{2002}')); // Half-width EN SPACE in UniJIS-UTF16-H
+        assert_eq!(lookup(232), Some('!'));
+        assert_eq!(lookup(247), Some('0'));
+        assert_eq!(lookup(264), Some('A'));
+        assert_eq!(lookup(325), Some('~'));
+        assert_eq!(lookup(326), Some('\u{FF61}'));
     }
 }

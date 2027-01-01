@@ -270,13 +270,25 @@ impl LoadedFont {
         } else {
             load_standard14(std14)
         };
+        let mut fallback_spec = spec.clone();
+        if matches!(fallback_spec.encoding, SimpleEncodingKind::BuiltIn) {
+            match std14 {
+                Standard14::ZapfDingbats => {
+                    fallback_spec.encoding = SimpleEncodingKind::ZapfDingbats;
+                }
+                Standard14::Symbol => {
+                    fallback_spec.encoding = SimpleEncodingKind::Symbol;
+                }
+                _ => {}
+            }
+        }
         if let Some(fb) = fb_opt
             && let Some(mut loaded) = Self::try_load_bytes(
                 fb.bytes,
                 false,
                 true,
                 cjk_fb.as_deref().map(Vec::as_slice),
-                spec,
+                &fallback_spec,
             )
         {
             loaded.cjk_fallback = cjk_fb;
@@ -1529,6 +1541,21 @@ fn build_sfnt_cmap<'a>(
             }
         }
 
+        // 2b. ISO 32000-1 Annex D Table D.2 Note 1: in WinAnsiEncoding, unused byte codes
+        // `0x7F, 0x81, 0x8D, 0x8F, 0x90, 0x9D` render as `bullet` (`U+2022`).
+        if matches!(spec.encoding, SimpleEncodingKind::WinAnsi)
+            && matches!(code, 0x7F | 0x81 | 0x8D | 0x8F | 0x90 | 0x9D)
+        {
+            if let Some(gid) = charmap.map('\u{2022}') {
+                table[code as usize] = gid.to_u32();
+                continue;
+            }
+            if let Some(gid) = find_post_name(&mut post_names, "bullet") {
+                table[code as usize] = gid;
+                continue;
+            }
+        }
+
         // 3. Symbolic TrueType PUA (0xF000 + code) or Mac (1, 0) fallback before ToUnicode
         if let Some(gid) = charmap.map(0xF000u32 + code as u32)
             && gid.to_u32() != 0
@@ -1538,7 +1565,10 @@ fn build_sfnt_cmap<'a>(
         }
         if matches!(
             spec.encoding,
-            SimpleEncodingKind::BuiltIn | SimpleEncodingKind::MacRoman
+            SimpleEncodingKind::BuiltIn
+                | SimpleEncodingKind::MacRoman
+                | SimpleEncodingKind::Symbol
+                | SimpleEncodingKind::ZapfDingbats
         ) && let Some(gid) = lookup_mac_roman(code)
             && gid != 0
         {
@@ -1554,11 +1584,18 @@ fn build_sfnt_cmap<'a>(
             continue;
         }
 
-        // 5. Direct codepoint or direct GID fallback (for TrueType without cmap!)
-        if let Some(gid) = charmap.map(code as u32) {
-            table[code as usize] = gid.to_u32();
-        } else if (code as u32) < num_glyphs {
-            table[code as usize] = code as u32;
+        // 5. Direct codepoint or raw GID fallback strictly for embedded TrueType fonts that
+        // lack an explicit PDF encoding or Unicode `cmap` (ISO 32000-1 §9.6.6.4). When a font
+        // uses a known PDF encoding (`WinAnsi`, `MacRoman`, `Standard`, `Symbol`, `ZapfDingbats`)
+        // or is a system fallback font with a Unicode `cmap`, unmapped codes (such as `0x00..0x1F`
+        // control bytes) MUST stay `.notdef` (`GID 0`) rather than aliasing random GIDs!
+        let explicit_pdf_encoding = !matches!(spec.encoding, SimpleEncodingKind::BuiltIn);
+        if !is_fallback && !(explicit_pdf_encoding && has_unicode_cmap) {
+            if let Some(gid) = charmap.map(code as u32) {
+                table[code as usize] = gid.to_u32();
+            } else if !has_unicode_cmap && (code as u32) < num_glyphs {
+                table[code as usize] = code as u32;
+            }
         }
     }
     CMapLut::simple(table)
