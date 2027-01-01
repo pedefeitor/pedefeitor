@@ -31,10 +31,10 @@ use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunctionConstantValues, MTLLibrary,
-    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion,
-    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLSize, MTLStorageMode,
-    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+    MTLLoadAction, MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRegion, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLResourceOptions, MTLScissorRect, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
 };
 use pedefeitor_core::{
     DARWIN_VM_PAGE_SIZE, GpuAuxHeader, PageAlignedSlab, PdfBlendMode, PdfError, PrimKind,
@@ -179,8 +179,9 @@ struct FullStateTargets {
 
 impl FullStateTargets {
     fn new(device: &ProtocolObject<dyn MTLDevice>, w: usize, h: usize) -> Result<Self> {
-        let rw_usage =
-            MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        let rw_usage = MTLTextureUsage::RenderTarget
+            | MTLTextureUsage::ShaderRead
+            | MTLTextureUsage::ShaderWrite;
         let rt_read = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
         Ok(Self {
             w,
@@ -219,13 +220,32 @@ impl FullStateTargets {
         device: &ProtocolObject<dyn MTLDevice>,
         slot: usize,
     ) -> Result<()> {
-        let rw_usage =
-            MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite;
+        let rw_usage = MTLTextureUsage::RenderTarget
+            | MTLTextureUsage::ShaderRead
+            | MTLTextureUsage::ShaderWrite;
         while self.groups.len() < slot {
             self.groups.push(FullStateGroupLayer {
-                col: create_private_2d(device, MTLPixelFormat::RGBA16Float, self.w, self.h, rw_usage)?,
-                fg_ag: create_private_2d(device, MTLPixelFormat::RG16Float, self.w, self.h, rw_usage)?,
-                init: create_private_2d(device, MTLPixelFormat::RGBA16Float, self.w, self.h, rw_usage)?,
+                col: create_private_2d(
+                    device,
+                    MTLPixelFormat::RGBA16Float,
+                    self.w,
+                    self.h,
+                    rw_usage,
+                )?,
+                fg_ag: create_private_2d(
+                    device,
+                    MTLPixelFormat::RG16Float,
+                    self.w,
+                    self.h,
+                    rw_usage,
+                )?,
+                init: create_private_2d(
+                    device,
+                    MTLPixelFormat::RGBA16Float,
+                    self.w,
+                    self.h,
+                    rw_usage,
+                )?,
             });
         }
         Ok(())
@@ -324,7 +344,12 @@ impl RenderTargetSlot {
                 create_memoryless_rgba16f(device, w, h)?,
             ]);
         }
-        if need_full_state && self.full_state.as_ref().is_none_or(|f| f.w != w || f.h != h) {
+        if need_full_state
+            && self
+                .full_state
+                .as_ref()
+                .is_none_or(|f| f.w != w || f.h != h)
+        {
             self.full_state = Some(FullStateTargets::new(device, w, h)?);
         }
         Ok(())
@@ -663,10 +688,12 @@ impl Apple7MetalRenderer {
         let dummy_buf = device
             .newBufferWithLength_options(64, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| PdfError::Gpu("failed to allocate 64-byte dummy MTLBuffer".into()))?;
-        let dummy_rgba_tex = create_dummy_texture(&device, MTLPixelFormat::RGBA8Unorm, &[0, 0, 0, 0])?;
+        let dummy_rgba_tex =
+            create_dummy_texture(&device, MTLPixelFormat::RGBA8Unorm, &[0, 0, 0, 0])?;
         let dummy_1bpp_tex = create_dummy_texture(&device, MTLPixelFormat::R8Uint, &[0])?;
         let dummy_white_clip_tex = create_dummy_texture(&device, MTLPixelFormat::R8Unorm, &[255])?;
-        let dummy_smask_atlas_tex = create_smask_array_texture(&device, &PackedSoftMaskAtlas::empty())?;
+        let dummy_smask_atlas_tex =
+            create_smask_array_texture(&device, &PackedSoftMaskAtlas::empty())?;
         let dummy_rgba16f_tex = create_private_2d(
             &device,
             MTLPixelFormat::RGBA16Float,
@@ -833,7 +860,10 @@ impl Apple7MetalRenderer {
             return Err(PdfError::LimitExceeded("metal_output_slab_too_small"));
         }
         let tiles = compute_viewport_tiles(&page.viewport, max_tile_dim);
-        if tiles.len() == 1 && tiles[0].width as usize == full_w && tiles[0].height as usize == full_h {
+        if tiles.len() == 1
+            && tiles[0].width as usize == full_w
+            && tiles[0].height as usize == full_h
+        {
             let pending = self.submit_page_async(0, page, atlas, enable_gpu_counters)?;
             return self.collect_page_async_into(pending, out_rgba);
         }
@@ -1558,7 +1588,9 @@ impl Apple7MetalRenderer {
                         // parent's INITIAL backdrop `(C_0, α_0)`!
                         let src_backdrop: MtlTex = match group_stack.last() {
                             None => fs.root_rw.clone(),
-                            Some(parent) if parent.knockout => fs.groups[parent.slot - 1].init.clone(),
+                            Some(parent) if parent.knockout => {
+                                fs.groups[parent.slot - 1].init.clone()
+                            }
                             Some(parent) => fs.groups[parent.slot - 1].col.clone(),
                         };
                         let bbox = decode_bbox_px_vp(vp, inst.bbox_q12_4, w as u32, h as u32);
@@ -1606,7 +1638,8 @@ impl Apple7MetalRenderer {
                                 rp_flags |= 1 << 3;
                             }
 
-                            let (op_mode, dst_col_tex, dst_fg_tex, dst_init_tex) = match parent_opt {
+                            let (op_mode, dst_col_tex, dst_fg_tex, dst_init_tex) = match parent_opt
+                            {
                                 None => (
                                     2u32,
                                     fs.root_rw.clone(),
@@ -1681,8 +1714,8 @@ impl Apple7MetalRenderer {
                         && (blend == PdfBlendMode::Normal
                             || blend == PdfBlendMode::Screen
                             || (blend == PdfBlendMode::Multiply && bg_opaque));
-                    let can_hw_group = cur_grp.is_some_and(|g| !g.knockout)
-                        && blend == PdfBlendMode::Normal;
+                    let can_hw_group =
+                        cur_grp.is_some_and(|g| !g.knockout) && blend == PdfBlendMode::Normal;
 
                     if can_hw_root || can_hw_group {
                         let run_start = i;

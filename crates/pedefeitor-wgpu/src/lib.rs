@@ -625,12 +625,8 @@ impl WgpuAnalyticalRenderer {
             wgpu::TextureFormat::Rgba8Unorm,
             &[0, 0, 0, 0],
         );
-        let dummy_rgba16f_view = create_1x1_texture(
-            &device,
-            &queue,
-            wgpu::TextureFormat::Rgba16Float,
-            &[0u8; 8],
-        );
+        let dummy_rgba16f_view =
+            create_1x1_texture(&device, &queue, wgpu::TextureFormat::Rgba16Float, &[0u8; 8]);
         let dummy_1bpp_view =
             create_1x1_texture(&device, &queue, wgpu::TextureFormat::R8Uint, &[0]);
         let dummy_smask_array_view =
@@ -966,8 +962,8 @@ impl WgpuAnalyticalRenderer {
                     let is_intersect = (inst.flags() & prim_flags::CLIP_INTERSECT) != 0;
                     if is_intersect && clip_depth > 0 {
                         let top = clip_depth - 1;
-                        let (_, scratch_view) = clip_scratch
-                            .get_or_insert_with(|| self.create_clip_r8_texture(w, h));
+                        let (_, scratch_view) =
+                            clip_scratch.get_or_insert_with(|| self.create_clip_r8_texture(w, h));
                         let parent_clip_view = &clip_textures[top].1;
                         let dyn_bg = self.make_dynamic_bg(
                             parent_clip_view,
@@ -976,21 +972,20 @@ impl WgpuAnalyticalRenderer {
                             smask_view,
                         );
                         {
-                            let mut pass =
-                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("pedefeitor_v2_clip_intersect"),
-                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: scratch_view,
-                                        depth_slice: None,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                    })],
-                                    depth_stencil_attachment: None,
-                                    ..Default::default()
-                                });
+                            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("pedefeitor_v2_clip_intersect"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: scratch_view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                ..Default::default()
+                            });
                             pass.set_pipeline(&self.clip_pipeline);
                             pass.set_bind_group(0, &scene_bg, &[]);
                             pass.set_bind_group(1, &dyn_bg, &[]);
@@ -1016,21 +1011,20 @@ impl WgpuAnalyticalRenderer {
                         );
                         let child_view = &clip_textures[clip_depth].1;
                         {
-                            let mut pass =
-                                encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("pedefeitor_v2_clip_push"),
-                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                        view: child_view,
-                                        depth_slice: None,
-                                        resolve_target: None,
-                                        ops: wgpu::Operations {
-                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                                            store: wgpu::StoreOp::Store,
-                                        },
-                                    })],
-                                    depth_stencil_attachment: None,
-                                    ..Default::default()
-                                });
+                            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("pedefeitor_v2_clip_push"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: child_view,
+                                    depth_slice: None,
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                ..Default::default()
+                            });
                             pass.set_pipeline(&self.clip_pipeline);
                             pass.set_bind_group(0, &scene_bg, &[]);
                             pass.set_bind_group(1, &dyn_bg, &[]);
@@ -1221,12 +1215,14 @@ impl WgpuAnalyticalRenderer {
 
                             if let Some(p) = parent_opt {
                                 let pidx = p.slot - 1;
-                                let (dc_tex, dc_view) = resolve_dst_col_copy.get_or_insert_with(
-                                    || self.create_rgba16f_layer(w, h, "pedefeitor_v2_dst_col_cp"),
-                                );
-                                let (df_tex, df_view) = resolve_dst_fg_copy.get_or_insert_with(
-                                    || self.create_rgba16f_layer(w, h, "pedefeitor_v2_dst_fg_cp"),
-                                );
+                                let (dc_tex, dc_view) =
+                                    resolve_dst_col_copy.get_or_insert_with(|| {
+                                        self.create_rgba16f_layer(w, h, "pedefeitor_v2_dst_col_cp")
+                                    });
+                                let (df_tex, df_view) =
+                                    resolve_dst_fg_copy.get_or_insert_with(|| {
+                                        self.create_rgba16f_layer(w, h, "pedefeitor_v2_dst_fg_cp")
+                                    });
                                 copy_subrect(encoder, &group_layers[pidx].col_tex, dc_tex, bbox);
                                 copy_subrect(encoder, &group_layers[pidx].fg_tex, df_tex, bbox);
                                 self.dispatch_resolve_group(
@@ -1246,8 +1242,8 @@ impl WgpuAnalyticalRenderer {
                                     &group_layers[pidx].fg_view,
                                 );
                             } else {
-                                let (dr_tex, dr_view) = resolve_dst_root_copy.get_or_insert_with(
-                                    || {
+                                let (dr_tex, dr_view) =
+                                    resolve_dst_root_copy.get_or_insert_with(|| {
                                         let t = self.create_rgba_layer_texture(
                                             w,
                                             h,
@@ -1255,8 +1251,7 @@ impl WgpuAnalyticalRenderer {
                                         );
                                         let v = t.create_view(&Default::default());
                                         (t, v)
-                                    },
-                                );
+                                    });
                                 copy_subrect(encoder, root_tex, dr_tex, bbox);
                                 self.dispatch_resolve_root(
                                     encoder,
@@ -1480,12 +1475,14 @@ impl WgpuAnalyticalRenderer {
 
                             if let Some(g) = cur_grp {
                                 let gidx = g.slot - 1;
-                                let (dc_tex, dc_view) = resolve_dst_col_copy.get_or_insert_with(
-                                    || self.create_rgba16f_layer(w, h, "pedefeitor_v2_dst_col_cp"),
-                                );
-                                let (df_tex, df_view) = resolve_dst_fg_copy.get_or_insert_with(
-                                    || self.create_rgba16f_layer(w, h, "pedefeitor_v2_dst_fg_cp"),
-                                );
+                                let (dc_tex, dc_view) =
+                                    resolve_dst_col_copy.get_or_insert_with(|| {
+                                        self.create_rgba16f_layer(w, h, "pedefeitor_v2_dst_col_cp")
+                                    });
+                                let (df_tex, df_view) =
+                                    resolve_dst_fg_copy.get_or_insert_with(|| {
+                                        self.create_rgba16f_layer(w, h, "pedefeitor_v2_dst_fg_cp")
+                                    });
                                 copy_subrect(encoder, &group_layers[gidx].col_tex, dc_tex, bbox);
                                 copy_subrect(encoder, &group_layers[gidx].fg_tex, df_tex, bbox);
                                 let ubo = ResolveUniforms {
@@ -1518,8 +1515,8 @@ impl WgpuAnalyticalRenderer {
                                     &group_layers[gidx].fg_view,
                                 );
                             } else {
-                                let (dr_tex, dr_view) = resolve_dst_root_copy.get_or_insert_with(
-                                    || {
+                                let (dr_tex, dr_view) =
+                                    resolve_dst_root_copy.get_or_insert_with(|| {
                                         let t = self.create_rgba_layer_texture(
                                             w,
                                             h,
@@ -1527,8 +1524,7 @@ impl WgpuAnalyticalRenderer {
                                         );
                                         let v = t.create_view(&Default::default());
                                         (t, v)
-                                    },
-                                );
+                                    });
                                 copy_subrect(encoder, root_tex, dr_tex, bbox);
                                 let ubo = ResolveUniforms {
                                     bbox_px: bbox,
@@ -1912,8 +1908,14 @@ impl WgpuAnalyticalRenderer {
             return Err(PdfError::LimitExceeded("wgpu_output_slice_too_small"));
         }
         let prep = PreparedGpuScene::prepare(page, self.max_texture_dimension_2d);
-        let tiles = compute_viewport_tiles(&page.viewport, max_tile_dim.min(self.max_texture_dimension_2d));
-        if tiles.len() == 1 && tiles[0].width as usize == full_w && tiles[0].height as usize == full_h {
+        let tiles = compute_viewport_tiles(
+            &page.viewport,
+            max_tile_dim.min(self.max_texture_dimension_2d),
+        );
+        if tiles.len() == 1
+            && tiles[0].width as usize == full_w
+            && tiles[0].height as usize == full_h
+        {
             return self
                 .render_single_viewport_into_slice_async(
                     page,

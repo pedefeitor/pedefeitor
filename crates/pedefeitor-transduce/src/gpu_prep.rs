@@ -355,7 +355,8 @@ impl<'a> PreparedGpuScene<'a> {
 
         // 1. Patch `PaintShadingRecord`s to mark `Rgba16Straight` images with `image_flags::STRAIGHT_16`.
         let paints_owned = if reqs.has_rgba16_straight && !page.paints.is_empty() {
-            let mut p_slab = PageAlignedSlab::<PaintShadingRecord>::with_capacity(page.paints.len());
+            let mut p_slab =
+                PageAlignedSlab::<PaintShadingRecord>::with_capacity(page.paints.len());
             p_slab.extend_from_slice(page.paints.as_slice());
             for rec in p_slab.as_mut_slice() {
                 if rec.header[0] == paint_kind::IMAGE
@@ -401,19 +402,19 @@ impl<'a> PreparedGpuScene<'a> {
 
             match kind {
                 PrimKind::GroupPush => {
-                    let (isolated, knockout, gm_sm) =
-                        if let Some(InstanceExtra::GroupPush(gm_idx)) = extra
-                            && let Some(gm) = page.group_metas.get(*gm_idx as usize)
-                        {
-                            (gm.isolated, gm.knockout, gm.smask_idx)
-                        } else {
-                            let f = inst.flags();
-                            (
-                                (f & prim_flags::ISOLATED_GROUP) != 0,
-                                (f & prim_flags::KNOCKOUT_GROUP) != 0,
-                                None,
-                            )
-                        };
+                    let (isolated, knockout, gm_sm) = if let Some(InstanceExtra::GroupPush(gm_idx)) =
+                        extra
+                        && let Some(gm) = page.group_metas.get(*gm_idx as usize)
+                    {
+                        (gm.isolated, gm.knockout, gm.smask_idx)
+                    } else {
+                        let f = inst.flags();
+                        (
+                            (f & prim_flags::ISOLATED_GROUP) != 0,
+                            (f & prim_flags::KNOCKOUT_GROUP) != 0,
+                            None,
+                        )
+                    };
                     let mut f = inst.flags();
                     if isolated {
                         f |= prim_flags::ISOLATED_GROUP;
@@ -451,7 +452,9 @@ impl<'a> PreparedGpuScene<'a> {
                         let hdr_idx = *clip_f32_to_f32.entry(cf_idx).or_insert_with(|| {
                             if let Some(cf) = page.clip_shapes_f32.get(cf_idx as usize) {
                                 let s0 = cf.seg_start as usize;
-                                let s1 = s0.saturating_add(cf.seg_len as usize).min(page.clip_segs_f32.len());
+                                let s1 = s0
+                                    .saturating_add(cf.seg_len as usize)
+                                    .min(page.clip_segs_f32.len());
                                 f32_builder.compile_clip_segs(&page.clip_segs_f32[s0..s1])
                             } else {
                                 f32_builder.push_empty()
@@ -511,31 +514,32 @@ impl<'a> PreparedGpuScene<'a> {
                                             slab.as_mut_slice()[..copy_n]
                                                 .copy_from_slice(&pat.tile_rgba[..copy_n]);
                                         }
-                                        let img_id = (page.images.len() + extra_images.len()) as u32;
+                                        let img_id =
+                                            (page.images.len() + extra_images.len()) as u32;
                                         extra_images.push(TransducedImage::rgba8(tw, th, slab));
                                         img_id
                                     });
 
-                                let (mask_kind, mask_idx, mask_flags) =
-                                    if let Some(dp_idx) = *direct_path {
-                                        let even_odd = page
-                                            .direct_paths
-                                            .get(dp_idx as usize)
-                                            .is_some_and(|d| d.even_odd);
-                                        let hdr_idx = *dp_to_f32.entry(dp_idx).or_insert_with(|| {
-                                            if let Some(dp) = page.direct_paths.get(dp_idx as usize)
-                                            {
-                                                f32_builder.compile_direct_path(dp)
-                                            } else {
-                                                f32_builder.push_empty()
-                                            }
-                                        });
-                                        (tiling_mask_kind::F32_PATH, hdr_idx, u32::from(even_odd))
-                                    } else if let Some(shdr) = *slug_header {
-                                        (tiling_mask_kind::SLUG, shdr, u32::from(*slug_even_odd))
-                                    } else {
-                                        (tiling_mask_kind::RECT, 0, 0)
-                                    };
+                                let (mask_kind, mask_idx, mask_flags) = if let Some(dp_idx) =
+                                    *direct_path
+                                {
+                                    let even_odd = page
+                                        .direct_paths
+                                        .get(dp_idx as usize)
+                                        .is_some_and(|d| d.even_odd);
+                                    let hdr_idx = *dp_to_f32.entry(dp_idx).or_insert_with(|| {
+                                        if let Some(dp) = page.direct_paths.get(dp_idx as usize) {
+                                            f32_builder.compile_direct_path(dp)
+                                        } else {
+                                            f32_builder.push_empty()
+                                        }
+                                    });
+                                    (tiling_mask_kind::F32_PATH, hdr_idx, u32::from(even_odd))
+                                } else if let Some(shdr) = *slug_header {
+                                    (tiling_mask_kind::SLUG, shdr, u32::from(*slug_even_odd))
+                                } else {
+                                    (tiling_mask_kind::RECT, 0, 0)
+                                };
 
                                 let inv_xs = if pat.x_step.abs() > 1e-12 {
                                     1.0 / pat.x_step
@@ -581,12 +585,7 @@ impl<'a> PreparedGpuScene<'a> {
         // 4. Pack all auxiliary tables into one 16-byte-aligned `PageAlignedSlab<u32>`.
         let mut aux_u32 = PageAlignedSlab::<u32>::with_capacity(64);
         let mut aux_header = GpuAuxHeader {
-            smask_atlas_info: [
-                smask_atlas.width,
-                smask_atlas.height,
-                smask_atlas.layers,
-                0,
-            ],
+            smask_atlas_info: [smask_atlas.width, smask_atlas.height, smask_atlas.layers, 0],
             ..Default::default()
         };
 
@@ -627,7 +626,9 @@ impl<'a> PreparedGpuScene<'a> {
 
     #[inline]
     pub fn instances_slab(&self) -> &PageAlignedSlab<PrimitiveInstance> {
-        self.instances_owned.as_ref().unwrap_or(&self.page.instances)
+        self.instances_owned
+            .as_ref()
+            .unwrap_or(&self.page.instances)
     }
 
     #[inline]
@@ -683,10 +684,7 @@ pub struct ViewportTile {
 
 /// Partition `(vp_w, vp_h)` into viewport tiles `<= max_tile_dim` adjusting `zoom_pan` cleanly
 /// so arbitrarily large pages render on GPUs with finite `maxTextureDimension2D`.
-pub fn compute_viewport_tiles(
-    base_vp: &ViewportUniforms,
-    max_tile_dim: u32,
-) -> Vec<ViewportTile> {
+pub fn compute_viewport_tiles(base_vp: &ViewportUniforms, max_tile_dim: u32) -> Vec<ViewportTile> {
     let vp_w = (base_vp.viewport_size_px[0].round() as u32).max(1);
     let vp_h = (base_vp.viewport_size_px[1].round() as u32).max(1);
     let tile_dim = max_tile_dim.max(64);
@@ -798,9 +796,19 @@ impl F32PathPoolBuilder {
                 if (s.p0x - s.p2x).abs() < 1e-6 && (s.p0y - s.p2y).abs() < 1e-6 {
                     continue;
                 }
-                raw.push(F32QuadCurve::new([s.p0x, s.p0y], [s.p2x, s.p2y], [s.p2x, s.p2y], true));
+                raw.push(F32QuadCurve::new(
+                    [s.p0x, s.p0y],
+                    [s.p2x, s.p2y],
+                    [s.p2x, s.p2y],
+                    true,
+                ));
             } else {
-                raw.push(F32QuadCurve::new([s.p0x, s.p0y], [s.p1x, s.p1y], [s.p2x, s.p2y], false));
+                raw.push(F32QuadCurve::new(
+                    [s.p0x, s.p0y],
+                    [s.p1x, s.p1y],
+                    [s.p2x, s.p2y],
+                    false,
+                ));
             }
         }
         self.compile_curves(&raw)

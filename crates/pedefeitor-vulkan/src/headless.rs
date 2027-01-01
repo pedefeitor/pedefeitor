@@ -221,8 +221,7 @@ impl HeadlessRing {
         }
 
         // 4. Write per-frame buffers straight into mapped ReBAR memory (overflowing giant CAD to GpuOnly!)
-        let (instances_bda, tv1) =
-            mem.upload_frame_slice(rebar_frame, prep.instances(), 16)?;
+        let (instances_bda, tv1) = mem.upload_frame_slice(rebar_frame, prep.instances(), 16)?;
         let (transforms_bda, tv2) =
             mem.upload_frame_slice(rebar_frame, page.transforms.as_slice(), 16)?;
         let (shading_lut_bda, tv3) =
@@ -237,7 +236,8 @@ impl HeadlessRing {
             mem.upload_frame_slice(rebar_frame, prep.aux_u32.as_slice(), 16)?
         } else {
             self.aux_u32_scratch.clear();
-            self.aux_u32_scratch.extend_from_slice(prep.aux_u32.as_slice());
+            self.aux_u32_scratch
+                .extend_from_slice(prep.aux_u32.as_slice());
             let base = prep.aux_header.smask_records_u32_offset as usize;
             let count = prep.smask_atlas.records.len();
             for k in 0..count {

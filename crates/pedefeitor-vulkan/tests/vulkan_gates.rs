@@ -926,12 +926,8 @@ fn vulkan_full_1_to_1_cpu_parity_all_12_scenarios_with_validation() {
             .render_page_rgba(&sc.page, &snap)
             .unwrap_or_else(|e| panic!("Vulkan render failed on `{}`: {e}", sc.name));
 
-        let m = pedefeitor_transduce::parity_fixtures::compare_rgba(
-            w,
-            h,
-            gpu_fb.as_slice(),
-            &cpu_rgba,
-        );
+        let m =
+            pedefeitor_transduce::parity_fixtures::compare_rgba(w, h, gpu_fb.as_slice(), &cpu_rgba);
         eprintln!(
             "  [Vulkan vs CPU] {:45} SSIM={:.6} mean_rgba={:.4} max_rgba={} draws={} resolves={} val={}/{}",
             sc.name,
@@ -994,12 +990,8 @@ fn vulkan_oversized_tiled_viewport_parity_with_cpu() {
         .render_page_tiled_with_policy(&page, &snap, BlendPolicy::Auto, 128)
         .expect("Vulkan tiled viewport render");
 
-    let m = pedefeitor_transduce::parity_fixtures::compare_rgba(
-        w,
-        h,
-        tiled_fb.as_slice(),
-        &cpu_rgba,
-    );
+    let m =
+        pedefeitor_transduce::parity_fixtures::compare_rgba(w, h, tiled_fb.as_slice(), &cpu_rgba);
     eprintln!(
         "  [Vulkan Tiled 128px vs CPU] 300x300            SSIM={:.6} mean_rgba={:.4} max_rgba={} val={}/{}",
         m.ssim,
@@ -1011,8 +1003,15 @@ fn vulkan_oversized_tiled_viewport_parity_with_cpu() {
     assert!(
         m.ssim >= 0.998 && m.mean_abs_rgba <= 1.5,
         "Vulkan tiled parity failure: SSIM={:.6}, mean_rgba={:.4}, max_d={}",
-        m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+        m.ssim,
+        m.mean_abs_rgba,
+        m.max_abs_rgba
     );
     assert_eq!(vk.validation_errors(), 0, "{:?}", vk.validation_messages());
-    assert_eq!(vk.validation_warnings(), 0, "{:?}", vk.validation_messages());
+    assert_eq!(
+        vk.validation_warnings(),
+        0,
+        "{:?}",
+        vk.validation_messages()
+    );
 }

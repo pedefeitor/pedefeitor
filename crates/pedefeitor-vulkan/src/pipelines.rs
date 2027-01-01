@@ -33,18 +33,18 @@ const _: () = assert!(core::mem::size_of::<PushConstants>() == 64);
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct ResolvePushConstants {
-    pub bbox_px: [u32; 4],      // 16B: [x0, y0, x1, y1]
-    pub paints_bda: u64,        // 8B: SceneMeta BDA
-    pub mode_op_flags: u32,     // 4B: [0..7]=blend, [8..11]=op_mode, [12..15]=flags, [16..31]=smask_p1
-    pub opacity: f32,           // 4B
-    pub dst_col_in_slot: u32,   // 4B: u_rw_targets (op 0/2) or u_rw_f16 (op 1/3)
-    pub dst_fg_in_slot: u32,    // 4B: u_rw_f16
-    pub dst_init_in_slot: u32,  // 4B: u_rw_f16
-    pub src_col_in_slot: u32,   // 4B: u_rw_f16
-    pub src_fg_in_slot: u32,    // 4B: u_rw_f16
-    pub src_init_in_slot: u32,  // 4B: u_rw_f16
-    pub out_slots_packed: u32,  // 4B: lo16 = out_col_slot, hi16 = out_fg_slot
-    pub clip_tex_slot: u32,     // 4B: bindless u_textures[] clip mask slot (0 = none)
+    pub bbox_px: [u32; 4],     // 16B: [x0, y0, x1, y1]
+    pub paints_bda: u64,       // 8B: SceneMeta BDA
+    pub mode_op_flags: u32, // 4B: [0..7]=blend, [8..11]=op_mode, [12..15]=flags, [16..31]=smask_p1
+    pub opacity: f32,       // 4B
+    pub dst_col_in_slot: u32, // 4B: u_rw_targets (op 0/2) or u_rw_f16 (op 1/3)
+    pub dst_fg_in_slot: u32, // 4B: u_rw_f16
+    pub dst_init_in_slot: u32, // 4B: u_rw_f16
+    pub src_col_in_slot: u32, // 4B: u_rw_f16
+    pub src_fg_in_slot: u32, // 4B: u_rw_f16
+    pub src_init_in_slot: u32, // 4B: u_rw_f16
+    pub out_slots_packed: u32, // 4B: lo16 = out_col_slot, hi16 = out_fg_slot
+    pub clip_tex_slot: u32, // 4B: bindless u_textures[] clip mask slot (0 = none)
 }
 
 const _: () = assert!(core::mem::size_of::<ResolvePushConstants>() == 64);

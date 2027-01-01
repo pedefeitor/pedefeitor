@@ -579,12 +579,8 @@ fn wgpu_full_1_to_1_cpu_parity_all_12_scenarios() {
             .unwrap_or_else(|e| panic!("WGPU render failed on `{}`: {e}", sc.name));
         assert!(!wgpu.is_faulted(), "WGPU faulted on `{}`", sc.name);
 
-        let m = pedefeitor_transduce::parity_fixtures::compare_rgba(
-            w,
-            h,
-            gpu_fb.as_slice(),
-            &cpu_rgba,
-        );
+        let m =
+            pedefeitor_transduce::parity_fixtures::compare_rgba(w, h, gpu_fb.as_slice(), &cpu_rgba);
         eprintln!(
             "  [WGPU  vs CPU] {:46} SSIM={:.6} mean_rgba={:.4} max_rgba={}",
             sc.name, m.ssim, m.mean_abs_rgba, m.max_abs_rgba
@@ -606,7 +602,12 @@ fn wgpu_full_1_to_1_cpu_parity_all_12_scenarios() {
                             py,
                             d,
                             [g[o], g[o + 1], g[o + 2], g[o + 3]],
-                            [cpu_rgba[o], cpu_rgba[o + 1], cpu_rgba[o + 2], cpu_rgba[o + 3]],
+                            [
+                                cpu_rgba[o],
+                                cpu_rgba[o + 1],
+                                cpu_rgba[o + 2],
+                                cpu_rgba[o + 3],
+                            ],
                         );
                     }
                 }
@@ -645,12 +646,8 @@ fn wgpu_oversized_tiled_viewport_parity_with_cpu() {
         .expect("WGPU tiled viewport render");
     assert!(!wgpu.is_faulted());
 
-    let m = pedefeitor_transduce::parity_fixtures::compare_rgba(
-        w,
-        h,
-        tiled_fb.as_slice(),
-        &cpu_rgba,
-    );
+    let m =
+        pedefeitor_transduce::parity_fixtures::compare_rgba(w, h, tiled_fb.as_slice(), &cpu_rgba);
     eprintln!(
         "  [WGPU  Tiled 128px vs CPU] 300x300             SSIM={:.6} mean_rgba={:.4} max_rgba={}",
         m.ssim, m.mean_abs_rgba, m.max_abs_rgba
@@ -658,6 +655,8 @@ fn wgpu_oversized_tiled_viewport_parity_with_cpu() {
     assert!(
         m.ssim >= 0.998 && m.mean_abs_rgba <= 1.5,
         "WGPU tiled parity failure: SSIM={:.6}, mean_rgba={:.4}, max_d={}",
-        m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+        m.ssim,
+        m.mean_abs_rgba,
+        m.max_abs_rgba
     );
 }

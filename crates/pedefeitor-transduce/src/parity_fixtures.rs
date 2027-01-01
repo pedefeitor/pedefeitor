@@ -132,8 +132,7 @@ fn register_star_slug(atlas: &BandCurveAtlas) -> (u32, [f32; 4]) {
     let verbs = [0u8, 1, 1, 1, 1, 4];
     let mut coords = Vec::with_capacity(10);
     for i in 0..5 {
-        let ang = -std::f32::consts::FRAC_PI_2
-            + (i as f32) * 2.0 * std::f32::consts::TAU / 5.0;
+        let ang = -std::f32::consts::FRAC_PI_2 + (i as f32) * 2.0 * std::f32::consts::TAU / 5.0;
         coords.push(ang.cos());
         coords.push(ang.sin());
     }
@@ -241,11 +240,32 @@ fn scenario_direct_path_f32() -> (ParityScenario, ParityScenario) {
             (
                 vec![0, 3, 3, 3, 3, 4],
                 vec![
-                    cx + r, cy,
-                    cx + r, cy + r * k, cx + r * k, cy + r, cx, cy + r,
-                    cx - r * k, cy + r, cx - r, cy + r * k, cx - r, cy,
-                    cx - r, cy - r * k, cx - r * k, cy - r, cx, cy - r,
-                    cx + r * k, cy - r, cx + r, cy - r * k, cx + r, cy,
+                    cx + r,
+                    cy,
+                    cx + r,
+                    cy + r * k,
+                    cx + r * k,
+                    cy + r,
+                    cx,
+                    cy + r,
+                    cx - r * k,
+                    cy + r,
+                    cx - r,
+                    cy + r * k,
+                    cx - r,
+                    cy,
+                    cx - r,
+                    cy - r * k,
+                    cx - r * k,
+                    cy - r,
+                    cx,
+                    cy - r,
+                    cx + r * k,
+                    cy - r,
+                    cx + r,
+                    cy - r * k,
+                    cx + r,
+                    cy,
                 ],
             )
         };
@@ -307,8 +327,14 @@ fn scenario_clips_f32_direct_intersect_depth5(atlas: &BandCurveAtlas) -> ParityS
 
     // Depth 1: ClipShapeF32 octagon
     let oct = [
-        [45.0, 14.0], [147.0, 14.0], [178.0, 45.0], [178.0, 147.0],
-        [147.0, 178.0], [45.0, 178.0], [14.0, 147.0], [14.0, 45.0],
+        [45.0, 14.0],
+        [147.0, 14.0],
+        [178.0, 45.0],
+        [178.0, 147.0],
+        [147.0, 178.0],
+        [45.0, 178.0],
+        [14.0, 147.0],
+        [14.0, 45.0],
     ];
     assert!(page.emit_clip_f32(
         &polygon_clip_segs(&oct),
@@ -343,13 +369,17 @@ fn scenario_clips_f32_direct_intersect_depth5(atlas: &BandCurveAtlas) -> ParityS
     // Depth 2: ClipDirectPath curved rounded box
     let dp_v = vec![0u8, 1, 2, 1, 2, 1, 2, 1, 2, 4];
     let dp_c = vec![
-        48.0, 32.0,
-        144.0, 32.0, 160.0, 32.0, 160.0, 48.0,
-        160.0, 144.0, 160.0, 160.0, 144.0, 160.0,
-        48.0, 160.0, 32.0, 160.0, 32.0, 144.0,
-        32.0, 48.0, 32.0, 32.0, 48.0, 32.0,
+        48.0, 32.0, 144.0, 32.0, 160.0, 32.0, 160.0, 48.0, 160.0, 144.0, 160.0, 160.0, 144.0,
+        160.0, 48.0, 160.0, 32.0, 160.0, 32.0, 144.0, 32.0, 48.0, 32.0, 32.0, 48.0, 32.0,
     ];
-    assert!(page.emit_clip_direct_path(dp_v, dp_c, RectF32::new(32.0, 32.0, 160.0, 160.0), full, false, 2));
+    assert!(page.emit_clip_direct_path(
+        dp_v,
+        dp_c,
+        RectF32::new(32.0, 32.0, 160.0, 160.0),
+        full,
+        false,
+        2
+    ));
 
     // Depth 3, 4, 5: nested circular Slug clips (forces depth > 2!)
     for (depth, r, dx) in [(3u16, 62.0f32, -8.0f32), (4, 54.0, 8.0), (5, 44.0, 0.0)] {
@@ -910,7 +940,11 @@ fn scenario_tiling_patterns(atlas: &BandCurveAtlas) -> ParityScenario {
         PdfBlendMode::Normal,
         0,
         1.0,
-        Some((star_hdr, Affine2D::new(34.0, 0.0, 0.0, 34.0, 68.0, 119.0), true)),
+        Some((
+            star_hdr,
+            Affine2D::new(34.0, 0.0, 0.0, 34.0, 68.0, 119.0),
+            true,
+        )),
         None,
     );
 
@@ -1077,7 +1111,8 @@ fn scenario_images_parity() -> ParityScenario {
     let mut bpp_slab = PageAlignedSlab::<u8>::zeroed(16 * 128);
     for y in 0..128usize {
         for bx in 0..16usize {
-            bpp_slab.as_mut_slice()[y * 16 + bx] = if ((y / 4) + bx) & 1 == 0 { 0xCC } else { 0x33 };
+            bpp_slab.as_mut_slice()[y * 16 + bx] =
+                if ((y / 4) + bx) & 1 == 0 { 0xCC } else { 0x33 };
         }
     }
     let bpp_id = page.push_image(TransducedImage::bilevel_1bpp(128, 128, 16, true, bpp_slab));
@@ -1308,7 +1343,9 @@ fn build_minimal_pdf(objects: &[String]) -> Vec<u8> {
         out.extend_from_slice(format!("{obj_num} 0 obj\n{body}\nendobj\n").as_bytes());
     }
     let xref_pos = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+    out.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
     for off in offsets {
         out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
     }
@@ -1368,10 +1405,7 @@ fn scenario_e2e_pdf_full_features(atlas: &BandCurveAtlas) -> ParityScenario {
     let o6 = "<< /Type /ExtGState /ca 0.7 /CA 0.85 /BM /Multiply >>".to_string();
 
     // Object 7: Soft mask Form XObject (gray ramp boxes)
-    let sm_stream = concat!(
-        "0.2 g 110 25 36 110 re f\n",
-        "0.95 g 146 25 36 110 re f\n",
-    );
+    let sm_stream = concat!("0.2 g 110 25 36 110 re f\n", "0.95 g 146 25 36 110 re f\n",);
     let o7 = format!(
         "<< /Type /XObject /Subtype /Form /BBox [110 25 182 135] /Group << /Type /Group /S /Transparency /CS /DeviceRGB /I true >> /Length {} >>\nstream\n{sm_stream}endstream",
         sm_stream.len()
@@ -1464,11 +1498,32 @@ pub fn build_oversized_tiling_scenario(atlas: &BandCurveAtlas) -> TransducedPage
     let k = 0.552_284_7_f32;
     let (cx, cy, r) = (150.0f32, 150.0f32, 118.0f32);
     let coords = vec![
-        cx + r, cy,
-        cx + r, cy + r * k, cx + r * k, cy + r, cx, cy + r,
-        cx - r * k, cy + r, cx - r, cy + r * k, cx - r, cy,
-        cx - r, cy - r * k, cx - r * k, cy - r, cx, cy - r,
-        cx + r * k, cy - r, cx + r, cy - r * k, cx + r, cy,
+        cx + r,
+        cy,
+        cx + r,
+        cy + r * k,
+        cx + r * k,
+        cy + r,
+        cx,
+        cy + r,
+        cx - r * k,
+        cy + r,
+        cx - r,
+        cy + r * k,
+        cx - r,
+        cy,
+        cx - r,
+        cy - r * k,
+        cx - r * k,
+        cy - r,
+        cx,
+        cy - r,
+        cx + r * k,
+        cy - r,
+        cx + r,
+        cy - r * k,
+        cx + r,
+        cy,
     ];
     page.emit_direct_path(
         verbs,

@@ -596,6 +596,8 @@ fn metal_oversized_tiled_viewport_parity_with_cpu() {
     assert!(
         m.ssim >= 0.998 && m.mean_abs_rgba <= 1.5,
         "Metal tiled parity failure: SSIM={:.6}, mean_rgba={:.4}, max_d={}",
-        m.ssim, m.mean_abs_rgba, m.max_abs_rgba
+        m.ssim,
+        m.mean_abs_rgba,
+        m.max_abs_rgba
     );
 }

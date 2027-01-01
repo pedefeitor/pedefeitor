@@ -358,7 +358,11 @@ impl VulkanMemory {
         let sampled_budget = per_set_budget.min(ctx.caps.max_sampled_images);
         let max_rgba_slots = 16_384u32
             .min((sampled_budget * 3 / 4).max(FIRST_DYNAMIC_RGBA_SLOT + 32))
-            .min(sampled_budget.saturating_sub(16).max(FIRST_DYNAMIC_RGBA_SLOT + 16));
+            .min(
+                sampled_budget
+                    .saturating_sub(16)
+                    .max(FIRST_DYNAMIC_RGBA_SLOT + 16),
+            );
         let max_bitplane_slots = 4_096u32
             .min(sampled_budget.saturating_sub(max_rgba_slots))
             .max(16);
