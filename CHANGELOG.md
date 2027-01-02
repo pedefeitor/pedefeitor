@@ -2,6 +2,13 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.0](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.8...v0.1.0) (2027-01-02)
+
+
+### Miscellaneous
+
+* **release:** graduate from rc prereleases to stable v0.1.0 ([b2da681](https://github.com/pedefeitor/pedefeitor/commit/b2da681c17ed157698a1aa39e920814bcd2ccea43412bfbd8254c31821e6be55))
+
 ## [0.1.0-rc.8](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.7...v0.1.0-rc.8) (2027-01-01)
 
 
