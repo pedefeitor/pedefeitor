@@ -10,7 +10,7 @@ pub mod span;
 pub mod telemetry;
 
 pub use atom::{Atom, AtomInterner, STATIC_ATOM_COUNT, lookup_static_atom};
-pub use error::{PdfError, Result};
+pub use error::{OracleErrorCategory, PdfError, Result};
 pub use geom::{Affine2D, Affine2DF64, RectF32, ScissorRect};
 pub use gpu_abi::{
     F32BandEntry, F32PathHeader, F32QuadCurve, GpuAuxHeader, PaintShadingRecord, PdfBlendMode,
@@ -18,7 +18,7 @@ pub use gpu_abi::{
     TilingPatternRecord, TransformEntry, ViewportUniforms, image_flags, paint_kind, prim_flags,
     tiling_mask_kind,
 };
-pub use limits::RenderLimits;
+pub use limits::{PdfStandardPolicy, PdfVersion, RenderLimits, RepairFlags, StrictnessMode};
 #[cfg(not(target_arch = "wasm32"))]
 pub use platform::EnginePools;
 pub use platform::{

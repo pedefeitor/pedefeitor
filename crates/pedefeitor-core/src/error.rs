@@ -1,5 +1,36 @@
 use core::fmt;
 
+/// Canonical error categories emitted in `oracle-ir/v1` JSON rejection payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OracleErrorCategory {
+    XrefCycle,
+    IndirectRefCycle,
+    SyntaxError,
+    StreamBounds,
+    UnbalancedGraphicsStack,
+    IllegalAutomatonTransition,
+    ArlingtonSchemaViolation,
+    VersionViolation,
+    ResourceLimitExceeded,
+}
+
+impl OracleErrorCategory {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::XrefCycle => "XrefCycle",
+            Self::IndirectRefCycle => "IndirectRefCycle",
+            Self::SyntaxError => "SyntaxError",
+            Self::StreamBounds => "StreamBounds",
+            Self::UnbalancedGraphicsStack => "UnbalancedGraphicsStack",
+            Self::IllegalAutomatonTransition => "IllegalAutomatonTransition",
+            Self::ArlingtonSchemaViolation => "ArlingtonSchemaViolation",
+            Self::VersionViolation => "VersionViolation",
+            Self::ResourceLimitExceeded => "ResourceLimitExceeded",
+        }
+    }
+}
+
 /// Unified error type returned by every stage of `pedefeitor`.
 /// Every untrusted input path returns `Err(PdfError)` instead of panicking.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -12,6 +43,20 @@ pub enum PdfError {
     Syntax { offset: usize, msg: &'static str },
     /// Invalid or missing cross-reference table / trailer.
     InvalidXRef(&'static str),
+    /// Cyclic `/Prev` or `/XRefStm` chain detected in strict ISO mode.
+    XrefCycle,
+    /// Cyclic indirect object reference or cyclic document tree detected in strict ISO mode.
+    IndirectRefCycle(&'static str),
+    /// Stream `/Length`, EOL after `stream`, or `endstream` boundary violation.
+    StreamBounds(&'static str),
+    /// Unbalanced `q` / `Q` graphics state stack in strict ISO mode.
+    UnbalancedGraphicsStack(&'static str),
+    /// Illegal ISO 32000-1/2 Figure 9 content-stream automaton transition.
+    IllegalAutomatonTransition(&'static str),
+    /// Arlington PDF 1.0–2.0 dictionary schema violation.
+    ArlingtonViolation(&'static str),
+    /// Feature used outside its legal PDF version (`SinceVersion > effective_version`).
+    VersionViolation(&'static str),
     /// Referenced indirect object does not exist or has wrong type.
     MissingObject { id: u32, context: &'static str },
     /// Cyclic object reference or excessive recursion depth.
@@ -36,6 +81,38 @@ pub enum PdfError {
     Gpu(String),
 }
 
+impl PdfError {
+    /// Map any engine error to its canonical `oracle-ir/v1` error category.
+    #[inline]
+    pub const fn oracle_category(&self) -> OracleErrorCategory {
+        match self {
+            Self::XrefCycle => OracleErrorCategory::XrefCycle,
+            Self::IndirectRefCycle(_) => OracleErrorCategory::IndirectRefCycle,
+            Self::StreamBounds(_) => OracleErrorCategory::StreamBounds,
+            Self::UnbalancedGraphicsStack(_) => OracleErrorCategory::UnbalancedGraphicsStack,
+            Self::IllegalAutomatonTransition(_) => OracleErrorCategory::IllegalAutomatonTransition,
+            Self::ArlingtonViolation(_) => OracleErrorCategory::ArlingtonSchemaViolation,
+            Self::VersionViolation(_) => OracleErrorCategory::VersionViolation,
+            Self::LimitExceeded(_) | Self::RecursionLimit(_) => {
+                OracleErrorCategory::ResourceLimitExceeded
+            }
+            Self::Syntax { .. }
+            | Self::InvalidXRef(_)
+            | Self::MissingObject { .. }
+            | Self::Codec { .. }
+            | Self::InvalidObjectStreamFilter(_)
+            | Self::Encrypted(_)
+            | Self::Unsupported(_)
+            | Self::Font(_)
+            | Self::PageOutOfRange { .. }
+            | Self::InvalidGeometry(_)
+            | Self::GpuStackOverflow { .. }
+            | Self::Gpu(_)
+            | Self::Io(_) => OracleErrorCategory::SyntaxError,
+        }
+    }
+}
+
 impl fmt::Display for PdfError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -43,6 +120,17 @@ impl fmt::Display for PdfError {
             Self::LimitExceeded(k) => write!(f, "render limit exceeded: {k}"),
             Self::Syntax { offset, msg } => write!(f, "PDF syntax error at offset {offset}: {msg}"),
             Self::InvalidXRef(msg) => write!(f, "invalid XRef table: {msg}"),
+            Self::XrefCycle => write!(f, "cyclic XRef /Prev or /XRefStm chain"),
+            Self::IndirectRefCycle(ctx) => write!(f, "cyclic indirect reference in {ctx}"),
+            Self::StreamBounds(msg) => write!(f, "stream boundary violation: {msg}"),
+            Self::UnbalancedGraphicsStack(msg) => {
+                write!(f, "unbalanced graphics state stack: {msg}")
+            }
+            Self::IllegalAutomatonTransition(msg) => {
+                write!(f, "illegal Figure 9 automaton transition: {msg}")
+            }
+            Self::ArlingtonViolation(msg) => write!(f, "Arlington schema violation: {msg}"),
+            Self::VersionViolation(msg) => write!(f, "PDF version violation: {msg}"),
             Self::MissingObject { id, context } => {
                 write!(f, "missing or invalid object {id} ({context})")
             }

@@ -501,6 +501,7 @@ pub mod webgpu_canvas {
     pub struct PedefeitorDocument {
         pdf_bytes: Vec<u8>,
         pdf_offset: usize,
+        header_version: pedefeitor_core::PdfVersion,
         xref: pedefeitor_parse::XRefTable,
         limits: RenderLimits,
         security: Option<pedefeitor_parse::SecurityHandler>,
@@ -520,7 +521,16 @@ pub mod webgpu_canvas {
             }
             let limits = RenderLimits::default();
             let dec = CodecStreamDecompressor;
-            let (pdf_offset, xref, security, pages, page_sizes_pt, is_encrypted, used_recovery) = {
+            let (
+                pdf_offset,
+                header_version,
+                xref,
+                security,
+                pages,
+                page_sizes_pt,
+                is_encrypted,
+                used_recovery,
+            ) = {
                 let doc = PdfDocument::open_with_decompressor(&pdf_bytes, limits, &dec)
                     .map_err(|e| JsValue::from_str(&format!("PDF open error: {e}")))?;
                 let pdf_offset = pdf_bytes.len().saturating_sub(doc.data.len());
@@ -538,6 +548,7 @@ pub mod webgpu_canvas {
                 let used_recovery = doc.xref.used_linear_fallback;
                 (
                     pdf_offset,
+                    doc.header_version,
                     doc.xref,
                     doc.security,
                     pages,
@@ -550,6 +561,7 @@ pub mod webgpu_canvas {
             Ok(Self {
                 pdf_bytes,
                 pdf_offset,
+                header_version,
                 xref,
                 limits,
                 security,
@@ -574,6 +586,7 @@ pub mod webgpu_canvas {
             let security = self.security.take();
             let doc = PdfDocument {
                 data: &self.pdf_bytes[self.pdf_offset..],
+                header_version: self.header_version,
                 xref,
                 limits: self.limits,
                 security,

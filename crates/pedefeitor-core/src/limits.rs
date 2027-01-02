@@ -1,5 +1,137 @@
 use crate::{PdfError, Result};
 
+/// Ordered ISO 32000 PDF specification version lattice (`1.0`..`1.7`, `2.0`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PdfVersion {
+    V1_0 = 10,
+    V1_1 = 11,
+    V1_2 = 12,
+    V1_3 = 13,
+    V1_4 = 14,
+    V1_5 = 15,
+    V1_6 = 16,
+    V1_7 = 17,
+    V2_0 = 20,
+}
+
+impl PdfVersion {
+    /// Parse `"1.0"`..`"1.7"` or `"2.0"` bytes into a `PdfVersion`.
+    #[inline]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        match bytes {
+            b"1.0" => Some(Self::V1_0),
+            b"1.1" => Some(Self::V1_1),
+            b"1.2" => Some(Self::V1_2),
+            b"1.3" => Some(Self::V1_3),
+            b"1.4" => Some(Self::V1_4),
+            b"1.5" => Some(Self::V1_5),
+            b"1.6" => Some(Self::V1_6),
+            b"1.7" => Some(Self::V1_7),
+            b"2.0" => Some(Self::V2_0),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::V1_0 => "1.0",
+            Self::V1_1 => "1.1",
+            Self::V1_2 => "1.2",
+            Self::V1_3 => "1.3",
+            Self::V1_4 => "1.4",
+            Self::V1_5 => "1.5",
+            Self::V1_6 => "1.6",
+            Self::V1_7 => "1.7",
+            Self::V2_0 => "2.0",
+        }
+    }
+
+    /// ISO 32000-2 §7.5.2 & §7.7.2 effective version: `/Catalog /Version` upgrades `header`
+    /// only when strictly greater; a PDF never downgrades below its header version.
+    #[inline]
+    pub const fn effective(header: Self, catalog: Option<Self>) -> Self {
+        match catalog {
+            Some(c) if (c as u8) > (header as u8) => c,
+            _ => header,
+        }
+    }
+}
+
+/// Target PDF standard policy for `--strict-iso` conformance checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfStandardPolicy {
+    /// Resolve `effective_version = max(%PDF-x.y header, /Catalog /Version)` automatically.
+    #[default]
+    Auto,
+    /// Require conformance strictly against a pinned PDF standard (e.g. `V1_7` or `V2_0`).
+    Force(PdfVersion),
+}
+
+/// Strictness mode controlling lenient real-world recovery vs. strict ISO 32000-1/2 semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StrictnessMode {
+    /// Default production mode: tolerates common real-world malformed PDFs and logs `RepairFlags`.
+    #[default]
+    Lenient,
+    /// Strict ISO 32000-1 / 32000-2 mode matching the formal Lean 4 reference oracle (`pdf-oracle`).
+    StrictIso {
+        standard: PdfStandardPolicy,
+        reject_deprecated_2_0: bool,
+    },
+}
+
+impl StrictnessMode {
+    #[inline]
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::StrictIso { .. })
+    }
+
+    #[inline]
+    pub const fn strict_auto() -> Self {
+        Self::StrictIso {
+            standard: PdfStandardPolicy::Auto,
+            reject_deprecated_2_0: false,
+        }
+    }
+}
+
+/// Bitmask recording lenient repair heuristics triggered during production parsing.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RepairFlags(pub u32);
+
+impl RepairFlags {
+    pub const NONE: Self = Self(0);
+    pub const LINEAR_XREF_SCAN: u32 = 1 << 0;
+    pub const CYCLIC_XREF_SKIPPED: u32 = 1 << 1;
+    pub const UNTERMINATED_LITERAL: u32 = 1 << 2;
+    pub const UNTERMINATED_CONTAINER: u32 = 1 << 3;
+    pub const STREAM_ENDSTREAM_SEARCH: u32 = 1 << 4;
+    pub const BARE_CR_AFTER_STREAM: u32 = 1 << 5;
+    pub const XREF_OFF_BY_ONE_BASE: u32 = 1 << 6;
+    pub const CYCLIC_PAGE_NODE_SKIPPED: u32 = 1 << 7;
+    pub const DEFAULT_MEDIABOX_APPLIED: u32 = 1 << 8;
+    pub const UNBALANCED_GRAPHICS_STACK: u32 = 1 << 9;
+    pub const MISSING_HEADER: u32 = 1 << 10;
+
+    #[inline]
+    pub fn set(&mut self, bit: u32) {
+        self.0 |= bit;
+    }
+
+    #[inline]
+    pub const fn contains(self, bit: u32) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// Strict execution budgets enforced across all stages to safely handle untrusted PDFs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderLimits {
@@ -33,6 +165,8 @@ pub struct RenderLimits {
     pub max_page_tree_nodes: usize,
     /// Maximum `/Prev` XRef chain hops.
     pub max_xref_chain: usize,
+    /// Strictness mode (default: `StrictnessMode::Lenient`).
+    pub strictness: StrictnessMode,
 }
 
 impl Default for RenderLimits {
@@ -62,6 +196,7 @@ impl Default for RenderLimits {
             max_page_scene_bytes,
             max_page_tree_nodes: 2_000_000,
             max_xref_chain: 256,
+            strictness: StrictnessMode::Lenient,
         }
     }
 }
@@ -85,7 +220,19 @@ impl RenderLimits {
             max_page_scene_bytes: 64 * 1024 * 1024,
             max_page_tree_nodes: 4_096,
             max_xref_chain: 32,
+            strictness: StrictnessMode::Lenient,
         }
+    }
+
+    /// Strict ISO 32000-1/2 verification limits for `--dump-oracle-ir --strict-iso`.
+    pub const fn strict_iso(standard: PdfStandardPolicy, reject_deprecated_2_0: bool) -> Self {
+        let mut l = Self::fuzz();
+        l.max_nesting_depth = 32;
+        l.strictness = StrictnessMode::StrictIso {
+            standard,
+            reject_deprecated_2_0,
+        };
+        l
     }
 
     #[inline]

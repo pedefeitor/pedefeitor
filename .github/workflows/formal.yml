@@ -1,0 +1,106 @@
+name: Formal Verification (Lean 4 Oracle & DRT)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "formal/**"
+      - "crates/pedefeitor-core/**"
+      - "crates/pedefeitor-parse/**"
+      - "crates/pedefeitor-transduce/**"
+      - "crates/pedefeitor-cli/**"
+      - "scripts/verify_gates.sh"
+      - "scripts/pinned_statements.sha256"
+      - "scripts/fetch_arlington.py"
+      - ".github/workflows/formal.yml"
+  pull_request:
+    branches:
+      - main
+    paths:
+      - "formal/**"
+      - "crates/pedefeitor-core/**"
+      - "crates/pedefeitor-parse/**"
+      - "crates/pedefeitor-transduce/**"
+      - "crates/pedefeitor-cli/**"
+      - "scripts/verify_gates.sh"
+      - "scripts/pinned_statements.sha256"
+      - "scripts/fetch_arlington.py"
+      - ".github/workflows/formal.yml"
+  schedule:
+    # Nightly deep 100k multi-config differential fuzzing campaign (03:30 UTC)
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: formal-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lean-oracle-and-drt:
+    name: Lean 4.37 Kernel Replay, Axiom Audit & ISO 32000-1/2 DRT
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo build (workspace & formal/fuzz)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            formal/fuzz -> formal/fuzz/target
+
+      - name: Install elan & pinned Lean 4 toolchain
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh \
+            | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.elan/bin:$PATH"
+          TOOLCHAIN=$(tr -d '[:space:]' < formal/lean/lean-toolchain)
+          elan toolchain install "$TOOLCHAIN"
+          lean --version
+
+      - name: Run anti-cheat self-test (verify banned token scanner)
+        run: ./scripts/verify_gates.sh --self-test
+
+      - name: Check formal/fuzz clippy (strict)
+        run: cargo clippy --manifest-path formal/fuzz/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build Plausible counterexample-first property checks
+        run: |
+          cd formal/lean
+          lake build PdfPlausibleTests
+
+      - name: Run full verification gate (banned scan, SHA-256 lock, AxiomAudit, leanchecker --fresh, DRT)
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            ITERS=100000
+          else
+            ITERS=25000
+          fi
+          ./scripts/verify_gates.sh --fuzz-iters "$ITERS" --stats-json
+
+      - name: Upload DRT divergence reproducers (on failure)
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: formal-drt-divergences
+          path: formal/fuzz/artifacts/divergences/
+          if-no-files-found: ignore

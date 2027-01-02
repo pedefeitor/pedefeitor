@@ -618,6 +618,69 @@ pix.save(out_png)
             return ExitCode::FAILURE;
         }
 
+        // Support `--dump-oracle-ir` anywhere in args (matching formal/AGENTS.md CLI contract)
+        // as well as the `oracle-ir` subcommand.
+        if args[1] == "--dump-oracle-ir" || args[1] == "oracle-ir" {
+            let mut standard = pedefeitor_core::PdfStandardPolicy::Auto;
+            let mut reject_deprecated_2_0 = false;
+            let mut pdf_path: Option<PathBuf> = None;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--strict-iso" | "--dump-oracle-ir" => i += 1,
+                    "--reject-deprecated-2.0" => {
+                        reject_deprecated_2_0 = true;
+                        i += 1;
+                    }
+                    "--pdf-standard" if i + 1 < args.len() => {
+                        standard = match args[i + 1].as_str() {
+                            "auto" => pedefeitor_core::PdfStandardPolicy::Auto,
+                            other => {
+                                match pedefeitor_core::PdfVersion::from_bytes(other.as_bytes()) {
+                                    Some(v) => pedefeitor_core::PdfStandardPolicy::Force(v),
+                                    None => {
+                                        eprintln!("Invalid --pdf-standard value: {other}");
+                                        return ExitCode::FAILURE;
+                                    }
+                                }
+                            }
+                        };
+                        i += 2;
+                    }
+                    other if other.starts_with('-') => {
+                        eprintln!("Unknown oracle-ir flag: {other}");
+                        return ExitCode::FAILURE;
+                    }
+                    other => {
+                        pdf_path = Some(PathBuf::from(other));
+                        i += 1;
+                    }
+                }
+            }
+            let Some(path) = pdf_path else {
+                eprintln!(
+                    "Usage: pedefeitor --dump-oracle-ir --strict-iso [--pdf-standard auto|1.7|2.0] [--reject-deprecated-2.0] <input.pdf>"
+                );
+                return ExitCode::FAILURE;
+            };
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("Failed to read {}: {e}", path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let json = pedefeitor_transduce::oracle_ir::dump_oracle_ir_json(
+                &bytes,
+                pedefeitor_transduce::oracle_ir::OracleIrConfig {
+                    standard,
+                    reject_deprecated_2_0,
+                },
+            );
+            println!("{json}");
+            return ExitCode::SUCCESS;
+        }
+
         match args[1].as_str() {
             "--version" | "-V" => {
                 println!("pedefeitor {}", env!("CARGO_PKG_VERSION"));

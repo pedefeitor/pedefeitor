@@ -5,6 +5,7 @@
 //! + object-space `Slug` `FP16` curve bands with **zero intermediate IR** and **zero CPU Bézier
 //!   polyline flattening**.
 
+mod arlington_generated;
 pub mod cjk_cmap;
 pub mod color;
 pub mod cpu_render;
@@ -12,6 +13,7 @@ pub mod eval_ref;
 pub mod function;
 pub mod gpu_prep;
 pub mod mesh;
+pub mod oracle_ir;
 pub mod page;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod parallel_giant;

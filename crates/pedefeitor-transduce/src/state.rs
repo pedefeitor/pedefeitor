@@ -110,6 +110,10 @@ pub struct GraphicsState {
     pub group_slot: u8,
     pub in_knockout_group: bool,
     pub ignore_color_ops: bool,
+    /// ISO 32000-2 §8.6.5.9 `/UseBlackPtComp`: `0 = Default`, `1 = OFF`, `2 = ON`.
+    pub use_black_pt_comp: u8,
+    /// ISO 32000-2 Table 57 `/HTOrigin` halftone origin `[x, y]` in user space.
+    pub ht_origin: [f32; 2],
     pub text: TextState,
 }
 
@@ -176,6 +180,8 @@ impl GraphicsState {
             group_slot: 0,
             in_knockout_group: false,
             ignore_color_ops: false,
+            use_black_pt_comp: 0,
+            ht_origin: [0.0, 0.0],
             text: TextState::default(),
         }
     }

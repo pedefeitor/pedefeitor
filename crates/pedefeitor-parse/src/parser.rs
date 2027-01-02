@@ -2,12 +2,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bumpalo::Bump;
-use pedefeitor_core::{Atom, ObjId, ObjRef, PdfError, RectF32, RenderLimits, Result, Span};
+use pedefeitor_core::{
+    Atom, ObjId, ObjRef, PdfError, PdfStandardPolicy, PdfVersion, RectF32, RenderLimits,
+    RepairFlags, Result, Span, StrictnessMode,
+};
 use smallvec::SmallVec;
 
-use crate::arena::{DictEntry, DictRef, ParseArena, RawVal, StreamMeta, ValTag, decode_pdf_name};
+use crate::arena::{
+    DictEntry, DictRef, ParseArena, RawVal, StreamMeta, ValTag, decode_pdf_name,
+    decode_pdf_name_strict, hex_nibble,
+};
 use crate::crypto::{CryptAlg, SecurityHandler};
-use crate::num::{parse_f64_fast, parse_i64_fast};
+use crate::num::{parse_decimal_um_strict, parse_f64_fast, parse_i64_fast};
 use crate::simd_lex::{is_pdf_sep, is_pdf_ws, scan_obj_headers_simd};
 use crate::xref::{
     BasicFlateDecompressor, LazyXRefStream, PredictorParams, StreamDecompressor, XRefEntry,
@@ -85,13 +91,13 @@ impl<'a> Cursor<'a> {
         };
 
         match b {
-            b'/' => self.parse_name(arena),
-            b'(' => self.parse_lit_string(),
+            b'/' => self.parse_name(arena, limits.strictness.is_strict()),
+            b'(' => self.parse_lit_string(limits.strictness.is_strict()),
             b'<' => {
                 if self.data.get(self.pos + 1) == Some(&b'<') {
                     self.parse_dict(arena, limits, depth + 1)
                 } else {
-                    self.parse_hex_string()
+                    self.parse_hex_string(limits.strictness.is_strict())
                 }
             }
             b'[' => self.parse_array(arena, limits, depth + 1),
@@ -99,11 +105,11 @@ impl<'a> Cursor<'a> {
                 offset: self.pos,
                 msg: "unexpected closing delimiter",
             }),
-            _ => self.parse_primitive_or_ref(),
+            _ => self.parse_primitive_or_ref(limits.strictness.is_strict()),
         }
     }
 
-    fn parse_name(&mut self, arena: &mut ParseArena<'_>) -> Result<RawVal> {
+    fn parse_name(&mut self, arena: &mut ParseArena<'_>, strict: bool) -> Result<RawVal> {
         self.pos += 1; // consume '/'
         let start = self.pos;
         while self.pos < self.data.len() && !is_pdf_sep(self.data[self.pos]) {
@@ -111,19 +117,29 @@ impl<'a> Cursor<'a> {
         }
         let raw = &self.data[start..self.pos];
         let mut scratch = Vec::new();
-        let decoded = decode_pdf_name(raw, &mut scratch);
+        let decoded = if strict {
+            decode_pdf_name_strict(raw, &mut scratch)?
+        } else {
+            decode_pdf_name(raw, &mut scratch)
+        };
         let atom = arena.intern(decoded);
         let span = Span::from_range(start, self.pos)?;
         Ok(RawVal::name(atom, span))
     }
 
-    fn parse_lit_string(&mut self) -> Result<RawVal> {
+    fn parse_lit_string(&mut self, strict: bool) -> Result<RawVal> {
         self.pos += 1; // consume '('
         let start = self.pos;
         let mut depth: u32 = 1;
         while self.pos < self.data.len() {
             let b = self.data[self.pos];
             if b == b'\\' {
+                if strict && self.pos + 1 >= self.data.len() {
+                    return Err(PdfError::Syntax {
+                        offset: self.pos,
+                        msg: "unterminated escape in literal string",
+                    });
+                }
                 self.pos = (self.pos + 2).min(self.data.len());
                 continue;
             } else if b == b'(' {
@@ -139,20 +155,38 @@ impl<'a> Cursor<'a> {
             }
             self.pos += 1;
         }
-        // Tolerate unterminated literal string at EOF
+        if strict {
+            return Err(PdfError::Syntax {
+                offset: start,
+                msg: "unterminated literal string",
+            });
+        }
+        // Tolerate unterminated literal string at EOF in lenient mode
         let span = Span::from_range(start, self.pos)?;
         Ok(RawVal::lit_str(self.buf_id, span))
     }
 
-    fn parse_hex_string(&mut self) -> Result<RawVal> {
+    fn parse_hex_string(&mut self, strict: bool) -> Result<RawVal> {
         self.pos += 1; // consume '<'
         let start = self.pos;
         while self.pos < self.data.len() && self.data[self.pos] != b'>' {
+            let b = self.data[self.pos];
+            if strict && hex_nibble(b).is_none() && !is_pdf_ws(b) {
+                return Err(PdfError::Syntax {
+                    offset: self.pos,
+                    msg: "invalid character in hex string",
+                });
+            }
             self.pos += 1;
         }
         let end = self.pos;
         if self.pos < self.data.len() {
             self.pos += 1; // consume '>'
+        } else if strict {
+            return Err(PdfError::Syntax {
+                offset: start,
+                msg: "unterminated hex string",
+            });
         }
         let span = Span::from_range(start, end)?;
         Ok(RawVal::hex_str(self.buf_id, span))
@@ -164,13 +198,23 @@ impl<'a> Cursor<'a> {
         limits: &RenderLimits,
         depth: u32,
     ) -> Result<RawVal> {
+        let strict = limits.strictness.is_strict();
+        let arr_start = self.pos;
         self.pos += 1; // consume '['
         let mut items: SmallVec<[RawVal; 16]> = SmallVec::new();
         loop {
             self.skip_ws_and_comments();
             let iter_start = self.pos;
             match self.peek() {
-                None => break,
+                None => {
+                    if strict {
+                        return Err(PdfError::Syntax {
+                            offset: arr_start,
+                            msg: "unterminated PDF array",
+                        });
+                    }
+                    break;
+                }
                 Some(b']') => {
                     self.pos += 1;
                     break;
@@ -181,7 +225,10 @@ impl<'a> Cursor<'a> {
                     }
                     match self.parse_value(arena, limits, depth) {
                         Ok(v) => items.push(v),
-                        Err(_) => {
+                        Err(e) => {
+                            if strict {
+                                return Err(e);
+                            }
                             if self.pos <= iter_start {
                                 self.pos += 1;
                             }
@@ -204,6 +251,8 @@ impl<'a> Cursor<'a> {
         limits: &RenderLimits,
         depth: u32,
     ) -> Result<RawVal> {
+        let strict = limits.strictness.is_strict();
+        let dict_start = self.pos;
         self.pos += 2; // consume "<<"
         let mut entries: SmallVec<[DictEntry; 16]> = SmallVec::new();
         let mut stray_tokens = 0usize;
@@ -218,9 +267,21 @@ impl<'a> Cursor<'a> {
                 break;
             }
             let Some(b) = self.peek() else {
+                if strict {
+                    return Err(PdfError::Syntax {
+                        offset: dict_start,
+                        msg: "unterminated PDF dictionary",
+                    });
+                }
                 break;
             };
             if b != b'/' {
+                if strict {
+                    return Err(PdfError::Syntax {
+                        offset: self.pos,
+                        msg: "expected dictionary key name starting with '/'",
+                    });
+                }
                 stray_tokens += 1;
                 if stray_tokens > limits.max_dict_entries {
                     return Err(PdfError::Syntax {
@@ -238,7 +299,7 @@ impl<'a> Cursor<'a> {
             if entries.len() >= limits.max_dict_entries {
                 return Err(PdfError::LimitExceeded("max_dict_entries"));
             }
-            let key_val = self.parse_name(arena)?;
+            let key_val = self.parse_name(arena, limits.strictness.is_strict())?;
             let key = key_val.as_atom().unwrap_or(Atom::UNKNOWN);
             self.skip_ws_and_comments();
             // Handle missing value right before '>>' in malformed PDFs.
@@ -246,6 +307,12 @@ impl<'a> Cursor<'a> {
                 && self.data[self.pos] == b'>'
                 && self.data[self.pos + 1] == b'>'
             {
+                if strict {
+                    return Err(PdfError::Syntax {
+                        offset: self.pos,
+                        msg: "missing dictionary value before '>>'",
+                    });
+                }
                 entries.push(DictEntry {
                     key,
                     val: RawVal::NULL,
@@ -263,7 +330,7 @@ impl<'a> Cursor<'a> {
         Ok(RawVal::dict(dict_ref))
     }
 
-    fn parse_primitive_or_ref(&mut self) -> Result<RawVal> {
+    fn parse_primitive_or_ref(&mut self, strict: bool) -> Result<RawVal> {
         let start = self.pos;
         let word = self.read_word();
         if word.is_empty() {
@@ -297,6 +364,16 @@ impl<'a> Cursor<'a> {
             return Ok(RawVal::int(iv));
         }
 
+        if strict {
+            // ISO 32000-1/2 §7.3.3 forbids scientific notation (`1e5`).
+            if parse_decimal_um_strict(word).is_none() {
+                return Err(PdfError::Syntax {
+                    offset: start,
+                    msg: "invalid strict PDF numeric token",
+                });
+            }
+        }
+
         if let Some(fv) = parse_f64_fast(word) {
             return Ok(RawVal::real(fv));
         }
@@ -328,11 +405,24 @@ struct UnpackedObjStm {
     offsets: Vec<(u32, u32)>,
 }
 
+/// Strict ISO 32000-1/2 §7.5.2 header parser at byte offset 0: `%PDF-M.m` + EOL (`\n` or `\r`).
+pub fn parse_pdf_header_strict(data: &[u8]) -> Option<PdfVersion> {
+    if data.len() < 9 || &data[0..5] != b"%PDF-" {
+        return None;
+    }
+    if data[8] != b'\n' && data[8] != b'\r' {
+        return None;
+    }
+    PdfVersion::from_bytes(&data[5..8])
+}
+
 /// Zero-copy PDF document handle built on top of `XRefTable`.
 pub struct PdfDocument<'a> {
     pub data: &'a [u8],
     pub xref: XRefTable,
     pub limits: RenderLimits,
+    /// Header PDF version parsed from `%PDF-M.m` (ISO 32000-1/2 §7.5.2).
+    pub header_version: PdfVersion,
     /// Active PDF Standard Security Handler when trailer contains `/Encrypt`.
     pub security: Option<SecurityHandler>,
 }
@@ -357,11 +447,68 @@ impl<'a> PdfDocument<'a> {
             return Err(PdfError::InvalidXRef("empty PDF buffer"));
         }
 
-        // Locate `%PDF-` header (some real files have up to 1024 leading garbage bytes).
-        let pdf_offset = find_subslice(&data[..data.len().min(1024)], b"%PDF-").unwrap_or(0);
-        let slice = &data[pdf_offset..];
+        let strict = limits.strictness.is_strict();
+        let (slice, header_version, missing_header) = if strict {
+            let hdr_ver = parse_pdf_header_strict(data).ok_or(PdfError::Syntax {
+                offset: 0,
+                msg: "missing or malformed %PDF-M.m header at byte offset 0",
+            })?;
+            if let StrictnessMode::StrictIso {
+                standard: PdfStandardPolicy::Force(max_ver),
+                ..
+            } = limits.strictness
+                && hdr_ver > max_ver
+            {
+                return Err(PdfError::VersionViolation(
+                    "PDF header version exceeds forced standard",
+                ));
+            }
+            (data, hdr_ver, false)
+        } else {
+            // Locate `%PDF-` header (some real files have up to 1024 leading garbage bytes).
+            match find_subslice(&data[..data.len().min(1024)], b"%PDF-") {
+                Some(off) => {
+                    let s = &data[off..];
+                    let ver = s
+                        .get(5..8)
+                        .and_then(PdfVersion::from_bytes)
+                        .unwrap_or(PdfVersion::V1_7);
+                    (s, ver, false)
+                }
+                None => (data, PdfVersion::V1_7, true),
+            }
+        };
 
         let mut xref = XRefTable::new();
+        if missing_header {
+            xref.repair_flags.set(RepairFlags::MISSING_HEADER);
+        }
+
+        if strict {
+            parse_xref_from_eof(slice, &mut xref, &limits, decompressor)?;
+            if xref.root_id.is_none() {
+                return Err(PdfError::InvalidXRef("missing /Root catalog in trailer"));
+            }
+            if let Some(rid) = xref.root_id {
+                let Some(e) = xref.get(rid) else {
+                    return Err(PdfError::InvalidXRef(
+                        "/Root object missing or free in XRef",
+                    ));
+                };
+                if e.kind() == XRefKind::Uncompressed && (e.payload() as usize) >= slice.len() {
+                    return Err(PdfError::InvalidXRef("/Root XRef offset past EOF"));
+                }
+            }
+            let doc = Self {
+                data: slice,
+                xref,
+                limits,
+                header_version,
+                security: None,
+            };
+            return Ok(doc);
+        }
+
         let parsed_ok = parse_xref_from_eof(slice, &mut xref, &limits, decompressor).is_ok()
             && xref.root_id.is_some()
             && xref.root_id.is_some_and(|rid| {
@@ -408,12 +555,17 @@ impl<'a> PdfDocument<'a> {
             // Mode 2: Multi-GB/s linear SIMD `obj` header fallback scan!
             let mut fallback_xref = XRefTable::new();
             fallback_xref.used_linear_fallback = true;
+            fallback_xref.repair_flags = xref.repair_flags;
+            fallback_xref
+                .repair_flags
+                .set(RepairFlags::LINEAR_XREF_SCAN);
             build_linear_fallback_xref(slice, &mut fallback_xref, &limits, decompressor)?;
             if !parsed_ok {
                 if fallback_xref.root_id.is_some() || xref.root_id.is_none() {
                     xref = fallback_xref;
                 }
             } else {
+                xref.repair_flags.set(RepairFlags::LINEAR_XREF_SCAN);
                 // Repair broken/missing entries while keeping valid XRef / ObjStm / trailer metadata
                 for (id, &fb_entry) in fallback_xref.entries.iter().enumerate() {
                     if !fb_entry.is_free() {
@@ -430,6 +582,7 @@ impl<'a> PdfDocument<'a> {
             data: slice,
             xref,
             limits,
+            header_version,
             security: None,
         };
 
@@ -468,6 +621,8 @@ impl<'a> PdfDocument<'a> {
             if !pages_ok {
                 let mut fb_xref = XRefTable::new();
                 fb_xref.used_linear_fallback = true;
+                fb_xref.repair_flags = doc.xref.repair_flags;
+                fb_xref.repair_flags.set(RepairFlags::LINEAR_XREF_SCAN);
                 if build_linear_fallback_xref(slice, &mut fb_xref, &doc.limits, decompressor)
                     .is_ok()
                     && fb_xref.root_id.is_some()
@@ -480,6 +635,56 @@ impl<'a> PdfDocument<'a> {
         }
 
         Ok(doc)
+    }
+
+    /// Resolve effective PDF version (`max(header_version, /Catalog /Version)`) per ISO 32000-2
+    /// §7.5.2 & §7.7.2, validating against `PdfStandardPolicy::Force(max_ver)` in strict mode.
+    pub fn effective_version(
+        &self,
+        cache: &mut ObjStmCache,
+        decompressor: &dyn StreamDecompressor,
+    ) -> Result<PdfVersion> {
+        let mut catalog_ver = None;
+        if let Some(root_id) = self.xref.root_id {
+            let bump = Bump::new();
+            let mut arena = ParseArena::new(&bump);
+            let cat = self.load_object(root_id, &mut arena, cache, decompressor)?;
+            let cat_dict = cat.as_dict().ok_or(PdfError::MissingObject {
+                id: root_id.0,
+                context: "catalog is not a dict",
+            })?;
+            if let Some(ver_val) =
+                self.dict_get_resolved(cat_dict, Atom::VERSION, &mut arena, cache, decompressor)?
+            {
+                if let Some(atom) = ver_val.as_atom() {
+                    if let Some(bytes) = arena.atom_name(atom) {
+                        if let Some(v) = PdfVersion::from_bytes(bytes) {
+                            catalog_ver = Some(v);
+                        } else if self.limits.strictness.is_strict() {
+                            return Err(PdfError::ArlingtonViolation(
+                                "invalid /Catalog /Version name",
+                            ));
+                        }
+                    }
+                } else if self.limits.strictness.is_strict() {
+                    return Err(PdfError::ArlingtonViolation(
+                        "/Catalog /Version must be a name",
+                    ));
+                }
+            }
+        }
+        let eff = PdfVersion::effective(self.header_version, catalog_ver);
+        if let StrictnessMode::StrictIso {
+            standard: PdfStandardPolicy::Force(max_ver),
+            ..
+        } = self.limits.strictness
+            && eff > max_ver
+        {
+            return Err(PdfError::VersionViolation(
+                "effective PDF version exceeds forced standard",
+            ));
+        }
+        Ok(eff)
     }
 
     /// Parse and resolve an indirect object `ObjId` directly into `arena` (handling `/ObjStm` unpacking).
@@ -542,17 +747,19 @@ impl<'a> PdfDocument<'a> {
         depth: u32,
     ) -> Result<RawVal> {
         let mut hops = 0u32;
+        let mut visited: SmallVec<[ObjId; 16]> = SmallVec::new();
         while let Some(r) = val.as_ref() {
+            let oid = r.obj_id();
+            if self.limits.strictness.is_strict() {
+                if visited.contains(&oid) {
+                    return Err(PdfError::IndirectRefCycle("indirect reference chain"));
+                }
+                visited.push(oid);
+            }
             hops += 1;
             self.limits
                 .check_depth(depth + hops, "indirect reference chain")?;
-            val = self.load_object_inner(
-                r.obj_id(),
-                arena,
-                objstm_cache,
-                decompressor,
-                depth + hops,
-            )?;
+            val = self.load_object_inner(oid, arena, objstm_cache, decompressor, depth + hops)?;
         }
         Ok(val)
     }
@@ -589,13 +796,24 @@ impl<'a> PdfDocument<'a> {
         }
         let mut cur = Cursor::new(self.data, offset, 0);
         // Consume `<id> <gen> obj` header.
-        let _id_w = cur.read_word();
+        let id_w = cur.read_word();
         let gen_w = cur.read_word();
-        let gen_num = parse_i64_fast(gen_w)
-            .and_then(|g| u16::try_from(g).ok())
-            .unwrap_or_else(|| self.xref.get(self_id).map(|e| e.aux()).unwrap_or(0));
+        let parsed_id = parse_i64_fast(id_w);
+        let parsed_gen = parse_i64_fast(gen_w).and_then(|g| u16::try_from(g).ok());
+        let expected_gen = self.xref.get(self_id).map(|e| e.aux()).unwrap_or(0);
+        let gen_num = parsed_gen.unwrap_or(expected_gen);
         let obj_w = cur.read_word();
-        if obj_w != b"obj" {
+        if self.limits.strictness.is_strict() {
+            if obj_w != b"obj"
+                || parsed_id != Some(self_id.0 as i64)
+                || parsed_gen != Some(expected_gen)
+            {
+                return Err(PdfError::Syntax {
+                    offset,
+                    msg: "strict indirect object header mismatch at XRef offset",
+                });
+            }
+        } else if obj_w != b"obj" {
             // Tolerate slight offset drift (e.g., off-by-1 CRLF) by checking nearby `obj`.
             cur.pos = offset;
             let search_end = (offset + 64).min(self.data.len());
@@ -623,23 +841,63 @@ impl<'a> PdfDocument<'a> {
         if let Some(dict_ref) = val.as_dict() {
             let next_word = cur.read_word();
             if next_word == b"stream" {
-                let data_start = skip_stream_eol(self.data, cur.pos);
+                let strict = self.limits.strictness.is_strict();
+                let data_start = if strict {
+                    skip_stream_eol_strict(self.data, cur.pos)?
+                } else {
+                    skip_stream_eol(self.data, cur.pos)
+                };
                 let declared_len = match arena.dict_get(dict_ref, Atom::LENGTH) {
                     Some(lv) => {
                         if let Some(n) = lv.as_i64() {
+                            if strict && n < 0 {
+                                return Err(PdfError::StreamBounds("negative /Length"));
+                            }
                             usize::try_from(n).ok()
                         } else if depth < 8 && lv.as_ref().map(|r| r.obj_id()) != Some(self_id) {
-                            let resolved = self
-                                .resolve_inner(lv, arena, objstm_cache, decompressor, depth + 1)
-                                .unwrap_or(RawVal::NULL);
-                            resolved.as_i64().and_then(|n| usize::try_from(n).ok())
+                            let resolved = if strict {
+                                self.resolve_inner(
+                                    lv,
+                                    arena,
+                                    objstm_cache,
+                                    decompressor,
+                                    depth + 1,
+                                )?
+                            } else {
+                                self.resolve_inner(lv, arena, objstm_cache, decompressor, depth + 1)
+                                    .unwrap_or(RawVal::NULL)
+                            };
+                            if strict {
+                                let n = resolved
+                                    .as_i64()
+                                    .ok_or(PdfError::StreamBounds("/Length is not an integer"))?;
+                                if n < 0 {
+                                    return Err(PdfError::StreamBounds("negative /Length"));
+                                }
+                                usize::try_from(n).ok()
+                            } else {
+                                resolved.as_i64().and_then(|n| usize::try_from(n).ok())
+                            }
+                        } else if strict {
+                            return Err(PdfError::IndirectRefCycle(
+                                "stream /Length self-reference",
+                            ));
                         } else {
                             None
                         }
                     }
-                    None => None,
+                    None => {
+                        if strict {
+                            return Err(PdfError::StreamBounds("stream missing required /Length"));
+                        }
+                        None
+                    }
                 };
-                let data_end = locate_stream_end(self.data, data_start, declared_len);
+                let data_end = if strict {
+                    locate_stream_end_strict(self.data, data_start, declared_len)?
+                } else {
+                    locate_stream_end(self.data, data_start, declared_len)
+                };
 
                 // Decrypt stream payload inside the arena when document is encrypted (skipping `/XRef`,
                 // unencrypted `/Metadata`, and `/Filter /Crypt` with `/Name /Identity`).
@@ -1208,9 +1466,11 @@ impl<'a> PdfDocument<'a> {
         if *visited_count >= self.limits.max_page_tree_nodes {
             return Err(PdfError::LimitExceeded("max_page_tree_nodes"));
         }
-        // Skip cyclic ancestor references gracefully (real-world PDFs like `Pages-tree-refs`
-        // may repeat a page node or have a broken back-edge; never abort valid sibling pages!).
+        // Skip cyclic ancestor references gracefully in lenient mode; reject strictly in StrictIso.
         if active_stack.contains(&node_id) {
+            if self.limits.strictness.is_strict() {
+                return Err(PdfError::IndirectRefCycle("page tree"));
+            }
             return Ok(());
         }
         *visited_count += 1;
@@ -1218,13 +1478,19 @@ impl<'a> PdfDocument<'a> {
 
         let obj = match self.load_object(node_id, arena, cache, decompressor) {
             Ok(v) => v,
-            Err(_) => {
+            Err(e) => {
                 active_stack.pop();
+                if self.limits.strictness.is_strict() {
+                    return Err(e);
+                }
                 return Ok(());
             }
         };
         let Some(dict) = obj.as_dict() else {
             active_stack.pop();
+            if self.limits.strictness.is_strict() {
+                return Err(PdfError::ArlingtonViolation("page tree node is not a dict"));
+            }
             return Ok(());
         };
 
@@ -1277,7 +1543,21 @@ impl<'a> PdfDocument<'a> {
                     )?;
                 }
             }
-        } else if typ == Some(Atom::PAGE) || !has_kids {
+        } else if typ == Some(Atom::PAGE) || (!self.limits.strictness.is_strict() && !has_kids) {
+            if self.limits.strictness.is_strict() {
+                if media_box.is_none() {
+                    active_stack.pop();
+                    return Err(PdfError::ArlingtonViolation(
+                        "/Page missing required inheritable /MediaBox",
+                    ));
+                }
+                if rotate % 90 != 0 {
+                    active_stack.pop();
+                    return Err(PdfError::ArlingtonViolation(
+                        "/Page /Rotate must be a multiple of 90",
+                    ));
+                }
+            }
             // Empty/invalid `/MediaBox [0 0 0 0]` falls back to US Letter (`boundingBox_invalid`)!
             let mb = media_box
                 .map(RectF32::normalized)
@@ -1290,6 +1570,11 @@ impl<'a> PdfDocument<'a> {
                 rotate: rotate.rem_euclid(360),
                 resources_owner,
             });
+        } else if self.limits.strictness.is_strict() {
+            active_stack.pop();
+            return Err(PdfError::ArlingtonViolation(
+                "page tree node missing valid /Type (/Pages or /Page)",
+            ));
         }
 
         active_stack.pop();
@@ -1619,6 +1904,67 @@ pub fn extract_filters_and_parms<'bump>(
     Ok((filters, parms))
 }
 
+/// Strict ISO 32000-1/2 §7.3.8.1 EOL immediately after `stream`: ONLY `\r\n` or `\n`
+/// (bare `\r` not followed by `\n` is strictly forbidden!).
+#[inline]
+pub fn skip_stream_eol_strict(data: &[u8], pos: usize) -> Result<usize> {
+    if pos >= data.len() {
+        return Err(PdfError::StreamBounds(
+            "EOF immediately after stream keyword",
+        ));
+    }
+    match data[pos] {
+        b'\n' => Ok(pos + 1),
+        b'\r' => {
+            if data.get(pos + 1) == Some(&b'\n') {
+                Ok(pos + 2)
+            } else {
+                Err(PdfError::StreamBounds(
+                    "bare CR after stream keyword forbidden by ISO 32000-1/2 §7.3.8.1",
+                ))
+            }
+        }
+        _ => Err(PdfError::StreamBounds(
+            "expected CRLF or LF immediately after stream keyword",
+        )),
+    }
+}
+
+/// Strict ISO 32000-1/2 §7.3.8.1 stream end locator: enforces exact `/Length` bounds and
+/// verifies `endstream` follows immediately after an optional single EOL.
+pub fn locate_stream_end_strict(
+    data: &[u8],
+    start: usize,
+    declared_len: Option<usize>,
+) -> Result<usize> {
+    let len = declared_len.ok_or(PdfError::StreamBounds("stream missing /Length"))?;
+    let end = start
+        .checked_add(len)
+        .filter(|&e| e <= data.len())
+        .ok_or(PdfError::StreamBounds("stream /Length exceeds file bounds"))?;
+    let mut after = end;
+    if data.get(after) == Some(&b'\r') {
+        after += 1;
+        if data.get(after) == Some(&b'\n') {
+            after += 1;
+        }
+    } else if data.get(after) == Some(&b'\n') {
+        after += 1;
+    }
+    if !data[after..].starts_with(b"endstream") {
+        return Err(PdfError::StreamBounds(
+            "expected 'endstream' immediately after /Length bytes",
+        ));
+    }
+    let after_kw = after + b"endstream".len();
+    if after_kw < data.len() && !is_pdf_sep(data[after_kw]) {
+        return Err(PdfError::StreamBounds(
+            "trailing non-delimiter after 'endstream'",
+        ));
+    }
+    Ok(end)
+}
+
 /// Skip the single EOL (`\r\n` or `\n` or `\r`) mandated immediately after `stream`.
 #[inline]
 pub fn skip_stream_eol(data: &[u8], mut pos: usize) -> usize {
@@ -1700,8 +2046,13 @@ fn parse_xref_from_eof(
     let mut arena = ParseArena::new(&bump);
 
     let mut hops = 0usize;
+    let strict = limits.strictness.is_strict();
     while let Some(offset) = pending.pop() {
         if visited_offsets.contains(&offset) {
+            if strict {
+                return Err(PdfError::XrefCycle);
+            }
+            xref.repair_flags.set(RepairFlags::CYCLIC_XREF_SKIPPED);
             continue;
         }
         hops += 1;
@@ -1729,6 +2080,9 @@ fn parse_xref_from_eof(
             let td = tv
                 .as_dict()
                 .ok_or(PdfError::InvalidXRef("trailer is not a dictionary"))?;
+            if arena.dict_get(td, Atom::XREF_STM).is_some() {
+                xref.has_hybrid_xref_stm = true;
+            }
             apply_trailer_fields(data, &arena, td, xref, &mut pending);
         } else {
             // PDF 1.5+ Cross-Reference Stream (`<id> <gen> obj << /Type /XRef ... >> stream ...`)
@@ -1746,12 +2100,20 @@ fn parse_xref_from_eof(
             if sw != b"stream" {
                 return Err(PdfError::InvalidXRef("XRef stream missing stream keyword"));
             }
-            let data_start = skip_stream_eol(data, c.pos);
+            let data_start = if strict {
+                skip_stream_eol_strict(data, c.pos)?
+            } else {
+                skip_stream_eol(data, c.pos)
+            };
             let declared_len = arena
                 .dict_get(dict, Atom::LENGTH)
                 .and_then(RawVal::as_i64)
                 .and_then(|v| usize::try_from(v).ok());
-            let data_end = locate_stream_end(data, data_start, declared_len);
+            let data_end = if strict {
+                locate_stream_end_strict(data, data_start, declared_len)?
+            } else {
+                locate_stream_end(data, data_start, declared_len)
+            };
             let raw = &data[data_start..data_end];
             parse_xref_stream(&arena, dict, raw, xref, limits, decompressor)?;
             apply_trailer_fields(data, &arena, dict, xref, &mut pending);
@@ -1898,31 +2260,70 @@ fn parse_classic_xref_section(
         if (first_id as usize).saturating_add(count as usize) > limits.max_xref_entries {
             return Err(PdfError::LimitExceeded("max_xref_entries"));
         }
+        let strict = limits.strictness.is_strict();
         let mut base_id = first_id;
         for i in 0..count {
             let off_w = c.read_word();
             let gen_w = c.read_word();
             let flag_w = c.read_word();
             // Repair off-by-one broken PDF writers emitting `xref 1 N` starting with
-            // `0000000000 65535 f` where object 0 was misnumbered as 1.
-            if i == 0
+            // `0000000000 65535 f` where object 0 was misnumbered as 1 (lenient only).
+            if !strict
+                && i == 0
                 && base_id == 1
                 && flag_w == b"f"
                 && parse_i64_fast(off_w) == Some(0)
                 && parse_i64_fast(gen_w) == Some(65535)
             {
+                xref.repair_flags.set(RepairFlags::XREF_OFF_BY_ONE_BASE);
                 base_id = 0;
                 continue;
             }
-            if flag_w == b"n"
-                && let (Some(off), Some(g)) = (
-                    parse_i64_fast(off_w).and_then(|v| u64::try_from(v).ok()),
-                    parse_i64_fast(gen_w).and_then(|v| u16::try_from(v).ok()),
-                )
-            {
-                let id = base_id.saturating_add(i);
-                if off > 0 {
-                    xref.set_if_empty(id, XRefEntry::uncompressed(off, g), limits)?;
+            let id = base_id.saturating_add(i);
+            match flag_w {
+                b"n" => {
+                    let Some(off) = parse_i64_fast(off_w).and_then(|v| u64::try_from(v).ok())
+                    else {
+                        if strict {
+                            return Err(PdfError::InvalidXRef("invalid classic xref offset"));
+                        }
+                        continue;
+                    };
+                    let Some(g) = parse_i64_fast(gen_w).and_then(|v| u16::try_from(v).ok()) else {
+                        if strict {
+                            return Err(PdfError::InvalidXRef("invalid classic xref generation"));
+                        }
+                        continue;
+                    };
+                    if off > 0 {
+                        xref.set_if_empty(id, XRefEntry::uncompressed(off, g), limits)?;
+                    } else if strict {
+                        return Err(PdfError::InvalidXRef("zero offset on in-use xref entry"));
+                    }
+                }
+                b"f" => {
+                    let off = match parse_i64_fast(off_w).and_then(|v| u64::try_from(v).ok()) {
+                        Some(v) => v,
+                        None if strict => {
+                            return Err(PdfError::InvalidXRef("invalid classic xref free offset"));
+                        }
+                        None => 0,
+                    };
+                    let g = match parse_i64_fast(gen_w).and_then(|v| u16::try_from(v).ok()) {
+                        Some(v) => v,
+                        None if strict => {
+                            return Err(PdfError::InvalidXRef(
+                                "invalid classic xref free generation",
+                            ));
+                        }
+                        None => 65535,
+                    };
+                    xref.set_if_empty(id, XRefEntry::explicit_free(off, g), limits)?;
+                }
+                _ => {
+                    if strict {
+                        return Err(PdfError::InvalidXRef("expected 'n' or 'f' in classic xref"));
+                    }
                 }
             }
         }
@@ -2083,17 +2484,28 @@ fn parse_xref_stream(
 
             let id = first_id.saturating_add(i);
             match f0 {
+                0 => {
+                    xref.set_if_empty(id, XRefEntry::explicit_free(f1, f2 as u16), limits)?;
+                }
                 1 => {
                     if f1 > 0 {
                         xref.set_if_empty(id, XRefEntry::uncompressed(f1, f2 as u16), limits)?;
+                    } else if limits.strictness.is_strict() {
+                        return Err(PdfError::InvalidXRef("zero offset on XRef stream type 1"));
                     }
                 }
                 2 => {
                     if let Ok(stm_id) = u32::try_from(f1) {
                         xref.set_if_empty(id, XRefEntry::in_obj_stm(stm_id, f2 as u16), limits)?;
+                    } else if limits.strictness.is_strict() {
+                        return Err(PdfError::InvalidXRef("invalid ObjStm ID in XRef stream"));
                     }
                 }
-                _ => {}
+                _ => {
+                    if limits.strictness.is_strict() {
+                        return Err(PdfError::InvalidXRef("invalid entry type in XRef stream"));
+                    }
+                }
             }
         }
     }
@@ -2178,6 +2590,7 @@ fn build_linear_fallback_xref(
             data,
             xref: xref.clone(),
             limits: *limits,
+            header_version: PdfVersion::V1_7,
             security: None,
         };
         let mut cache = ObjStmCache::new();

@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use flate2::read::ZlibDecoder;
-use pedefeitor_core::{Atom, ObjId, PdfError, RenderLimits, Result};
+use pedefeitor_core::{Atom, ObjId, PdfError, RenderLimits, RepairFlags, Result};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -48,6 +48,18 @@ impl XRefEntry {
         )
     }
 
+    /// Explicitly deleted/free entry (`f` or XRef stream type `0`) recorded in a newer revision.
+    /// Uses `XRefKind::Reserved` (`0b11`) so `is_unset()` stays `false` (blocking older `/Prev`
+    /// revisions from resurrecting deleted objects) while `is_free()` returns `true`!
+    #[inline]
+    pub const fn explicit_free(next_free_obj: u64, generation: u16) -> Self {
+        Self(
+            ((XRefKind::Reserved as u64) << Self::KIND_SHIFT)
+                | ((next_free_obj & Self::PAYLOAD_MASK) << Self::PAYLOAD_SHIFT)
+                | (generation as u64),
+        )
+    }
+
     #[inline]
     pub const fn kind(self) -> XRefKind {
         match (self.0 >> Self::KIND_SHIFT) & 0b11 {
@@ -58,9 +70,17 @@ impl XRefEntry {
         }
     }
 
+    /// True ONLY when no revision has populated this slot yet (`Kind == 00`).
+    #[inline]
+    pub const fn is_unset(self) -> bool {
+        (self.0 >> Self::KIND_SHIFT) == 0
+    }
+
+    /// True when this slot is unset (`Kind == 00`) OR explicitly marked free (`Kind == 11`).
     #[inline]
     pub const fn is_free(self) -> bool {
-        (self.0 >> Self::KIND_SHIFT) == 0
+        let k = (self.0 >> Self::KIND_SHIFT) & 0b11;
+        k == 0 || k == 3
     }
 
     /// Byte offset in file (Kind 01) or `/ObjStm` object ID (Kind 10).
@@ -133,7 +153,7 @@ impl LazyXRefStream {
             2 => u32::try_from(f1)
                 .ok()
                 .map(|stm_id| XRefEntry::in_obj_stm(stm_id, f2 as u16)),
-            _ => Some(XRefEntry::FREE),
+            _ => Some(XRefEntry::explicit_free(f1, f2 as u16)),
         }
     }
 }
@@ -160,6 +180,10 @@ pub struct XRefTable {
     /// First element of trailer `/ID [ <id0> <id1> ]` (needed for Standard PDF encryption).
     pub file_id_0: Option<Vec<u8>>,
     pub used_linear_fallback: bool,
+    /// Bitmask of lenient repair heuristics triggered during opening/parsing.
+    pub repair_flags: RepairFlags,
+    /// Whether any classic `xref` trailer contained a hybrid `/XRefStm` pointer (deprecated in PDF 2.0).
+    pub has_hybrid_xref_stm: bool,
 }
 
 impl XRefTable {
@@ -172,15 +196,17 @@ impl XRefTable {
             info_id: None,
             file_id_0: None,
             used_linear_fallback: false,
+            repair_flags: RepairFlags::NONE,
+            has_hybrid_xref_stm: false,
         }
     }
 
     #[inline]
     pub fn get(&self, id: ObjId) -> Option<XRefEntry> {
         if let Some(&e) = self.entries.get(id.0 as usize)
-            && !e.is_free()
+            && !e.is_unset()
         {
-            return Some(e);
+            return if e.is_free() { None } else { Some(e) };
         }
         for ls in &self.lazy_streams {
             if let Some(e) = ls.lookup(id) {
@@ -188,6 +214,27 @@ impl XRefTable {
             }
         }
         None
+    }
+
+    /// Return all active (`Uncompressed` / `InObjStm`) entries sorted ascending by `ObjId`
+    /// (for canonical `oracle-ir/v1` `active_xref` export).
+    pub fn active_entries_sorted(&self) -> Vec<(u32, XRefEntry)> {
+        let mut out = Vec::new();
+        if self.lazy_streams.is_empty() {
+            for (id, &e) in self.entries.iter().enumerate() {
+                if !e.is_free() {
+                    out.push((id as u32, e));
+                }
+            }
+            return out;
+        }
+        let max_id = self.total_entries_len();
+        for id in 0..max_id {
+            if let Some(e) = self.get(ObjId(id as u32)) {
+                out.push((id as u32, e));
+            }
+        }
+        out
     }
 
     /// Approximate total indexed object IDs across eager and lazy XRef tables.
@@ -201,7 +248,8 @@ impl XRefTable {
         max_id
     }
 
-    /// Insert entry only if the slot is currently empty (preserving newer incremental updates).
+    /// Insert entry only if no newer revision has populated this slot (preserving both newer
+    /// in-use definitions and newer explicit free deletions).
     #[inline]
     pub fn set_if_empty(&mut self, id: u32, entry: XRefEntry, limits: &RenderLimits) -> Result<()> {
         let idx = id as usize;
@@ -211,7 +259,7 @@ impl XRefTable {
         if idx >= self.entries.len() {
             self.entries.resize(idx + 1, XRefEntry::FREE);
         }
-        if self.entries[idx].is_free() {
+        if self.entries[idx].is_unset() {
             self.entries[idx] = entry;
         }
         Ok(())
@@ -308,6 +356,46 @@ impl StreamDecompressor for BasicFlateDecompressor {
         }
         Ok(cur)
     }
+}
+
+/// Strict RFC 1950 zlib decompressor (zero whitespace stripping, zero truncated-trailer or
+/// raw-DEFLATE recovery) used by `--strict-iso` / `oracle-ir/v1`.
+pub fn decompress_flate_bounded_strict(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
+    if input.len() < 6 {
+        return Err(PdfError::Codec {
+            filter: "FlateDecode",
+            msg: "truncated RFC 1950 zlib stream".to_string(),
+        });
+    }
+    let cmf = input[0] as u16;
+    let flg = input[1] as u16;
+    if (cmf & 0x0F) != 8 || (cmf >> 4) > 7 || ((cmf * 256 + flg) % 31) != 0 || (flg & 0x20) != 0 {
+        return Err(PdfError::Codec {
+            filter: "FlateDecode",
+            msg: "invalid RFC 1950 zlib header".to_string(),
+        });
+    }
+    let mut decoder = ZlibDecoder::new(input);
+    let mut out = Vec::with_capacity(input.len().saturating_mul(2).min(max_bytes.min(1 << 20)));
+    let mut buf = [0u8; 8192];
+    loop {
+        match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(PdfError::LimitExceeded("max_stream_bytes"));
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Err(e) => {
+                return Err(PdfError::Codec {
+                    filter: "FlateDecode",
+                    msg: e.to_string(),
+                });
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn decompress_flate_bounded(input: &[u8], max_bytes: usize) -> Result<Vec<u8>> {

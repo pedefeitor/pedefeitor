@@ -350,6 +350,11 @@ impl<'bump> ParseArena<'bump> {
         self.interner.intern(name)
     }
 
+    #[inline]
+    pub fn atom_name(&self, atom: Atom) -> Option<&[u8]> {
+        self.interner.resolve(atom)
+    }
+
     /// Register a decompressed byte buffer inside the bump arena and return its `buf_id` (`1..0x8000`).
     pub fn alloc_buffer(&mut self, bytes: &[u8]) -> Result<u16> {
         let idx = self.extra_buffers.len() + 1;
@@ -608,6 +613,46 @@ pub fn decode_pdf_name<'a>(raw: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] 
     scratch.as_slice()
 }
 
+/// Strict ISO 32000-1/2 §7.3.5 PDF name unescaper: every `#` MUST be followed by two hex
+/// digits and `#00` (NUL) is forbidden.
+pub fn decode_pdf_name_strict<'a>(raw: &'a [u8], scratch: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+    if !raw.contains(&b'#') {
+        return Ok(raw);
+    }
+    scratch.clear();
+    scratch.reserve(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'#' {
+            if i + 2 >= raw.len() {
+                return Err(PdfError::Syntax {
+                    offset: i,
+                    msg: "truncated #XX hex escape in PDF name",
+                });
+            }
+            let (Some(hi), Some(lo)) = (hex_nibble(raw[i + 1]), hex_nibble(raw[i + 2])) else {
+                return Err(PdfError::Syntax {
+                    offset: i,
+                    msg: "invalid #XX hex escape in PDF name",
+                });
+            };
+            let byte = (hi << 4) | lo;
+            if byte == 0 {
+                return Err(PdfError::Syntax {
+                    offset: i,
+                    msg: "NUL byte (#00) forbidden in PDF name",
+                });
+            }
+            scratch.push(byte);
+            i += 3;
+            continue;
+        }
+        scratch.push(raw[i]);
+        i += 1;
+    }
+    Ok(scratch.as_slice())
+}
+
 /// Decode the interior bytes of a PDF literal string `(...)` (excluding outer parens).
 pub fn decode_lit_string(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(raw.len());
@@ -692,4 +737,125 @@ pub const fn hex_nibble(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// ISO 32000-2 Annex D.2 `PDFDocEncoding` mapping for bytes `0x80..=0x9F` (and `0x18..=0x1F`).
+/// Bytes `0x00..=0x17`, `0x20..=0x7E`, `0xA1..=0xFF` map directly to their Unicode scalar value
+/// (except `0x7F` undefined and `0xAD` U+00AD soft hyphen).
+pub fn pdf_doc_encoding_char(b: u8) -> Option<char> {
+    let cp: u32 = match b {
+        0x18 => 0x02D8, // breve
+        0x19 => 0x02C7, // caron
+        0x1A => 0x02C6, // circumflex
+        0x1B => 0x02D9, // dotaccent
+        0x1C => 0x02DD, // hungarumlaut
+        0x1D => 0x02DB, // ogonek
+        0x1E => 0x02DA, // ring
+        0x1F => 0x02DC, // tilde
+        0x7F => return None,
+        0x80 => 0x2022, // bullet
+        0x81 => 0x2020, // dagger
+        0x82 => 0x2021, // daggerdbl
+        0x83 => 0x2026, // ellipsis
+        0x84 => 0x2014, // emdash
+        0x85 => 0x2013, // endash
+        0x86 => 0x0192, // florin
+        0x87 => 0x2044, // fraction
+        0x88 => 0x2039, // guilsinglleft
+        0x89 => 0x203A, // guilsinglright
+        0x8A => 0x2212, // minus
+        0x8B => 0x2030, // perthousand
+        0x8C => 0x201E, // quotedblbase
+        0x8D => 0x201C, // quotedblleft
+        0x8E => 0x201D, // quotedblright
+        0x8F => 0x2018, // quoteleft
+        0x90 => 0x2019, // quoteright
+        0x91 => 0x201A, // quotesinglbase
+        0x92 => 0x2122, // trademark
+        0x93 => 0xFB01, // fi
+        0x94 => 0xFB02, // fl
+        0x95 => 0x0141, // Lslash
+        0x96 => 0x0152, // OE
+        0x97 => 0x0160, // Scaron
+        0x98 => 0x0178, // Ydieresis
+        0x99 => 0x017D, // Zcaron
+        0x9A => 0x0131, // dotlessi
+        0x9B => 0x0142, // lslash
+        0x9C => 0x0153, // oe
+        0x9D => 0x0161, // scaron
+        0x9E => 0x017E, // zcaron
+        0x9F => return None,
+        0xA0 => 0x20AC, // Euro
+        _ => b as u32,
+    };
+    char::from_u32(cp)
+}
+
+/// ISO 32000-2 §7.9.2.2 3-way PDF text string decoder:
+/// - `0xFE 0xFF` prefix -> UTF-16BE (all versions `1.0..=2.0`)
+/// - `0xEF 0xBB 0xBF` prefix when `ver >= PdfVersion::V2_0` -> UTF-8
+/// - Otherwise -> `PDFDocEncoding` (including `0xEF 0xBB 0xBF` in PDF `<= 1.7`!).
+pub fn decode_pdf_text_string(
+    ver: pedefeitor_core::PdfVersion,
+    raw: &[u8],
+    strict: bool,
+) -> Result<String> {
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        let payload = &raw[2..];
+        if strict && (payload.len() & 1) != 0 {
+            return Err(PdfError::Syntax {
+                offset: 0,
+                msg: "odd-length UTF-16BE text string",
+            });
+        }
+        let mut units = Vec::with_capacity(payload.len() / 2);
+        for &chunk in payload.as_chunks::<2>().0 {
+            units.push(u16::from_be_bytes(chunk));
+        }
+        let mut out = String::with_capacity(units.len());
+        for res in char::decode_utf16(units) {
+            match res {
+                Ok(c) => out.push(c),
+                Err(_) if strict => {
+                    return Err(PdfError::Syntax {
+                        offset: 0,
+                        msg: "invalid UTF-16BE surrogate pair in text string",
+                    });
+                }
+                Err(_) => out.push('\u{FFFD}'),
+            }
+        }
+        return Ok(out);
+    }
+
+    if ver >= pedefeitor_core::PdfVersion::V2_0
+        && raw.len() >= 3
+        && raw[0] == 0xEF
+        && raw[1] == 0xBB
+        && raw[2] == 0xBF
+    {
+        return match core::str::from_utf8(&raw[3..]) {
+            Ok(s) => Ok(s.to_string()),
+            Err(_) if strict => Err(PdfError::Syntax {
+                offset: 0,
+                msg: "invalid UTF-8 sequence in PDF 2.0 text string",
+            }),
+            Err(_) => Ok(String::from_utf8_lossy(&raw[3..]).into_owned()),
+        };
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw {
+        match pdf_doc_encoding_char(b) {
+            Some(c) => out.push(c),
+            None if strict => {
+                return Err(PdfError::Syntax {
+                    offset: 0,
+                    msg: "undefined byte in PDFDocEncoding text string",
+                });
+            }
+            None => out.push('\u{FFFD}'),
+        }
+    }
+    Ok(out)
 }

@@ -1,5 +1,6 @@
 [workspace]
 resolver = "3"
+exclude = ["formal/fuzz"]
 members = [
   "crates/pedefeitor-core",
   "crates/pedefeitor-parse",

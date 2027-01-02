@@ -374,6 +374,23 @@ define_static_atoms! {
     STANDARD => b"Standard",
     METADATA => b"Metadata",
     NAME => b"Name",
+
+    // Name / Number Trees & PDF 2.0 (ISO 32000-2) Keys
+    NAMES => b"Names",
+    NUMS => b"Nums",
+    LIMITS => b"Limits",
+    PAGE_LABELS => b"PageLabels",
+    DESTS => b"Dests",
+    USE_BLACK_PT_COMP => b"UseBlackPtComp",
+    HT_ORIGIN => b"HTOrigin",
+    OUTPUT_INTENTS => b"OutputIntents",
+    AF => b"AF",
+    DPART_ROOT => b"DPartRoot",
+    NAMESPACES => b"Namespaces",
+    EXTENSIONS => b"Extensions",
+    DEFAULT => b"Default",
+    CHAR_SET => b"CharSet",
+    LANG => b"Lang",
 }
 
 impl Atom {

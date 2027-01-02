@@ -5,3 +5,8 @@
 /tmp_oracle
 /tests/corpus
 /tests/corpus_extended
+/formal/lean/.lake
+/formal/fuzz/target
+/formal/arlington/tsv
+__pycache__/
+*.pyc
