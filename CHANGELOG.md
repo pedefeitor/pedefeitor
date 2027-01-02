@@ -2,6 +2,13 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.2](https://github.com/pedefeitor/pedefeitor/compare/v0.1.1...v0.1.2) (2027-01-02)
+
+
+### Bug Fixes
+
+* **release:** update WASM V8 smoke test for session ABI v5 and render_page_viewport ([be15d92](https://github.com/pedefeitor/pedefeitor/commit/be15d924fb1b870aa4172447ba3a1dac2d5cc50ad1a6219579b06dd143881496))
+
 ## [0.1.1](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0...v0.1.1) (2027-01-02)
 
 
