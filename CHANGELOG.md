@@ -2,6 +2,13 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.1](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0...v0.1.1) (2027-01-02)
+
+
+### Features
+
+* **wasm:** add viewport-cropped analytical rendering API with cached transduction ([2d3dbb3](https://github.com/pedefeitor/pedefeitor/commit/2d3dbb3b64715a5fca5e65e55435509d0b875e1a918e388d4df700539cae904c))
+
 ## [0.1.0](https://github.com/pedefeitor/pedefeitor/compare/v0.1.0-rc.8...v0.1.0) (2027-01-02)
 
 
