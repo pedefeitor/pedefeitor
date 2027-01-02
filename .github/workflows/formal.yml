@@ -75,6 +75,7 @@ jobs:
           export PATH="$HOME/.elan/bin:$PATH"
           TOOLCHAIN=$(tr -d '[:space:]' < formal/lean/lean-toolchain)
           elan toolchain install "$TOOLCHAIN"
+          elan default "$TOOLCHAIN"
           lean --version
 
       - name: Run anti-cheat self-test (verify banned token scanner)
