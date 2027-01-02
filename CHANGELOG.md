@@ -2,6 +2,13 @@
 
 All notable changes to `pedefeitor` will be documented in this file.
 
+## [0.1.3](https://github.com/pedefeitor/pedefeitor/compare/v0.1.2...v0.1.3) (2027-01-02)
+
+
+### Features
+
+* **formal:** add Lean 4 ISO 32000-1/2 reference oracle, 26 proofs, Arlington 1.0-2.0 schema, and DRT CI ([8640073](https://github.com/pedefeitor/pedefeitor/commit/8640073a862ef796799c8639020aa5a7d0b445fcb3ff5ca68fb8a616a23be4f1))
+
 ## [0.1.2](https://github.com/pedefeitor/pedefeitor/compare/v0.1.1...v0.1.2) (2027-01-02)
 
 
