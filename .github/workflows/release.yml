@@ -446,7 +446,7 @@ jobs:
             const pkg = await import(path.join(stageDir, "webgpu/pedefeitor_wasm.js"));
             await pkg.default({ module_or_path: fs.readFileSync(path.join(stageDir, "webgpu/pedefeitor_wasm_bg.wasm")) });
             const eng = new pkg.PedefeitorEngine();
-            if (eng.session_abi_version() !== 4) throw new Error("session ABI mismatch");
+            if (eng.session_abi_version() !== 5) throw new Error("session ABI mismatch");
             const stream = "1 0 0 rg 10 10 40 40 re f\n";
             const pdfStr = `%PDF-1.7\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 72 72] /Contents 4 0 R >>\nendobj\n4 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}endstream\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n`;
             const doc = eng.open_document(new TextEncoder().encode(pdfStr));
@@ -458,6 +458,14 @@ jobs:
               throw new Error(`unexpected center pixel: ${rgba ? Array.from(rgba.slice(c, c + 4)) : "null"}`);
             }
             out.free();
+            const crop = eng.render_page_viewport(doc, 0, 720.0, 90.0, 210.0, 40, 40, 2);
+            const cropRgba = crop.take_rgba_bytes();
+            const inside = (20 * 40 + 20) * 4;
+            const outside = (5 * 40 + 5) * 4;
+            if (!cropRgba || cropRgba[inside] !== 255 || cropRgba[inside + 1] !== 0 || cropRgba[outside] !== 255 || cropRgba[outside + 1] !== 255) {
+              throw new Error("unexpected viewport crop pixels at 10x zoom");
+            }
+            crop.free();
             doc.free();
             eng.free();
             console.log("WASM raw + webgpu V8 smoke test passed!");
