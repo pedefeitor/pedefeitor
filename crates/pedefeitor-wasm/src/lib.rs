@@ -64,14 +64,25 @@ pub extern "C" fn take_missing_std14_mask() -> u32 {
     take_missing_standard14_mask()
 }
 
-/// Determine whether a [`TransducedPage`] exceeds the single-surface WebGPU texture dimension
-/// limit (all PDF features — `DirectPath`, `TilingPattern`, `/SMask`, `CLIP_F32`, non-isolated &
-/// knockout groups — execute natively on WebGPU with 1:1 CPU parity!).
+/// Determine whether a [`TransducedPage`]'s output viewport exceeds the single-surface WebGPU
+/// texture dimension limit (all PDF features — `DirectPath`, `TilingPattern`, `/SMask`,
+/// `CLIP_F32`, non-isolated & knockout groups — execute natively on WebGPU with 1:1 CPU parity!).
 pub fn page_requires_cpu_fallback(page: &TransducedPage, max_tex_dim: u32) -> Option<&'static str> {
-    if page.page_width_px() > max_tex_dim || page.page_height_px() > max_tex_dim {
+    let vp_w = (page.viewport.viewport_size_px[0].round() as u32).max(1);
+    let vp_h = (page.viewport.viewport_size_px[1].round() as u32).max(1);
+    if vp_w > max_tex_dim || vp_h > max_tex_dim {
         return Some("exceeds-gpu-texture-limit");
     }
     None
+}
+
+/// Choose a compact, exact-`Q12.4` base transduction DPI for viewport-cropped analytical
+/// rendering so cached `TransducedPage` scenes evaluate at arbitrary zoom (e.g. `1000%` / `1920
+/// DPI`) with exact `1/16` base-px bbox precision and minimal memory.
+pub fn choose_viewport_base_dpi(w_pt: f32, h_pt: f32, target_dpi: f32) -> f32 {
+    let max_side_pt = w_pt.max(h_pt).max(1.0);
+    let max_dim_dpi = (2048.0 * 72.0) / max_side_pt;
+    target_dpi.min(144.0).min(max_dim_dpi).max(1.0)
 }
 
 /// Error codes returned as negative `i32` values by the C/WASM ABI.
@@ -474,6 +485,15 @@ pub mod webgpu_canvas {
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
+    struct CachedTransducedPage {
+        page_idx: u32,
+        base_dpi_bits: u32,
+        std14_mask: u32,
+        page: TransducedPage,
+        base_viewport: pedefeitor_core::ViewportUniforms,
+    }
+
     /// Persistent parsed PDF document handle retaining the XRef table, page tree, and shared
     /// [`pedefeitor_transduce::DocumentMediaCache`] across page flips and zoom changes.
     #[cfg(target_arch = "wasm32")]
@@ -487,6 +507,7 @@ pub mod webgpu_canvas {
         pages: Vec<pedefeitor_parse::PageEntry>,
         page_sizes_pt: Vec<f32>,
         media_cache: pedefeitor_transduce::DocumentMediaCache,
+        cached_page: Option<CachedTransducedPage>,
         is_encrypted: bool,
         used_linear_xref_recovery: bool,
     }
@@ -535,6 +556,7 @@ pub mod webgpu_canvas {
                 pages,
                 page_sizes_pt,
                 media_cache: pedefeitor_transduce::DocumentMediaCache::new(),
+                cached_page: None,
                 is_encrypted,
                 used_linear_xref_recovery: used_recovery,
             })
@@ -649,10 +671,10 @@ pub mod webgpu_canvas {
             }
         }
 
-        /// Browser session ABI version (v4: persistent engine/document + `OffscreenCanvas` WebGPU
-        /// + automatic per-page CPU fallback + lazy Standard 14 font registration).
+        /// Browser session ABI version (v5: persistent engine/document + `OffscreenCanvas` WebGPU
+        /// + viewport-cropped analytical high-zoom rendering + lazy Standard 14 font registration).
         pub fn session_abi_version(&self) -> u32 {
-            4
+            5
         }
 
         /// Lazily initialize WebGPU once against a Worker-owned `OffscreenCanvas`.
@@ -856,6 +878,145 @@ pub mod webgpu_canvas {
             let snap = atlas.snapshot();
             let width_px = page.page_width_px().max(1);
             let height_px = page.page_height_px().max(1);
+            self.render_transduced_outcome(
+                &page,
+                &snap,
+                width_px,
+                height_px,
+                missing_std14_mask,
+                backend_mode,
+            )
+        }
+
+        /// Render a cropped viewport region of `page_idx` at arbitrary effective `dpi` (e.g.
+        /// `1000%` / `1920 DPI` on Retina displays) without allocating a full-page framebuffer.
+        ///
+        /// `(crop_x_px, crop_y_px)` is the top-left offset in target `dpi` pixel space, and
+        /// `(viewport_w_px, viewport_h_px)` is the exact output bitmap / WebGPU surface size.
+        /// Reuses a cached base-resolution `TransducedPage` across pan/zoom updates for O(1)
+        /// zero-retransduction interactive navigation.
+        #[allow(clippy::too_many_arguments)]
+        pub fn render_page_viewport(
+            &mut self,
+            doc: &mut PedefeitorDocument,
+            page_idx: u32,
+            dpi: f32,
+            crop_x_px: f32,
+            crop_y_px: f32,
+            viewport_w_px: u32,
+            viewport_h_px: u32,
+            backend_mode: u8,
+        ) -> Result<RenderOutcome, JsValue> {
+            if !dpi.is_finite() || dpi <= 0.0 {
+                return Err(JsValue::from_str("invalid dpi"));
+            }
+            if !crop_x_px.is_finite() || !crop_y_px.is_finite() {
+                return Err(JsValue::from_str("invalid viewport crop offset"));
+            }
+            let vp_w = viewport_w_px.max(1);
+            let vp_h = viewport_h_px.max(1);
+            doc.limits
+                .check_page_pixels(vp_w, vp_h)
+                .map_err(|e| JsValue::from_str(&format!("PDF viewport limit error: {e}")))?;
+
+            let idx = page_idx as usize;
+            if idx >= doc.pages.len() {
+                return Err(JsValue::from_str(&format!(
+                    "PDF render error: {}",
+                    PdfError::PageOutOfRange {
+                        page: idx,
+                        count: doc.pages.len(),
+                    }
+                )));
+            }
+            let w_pt = doc.page_sizes_pt.get(idx * 3).copied().unwrap_or(612.0);
+            let h_pt = doc.page_sizes_pt.get(idx * 3 + 1).copied().unwrap_or(792.0);
+            let base_dpi = choose_viewport_base_dpi(w_pt, h_pt, dpi);
+            let base_dpi_bits = base_dpi.to_bits();
+            let std14_mask = pedefeitor_glyph::registered_standard14_mask();
+            let scale = dpi / base_dpi;
+
+            let atlas = BandCurveAtlas::global();
+            let cache_hit = doc.cached_page.as_ref().is_some_and(|c| {
+                c.page_idx == page_idx
+                    && c.base_dpi_bits == base_dpi_bits
+                    && c.std14_mask == std14_mask
+            });
+
+            if cache_hit {
+                let cached = doc.cached_page.as_mut().expect("checked cache_hit");
+                cached.page.viewport = cached.base_viewport;
+                cached.page.viewport.set_viewport_size(vp_w, vp_h);
+                cached
+                    .page
+                    .viewport
+                    .set_zoom_pan(scale, scale, -crop_x_px, -crop_y_px);
+                let snap = atlas.snapshot();
+                return self.render_transduced_outcome(
+                    &cached.page,
+                    &snap,
+                    vp_w,
+                    vp_h,
+                    0,
+                    backend_mode,
+                );
+            }
+
+            let _ = take_missing_standard14_mask();
+            let limits = doc.limits;
+            let mut page = doc
+                .with_pdf_doc(|pdf_doc, pages, media_cache| {
+                    let entry = &pages[idx];
+                    let (w_est, h_est) = page_pixel_dimensions(pdf_doc, entry, base_dpi);
+                    limits.check_page_pixels(w_est, h_est)?;
+                    pedefeitor_transduce::transduce_page_entry_with_cache(
+                        pdf_doc,
+                        entry,
+                        base_dpi,
+                        atlas,
+                        Some(media_cache),
+                    )
+                })
+                .map_err(|e| JsValue::from_str(&format!("PDF render error: {e}")))?;
+
+            let missing_std14_mask = take_missing_standard14_mask();
+            let base_viewport = page.viewport;
+            page.viewport.set_viewport_size(vp_w, vp_h);
+            page.viewport
+                .set_zoom_pan(scale, scale, -crop_x_px, -crop_y_px);
+            let snap = atlas.snapshot();
+            let outcome = self.render_transduced_outcome(
+                &page,
+                &snap,
+                vp_w,
+                vp_h,
+                missing_std14_mask,
+                backend_mode,
+            );
+            if missing_std14_mask == 0 {
+                doc.cached_page = Some(CachedTransducedPage {
+                    page_idx,
+                    base_dpi_bits,
+                    std14_mask,
+                    page,
+                    base_viewport,
+                });
+            }
+            outcome
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    impl PedefeitorEngine {
+        fn render_transduced_outcome(
+            &mut self,
+            page: &TransducedPage,
+            snap: &pedefeitor_glyph::SlugAtlasSnapshot,
+            width_px: u32,
+            height_px: u32,
+            missing_std14_mask: u32,
+            backend_mode: u8,
+        ) -> Result<RenderOutcome, JsValue> {
             let total_instances = page.instances.len() as u32;
             let slug_atlas_hits = page.slug_atlas_hits.min(u32::MAX as u64) as u32;
             let slug_atlas_misses = page.slug_atlas_misses.min(u32::MAX as u64) as u32;
@@ -873,7 +1034,7 @@ pub mod webgpu_canvas {
                 fallback_reason = Some("forced-cpu".to_string());
             } else if let Some(ref mut st) = self.wgpu {
                 if let Some(reason) =
-                    page_requires_cpu_fallback(&page, st.renderer.max_texture_dimension_2d())
+                    page_requires_cpu_fallback(page, st.renderer.max_texture_dimension_2d())
                 {
                     fallback_reason = Some(reason.to_string());
                 } else {
@@ -895,8 +1056,8 @@ pub mod webgpu_canvas {
 
                     if let Some(frame) = frame_opt {
                         match st.renderer.render_page_to_surface_texture(
-                            &page,
-                            &snap,
+                            page,
+                            snap,
                             &frame.texture,
                             st.surface_format,
                         ) {
@@ -947,7 +1108,7 @@ pub mod webgpu_canvas {
                 self.rgba_scratch.resize(byte_len, 0);
             }
             let out_slice = &mut self.rgba_scratch[..byte_len];
-            pedefeitor_transduce::render_transduced_page_cpu(&page, &snap, out_slice);
+            pedefeitor_transduce::render_transduced_page_cpu(page, snap, out_slice);
 
             let clamped = js_sys::Uint8ClampedArray::new_with_length(byte_len as u32);
             clamped.copy_from(out_slice);
@@ -1088,6 +1249,16 @@ mod tests {
             });
         assert_eq!(page_requires_cpu_fallback(&page, 8192), None);
 
+        // Viewport-cropped renders check output viewport size rather than base page size.
+        page.viewport.set_viewport_size(128, 128);
+        assert_eq!(page_requires_cpu_fallback(&page, 256), None);
+
+        // Base DPI selection keeps transduced scenes <= 2048 px on longest side.
+        assert_eq!(choose_viewport_base_dpi(612.0, 792.0, 1920.0), 144.0);
+        assert_eq!(choose_viewport_base_dpi(612.0, 792.0, 96.0), 96.0);
+        let cad_dpi = choose_viewport_base_dpi(3600.0, 2400.0, 720.0);
+        assert!((3600.0 * cad_dpi / 72.0) <= 2048.1);
+
         // C-ABI Standard 14 font registration argument validation
         assert_eq!(
             unsafe { register_std14_font(99, [1u8].as_ptr(), 1, 0) },
@@ -1098,5 +1269,37 @@ mod tests {
             err_code::INVALID_ARG
         );
         let _ = take_missing_std14_mask();
+    }
+
+    #[test]
+    fn analytical_viewport_crop_at_10x_matches_exact_coordinates() {
+        let pdf = minimal_red_rect_pdf();
+        let dec = CodecStreamDecompressor;
+        let doc = PdfDocument::open_with_decompressor(&pdf, RenderLimits::default(), &dec).unwrap();
+        let atlas = BandCurveAtlas::new();
+
+        // Transduce once at base DPI (144 DPI = 2x), then evaluate a 10x (720 DPI) viewport crop!
+        // Red rect is PDF [10..50, 10..50] in a 72x72 pt page (y-down: [10..50, 22..62] pt).
+        // At 720 DPI (10 px/pt), the red rect spans x=[100..500], y=[220..620] in full-page space.
+        let target_dpi = 720.0f32;
+        let base_dpi = choose_viewport_base_dpi(72.0, 72.0, target_dpi);
+        let mut page = transduce_page(&doc, 0, base_dpi, &atlas).unwrap();
+        let scale = target_dpi / base_dpi;
+
+        // Crop around top-left corner of the red rect: full-page [90..130, 210..250] (40x40 px).
+        let (crop_x, crop_y, vp_w, vp_h) = (90.0f32, 210.0f32, 40u32, 40u32);
+        page.viewport.set_viewport_size(vp_w, vp_h);
+        page.viewport.set_zoom_pan(scale, scale, -crop_x, -crop_y);
+
+        let snap = atlas.snapshot();
+        let mut rgba = vec![0u8; (vp_w as usize) * (vp_h as usize) * 4];
+        pedefeitor_transduce::render_transduced_page_cpu(&page, &snap, &mut rgba);
+
+        // Local (5, 5) -> full-page (95, 215): outside red rect -> pure white!
+        let out_off = ((5 * vp_w + 5) * 4) as usize;
+        assert_eq!(&rgba[out_off..out_off + 4], &[255, 255, 255, 255]);
+        // Local (20, 20) -> full-page (110, 230): inside red rect -> pure red!
+        let in_off = ((20 * vp_w + 20) * 4) as usize;
+        assert_eq!(&rgba[in_off..in_off + 4], &[255, 0, 0, 255]);
     }
 }
